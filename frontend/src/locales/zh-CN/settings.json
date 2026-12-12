@@ -314,6 +314,7 @@
     "hot": "热榜",
     "rss": "RSS 订阅",
     "docker": "Docker 管理",
+    "system-status": "系统状态",
     "custom-css": "自定义组件",
     "music": "道理鱼音乐",
     "amap-weather": "高德天气",
@@ -341,6 +342,7 @@
     "hot": "热",
     "rss": "阅",
     "docker": "Docker",
+    "system-status": "系",
     "custom-css": "自",
     "music": "音",
     "amap-weather": "天",
@@ -1286,9 +1288,5 @@
     "switchEffect": "切换播放效果",
     "noLyrics": "暂无歌词",
     "title": "道理鱼音乐"
-  },
-  "iconSelectionModal": {
-    "title": "选择图标",
-    "loading": "加载中..."
   }
 }

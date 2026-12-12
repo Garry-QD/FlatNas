@@ -24,7 +24,11 @@ func validateJWT(tokenStr string) (string, bool) {
 		return "", false
 	}
 	if claims, ok := tok.Claims.(jwt.MapClaims); ok {
-		if username, ok := claims["username"].(string); ok && username != "" {
+		if username, ok := claims["username"].(string); ok && strings.TrimSpace(username) != "" {
+			jwtTV, ok := config.ExtractJWTTokenVersion(claims)
+			if !ok || !config.ValidateUserTokenVersion(username, jwtTV) {
+				return "", false
+			}
 			return username, true
 		}
 	}

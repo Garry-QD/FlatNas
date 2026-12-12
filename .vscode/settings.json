@@ -1,4 +1,5 @@
 {
+  "explorer.excludeGitIgnore": true,
   "files.associations": {
     "*.vue": "vue",
     "*.css": "css",

@@ -92,20 +92,16 @@ jobs:
       # 3. Prepare Artifacts
       - name: Prepare Release Package
         run: |
-          mkdir -p release_pack_amd64/server
-          mkdir -p release_pack_arm64/server
+          mkdir -p release_pack_amd64/server/public release_pack_amd64/server/data release_pack_amd64/server/music release_pack_amd64/server/PC release_pack_amd64/server/APP release_pack_amd64/server/doc
+          mkdir -p release_pack_arm64/server/public release_pack_arm64/server/data release_pack_arm64/server/music release_pack_arm64/server/PC release_pack_arm64/server/APP release_pack_arm64/server/doc
           
-          # AMD64 版本
+          # AMD64 版本（仅打包运行所需二进制、空目录骨架与前端 dist，禁止拷贝本地 server/data 等个人数据）
           cp backend/flatnas-server-amd64 release_pack_amd64/flatnas-server
-          cp -r server/* release_pack_amd64/server/
-          mkdir -p release_pack_amd64/server/public
           cp -r frontend/dist/* release_pack_amd64/server/public/
           cp deploy_debian.sh release_pack_amd64/
           
           # ARM64 版本
           cp backend/flatnas-server-arm64 release_pack_arm64/flatnas-server
-          cp -r server/* release_pack_arm64/server/
-          mkdir -p release_pack_arm64/server/public
           cp -r frontend/dist/* release_pack_arm64/server/public/
           cp deploy_debian.sh release_pack_arm64/
 

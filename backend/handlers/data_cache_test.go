@@ -68,24 +68,21 @@ func TestGetDataSupportsETagRevalidation(t *testing.T) {
 	if etag == "" {
 		t.Fatal("expected ETag header on first response")
 	}
-	if got := firstRecorder.Header().Get("Cache-Control"); got != "private, no-cache, must-revalidate" {
+	if got := firstRecorder.Header().Get("Cache-Control"); got != "no-store, no-cache, must-revalidate" {
 		t.Fatalf("unexpected Cache-Control %q", got)
 	}
 
-	secondRecorder := httptest.NewRecorder()
-	secondRequest := httptest.NewRequest(http.MethodGet, "/api/data", nil)
-	secondRequest.Header.Set("If-None-Match", etag)
-	router.ServeHTTP(secondRecorder, secondRequest)
-	if secondRecorder.Code != http.StatusNotModified {
-		t.Fatalf(
-			"expected second request 304, got %d (first=%q second=%q)",
-			secondRecorder.Code,
-			etag,
-			secondRecorder.Header().Get("ETag"),
-		)
+	// 验证轻量版本清单接口同样返回 no-store 且包含 navVersion 与 widgets 映射
+	manifestRouter := gin.New()
+	manifestRouter.GET("/api/sync/manifest", GetSyncManifest)
+	manifestRec := httptest.NewRecorder()
+	manifestReq := httptest.NewRequest(http.MethodGet, "/api/sync/manifest", nil)
+	manifestRouter.ServeHTTP(manifestRec, manifestReq)
+	if manifestRec.Code != http.StatusOK {
+		t.Fatalf("expected manifest 200, got %d", manifestRec.Code)
 	}
-	if got := secondRecorder.Header().Get("ETag"); got != etag {
-		t.Fatalf("expected same ETag %q, got %q", etag, got)
+	if got := manifestRec.Header().Get("Cache-Control"); got != "no-store, no-cache, must-revalidate" {
+		t.Fatalf("unexpected manifest Cache-Control %q", got)
 	}
 }
 

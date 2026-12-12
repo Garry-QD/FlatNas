@@ -1,3 +1,16 @@
+export interface GridLayoutSpec {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export type DeviceLayoutMap = {
+  desktop?: GridLayoutSpec;
+  tablet?: GridLayoutSpec;
+  mobile?: GridLayoutSpec;
+};
+
 export interface NavItem {
   id: string;
   title: string;
@@ -21,6 +34,12 @@ export interface NavItem {
   containerName?: string;
   allowRestart?: boolean;
   allowStop?: boolean;
+  // Unified free-canvas grid coordinates
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  layouts?: DeviceLayoutMap;
 }
 
 export interface NavGroup {
@@ -31,6 +50,8 @@ export interface NavGroup {
   isPublic?: boolean;
   titleColor?: string;
   preset?: boolean;
+  collapsed?: boolean;
+  isFreeCanvas?: boolean;
   cardLayout?: "vertical" | "horizontal" | string;
   iconShape?:
   | "circle"
@@ -199,6 +220,7 @@ export interface WidgetConfig {
   id: string;
   type: string;
   enable: boolean;
+  groupId?: string;
   colSpan?: number;
   rowSpan?: number;
   // Grid Layout props
@@ -212,25 +234,7 @@ export interface WidgetConfig {
   textColor?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   data?: any;
-  layouts?: {
-    desktop?: { x: number; y: number; w: number; h: number };
-    tablet?: { x: number; y: number; w: number; h: number };
-    mobile?: { x: number; y: number; w: number; h: number };
-  };
-}
-
-export interface SimpleIcon {
-  title: string;
-  slug: string;
-  hex: string;
-  source: string;
-  svg: string;
-  path: string;
-  guidelines?: string;
-  license?: {
-    type: string;
-    url: string;
-  };
+  layouts?: DeviceLayoutMap;
 }
 
 export interface AliIcon {
@@ -290,4 +294,21 @@ export interface LuckyStunData {
     [key: string]: unknown;
   };
   [key: string]: unknown;
+}
+
+export interface WidgetLease {
+  widgetId: string;
+  holderClientId: string;
+  holderLabel: string;
+  expiresAt: number;
+  updatedAt: number;
+}
+
+export interface SyncManifest {
+  success: boolean;
+  version: number;
+  navVersion: number;
+  widgets: Record<string, number>;
+  leases?: Record<string, WidgetLease>;
+  serverTime: number;
 }

@@ -18,10 +18,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	socketio "github.com/googollee/go-socket.io"
 )
-
-var socketServer *socketio.Server
 
 type getDataCacheEntry struct {
 	dataMod    time.Time
@@ -32,9 +29,52 @@ type getDataCacheEntry struct {
 
 var getDataCache = map[string]getDataCacheEntry{}
 var getDataCacheMu sync.RWMutex
-var memoFileMu sync.Mutex
+var memoLastModMu sync.RWMutex
+var memoLastModByUserFile = map[string]time.Time{}
 var memoSaveIdempotencyCache = map[string]memoSaveIdempotencyEntry{}
 var memoSaveIdempotencyMu sync.Mutex
+
+func invalidateGetDataCache(userFile string) {
+	getDataCacheMu.Lock()
+	delete(getDataCache, userFile+"|auth")
+	delete(getDataCache, userFile+"|guest")
+	getDataCacheMu.Unlock()
+}
+
+func getMemoLastMod(userFile string) time.Time {
+	memoLastModMu.RLock()
+	defer memoLastModMu.RUnlock()
+	return memoLastModByUserFile[userFile]
+}
+
+func bumpMemoLastMod(userFile string) {
+	memoLastModMu.Lock()
+	now := time.Now()
+	if prev := memoLastModByUserFile[userFile]; !now.After(prev) {
+		now = prev.Add(time.Nanosecond)
+	}
+	memoLastModByUserFile[userFile] = now
+	memoLastModMu.Unlock()
+}
+
+func setNoStoreHeaders(c *gin.Context) {
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+	c.Header("Pragma", "no-cache")
+	c.Header("Vary", "Authorization")
+}
+
+var userDataLocks sync.Map // map[string]*sync.Mutex (key: userFile)
+var memoLocks sync.Map     // map[string]*sync.Mutex (key: memoFile)
+
+func getUserDataLock(userFile string) *sync.Mutex {
+	lock, _ := userDataLocks.LoadOrStore(userFile, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
+func getMemoLock(memoFile string) *sync.Mutex {
+	lock, _ := memoLocks.LoadOrStore(memoFile, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
 
 const maxCacheEntries = 20
 
@@ -257,10 +297,6 @@ func normalizeEmbeddedAssetRefs(value interface{}) bool {
 	return changed
 }
 
-func SetSocketServer(server *socketio.Server) {
-	socketServer = server
-}
-
 func latestModTime(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -309,7 +345,8 @@ func requestHasMatchingETag(c *gin.Context, etag string) bool {
 }
 
 func setGetDataCacheHeaders(c *gin.Context, etag string, dataMod, sysMod time.Time) {
-	c.Header("Cache-Control", "private, no-cache, must-revalidate")
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+	c.Header("Pragma", "no-cache")
 	c.Header("Vary", "Authorization")
 	if etag != "" {
 		c.Header("ETag", etag)
@@ -317,6 +354,54 @@ func setGetDataCacheHeaders(c *gin.Context, etag string, dataMod, sysMod time.Ti
 	if latest := latestModTime(dataMod, sysMod); !latest.IsZero() {
 		c.Header("Last-Modified", latest.UTC().Format(http.TimeFormat))
 	}
+}
+
+func normalizeLegacyGroupDefaults(data map[string]interface{}) {
+	groups, ok := data["groups"].([]interface{})
+	if !ok {
+		return
+	}
+	for i, g := range groups {
+		groupMap, ok := g.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if isFreeCanvas, ok := groupMap["isFreeCanvas"].(bool); ok && isFreeCanvas {
+			continue
+		}
+		if groupID, _ := groupMap["id"].(string); groupID == "__canvas__" {
+			continue
+		}
+		if _, ok := groupMap["isPublic"].(bool); !ok {
+			groupMap["isPublic"] = true
+			groups[i] = groupMap
+		}
+	}
+}
+
+func collectNonPublicGroupIDs(userData map[string]interface{}) map[string]bool {
+	nonPublic := map[string]bool{}
+	groups, ok := userData["groups"].([]interface{})
+	if !ok {
+		return nonPublic
+	}
+	for _, g := range groups {
+		groupMap, ok := g.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		groupId, _ := groupMap["id"].(string)
+		if groupId == "" || groupId == "__canvas__" {
+			continue
+		}
+		if isFreeCanvas, ok := groupMap["isFreeCanvas"].(bool); ok && isFreeCanvas {
+			continue
+		}
+		if isPublic, ok := groupMap["isPublic"].(bool); ok && !isPublic {
+			nonPublic[groupId] = true
+		}
+	}
+	return nonPublic
 }
 
 func GetData(c *gin.Context) {
@@ -346,7 +431,7 @@ func GetData(c *gin.Context) {
 	dataMod := time.Time{}
 	dataSize := int64(0)
 	if userStatErr == nil {
-		dataMod = userInfo.ModTime()
+		dataMod = latestModTime(userInfo.ModTime(), getMemoLastMod(userFile))
 		dataSize = userInfo.Size()
 	}
 	etag := ""
@@ -354,10 +439,6 @@ func GetData(c *gin.Context) {
 		etag = buildGetDataETag(username, userFile, isGuest, dataMod, sysMod, dataSize)
 	}
 	setGetDataCacheHeaders(c, etag, dataMod, sysMod)
-	if requestHasMatchingETag(c, etag) {
-		c.Status(http.StatusNotModified)
-		return
-	}
 
 	cacheKey := userFile
 	if isGuest {
@@ -384,7 +465,10 @@ func GetData(c *gin.Context) {
 	// Use map[string]interface{} to preserve all fields
 	var userData map[string]interface{}
 	userReadStart := time.Now()
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
 	if err := utils.ReadJSON(userFile, &userData); err != nil {
+		userLock.Unlock()
 		c.JSON(http.StatusNotFound, gin.H{"error": "User data not found"})
 		return
 	}
@@ -394,27 +478,55 @@ func GetData(c *gin.Context) {
 			log.Printf("GetData normalize write failed user=%s file=%s err=%v", username, userFile, err)
 		} else {
 			if refreshedInfo, statErr := os.Stat(userFile); statErr == nil {
-				dataMod = refreshedInfo.ModTime()
+				dataMod = latestModTime(refreshedInfo.ModTime(), getMemoLastMod(userFile))
 				dataSize = refreshedInfo.Size()
 				etag = buildGetDataETag(username, userFile, isGuest, dataMod, sysMod, dataSize)
 				setGetDataCacheHeaders(c, etag, dataMod, sysMod)
 			}
 		}
 	}
+	userLock.Unlock()
 
-	// Remove password from response
+	// Remove password from response and normalize legacy group defaults
 	delete(userData, "password")
+	normalizeLegacyGroupDefaults(userData)
 
 	filterStart := time.Now()
 	if isGuest {
-		// Filter public items manually in the map structure
-		// This is tricky with untyped map, but necessary to preserve data integrity
+		nonPublicGroupIds := collectNonPublicGroupIDs(userData)
+		publicWidgetGroupIds := map[string]bool{}
+		if widgets, ok := userData["widgets"].([]interface{}); ok {
+			var filteredWidgets []interface{}
+			for _, w := range widgets {
+				if widgetMap, ok := w.(map[string]interface{}); ok {
+					if isPublic, ok := widgetMap["isPublic"].(bool); ok && isPublic {
+						gid, _ := widgetMap["groupId"].(string)
+						if gid != "" && nonPublicGroupIds[gid] {
+							continue
+						}
+						filteredWidgets = append(filteredWidgets, widgetMap)
+						if gid != "" {
+							publicWidgetGroupIds[gid] = true
+						}
+					}
+				}
+			}
+			userData["widgets"] = filteredWidgets
+		}
+
+		// Filter public groups and public items manually in the map structure.
+		// Non-public named groups are hidden completely from guests; public named groups
+		// keep only public items (or remain visible if they have public widgets or preset flag).
 		if groups, ok := userData["groups"].([]interface{}); ok {
 			var filteredGroups []interface{}
 			for _, g := range groups {
 				if groupMap, ok := g.(map[string]interface{}); ok {
+					groupId, _ := groupMap["id"].(string)
+					if nonPublicGroupIds[groupId] {
+						continue
+					}
+					var publicItems []interface{}
 					if items, ok := groupMap["items"].([]interface{}); ok {
-						var publicItems []interface{}
 						for _, item := range items {
 							if itemMap, ok := item.(map[string]interface{}); ok {
 								if isPublic, ok := itemMap["isPublic"].(bool); ok && isPublic {
@@ -422,40 +534,57 @@ func GetData(c *gin.Context) {
 								}
 							}
 						}
-						// Only keep group if it has public items (or maybe keep empty groups?)
-						// Previous logic: if len(publicItems) > 0 { ... }
-						if len(publicItems) > 0 {
-							groupMap["items"] = publicItems
-							filteredGroups = append(filteredGroups, groupMap)
+					}
+					isPreset, _ := groupMap["preset"].(bool)
+					if len(publicItems) > 0 || publicWidgetGroupIds[groupId] || isPreset {
+						if publicItems == nil {
+							publicItems = []interface{}{}
 						}
+						groupMap["items"] = publicItems
+						filteredGroups = append(filteredGroups, groupMap)
 					}
 				}
 			}
 			userData["groups"] = filteredGroups
 		}
 
-		if widgets, ok := userData["widgets"].([]interface{}); ok {
-			var filteredWidgets []interface{}
-			for _, w := range widgets {
-				if widgetMap, ok := w.(map[string]interface{}); ok {
-					if isPublic, ok := widgetMap["isPublic"].(bool); ok && isPublic {
-						filteredWidgets = append(filteredWidgets, widgetMap)
-					}
-				}
-			}
-			userData["widgets"] = filteredWidgets
-		}
+		delete(userData, "exclusiveLinks")
 
 		sensitiveKeys := map[string]struct{}{
-			"lanUrl":        {},
-			"backupLanUrls": {},
-			"lanHost":       {},
+			"lanUrl":                   {},
+			"backupLanUrls":            {},
+			"lanHost":                  {},
+			"backupUrls":               {},
+			"internalDomains":          {},
+			"networkRules":             {},
+			"networkPresets":           {},
+			"dockerHost":               {},
+			"amapKey":                  {},
+			"qweatherKeyId":            {},
+			"qweatherPrivateKey":       {},
+			"qweatherProjectId":        {},
+			"marketplaceListUrl":       {},
+			"customJs":                 {},
+			"customJsList":             {},
+			"customJsDisclaimerAgreed": {},
+			"apiKey":                   {},
+			"privateKey":               {},
+			"keyId":                    {},
+			"projectId":                {},
+			"secret":                   {},
+			"token":                    {},
+			"password":                 {},
+			"js":                       {},
+			"server_ts":                {},
 		}
 		removeSensitiveFields(userData, sensitiveKeys)
 	}
 	filterMs := time.Since(filterStart).Milliseconds()
 
-	// Inject system config
+	// Inject system config (scrub DockerHost for guests)
+	if isGuest {
+		sysConfig.DockerHost = ""
+	}
 	userData["systemConfig"] = sysConfig
 	// Single-user mode must always present as admin, even if old data files carry stale usernames.
 	if sysConfig.AuthMode == "single" && username == "admin" {
@@ -466,6 +595,9 @@ func GetData(c *gin.Context) {
 	}
 	if _, ok := userData["version"]; !ok {
 		userData["version"] = int64(0)
+	}
+	if _, ok := userData["navVersion"]; !ok {
+		userData["navVersion"] = normalizeVersion(userData["version"])
 	}
 
 	// Align memo widget data with memo files to avoid rollback on full refresh
@@ -484,13 +616,24 @@ func GetData(c *gin.Context) {
 				continue
 			}
 			memoFile := memoFilePath(username, widgetID)
-			memoFileMu.Lock()
+			mLock := getMemoLock(memoFile)
+			mLock.Lock()
 			data, err := ensureMemoFile(userFile, memoFile, widgetID, widgetMap["data"], userData)
-			memoFileMu.Unlock()
+			mLock.Unlock()
 			if err != nil {
 				continue
 			}
-			widgetMap["data"] = data
+			if isGuest {
+				guestMemo := map[string]interface{}{
+					"content": data.Content,
+				}
+				if data.Mode != "" {
+					guestMemo["mode"] = data.Mode
+				}
+				widgetMap["data"] = guestMemo
+			} else {
+				widgetMap["data"] = data
+			}
 		}
 	}
 
@@ -513,6 +656,7 @@ func GetData(c *gin.Context) {
 
 // GetVersion 返回当前用户数据的版本号，用于前端激活时轻量检查是否需同步
 func GetVersion(c *gin.Context) {
+	setNoStoreHeaders(c)
 	username := c.GetString("username")
 	if username == "" {
 		username = "admin"
@@ -523,18 +667,21 @@ func GetVersion(c *gin.Context) {
 		userFile = filepath.Join(config.DataDir, "data.json")
 	}
 
-	// 先查缓存
-	getDataCacheMu.RLock()
-	entry, ok := getDataCache[userFile+"|auth"]
-	getDataCacheMu.RUnlock()
-	if ok {
-		if v, exists := entry.response["version"]; exists {
-			c.JSON(http.StatusOK, gin.H{"version": normalizeVersion(v)})
-			return
+	// 先校验磁盘文件 ModTime，再查内存缓存，防止写盘后读到过期版本号
+	if info, err := os.Stat(userFile); err == nil {
+		diskMod := latestModTime(info.ModTime(), getMemoLastMod(userFile))
+		getDataCacheMu.RLock()
+		entry, ok := getDataCache[userFile+"|auth"]
+		getDataCacheMu.RUnlock()
+		if ok && entry.dataMod.Equal(diskMod) {
+			if v, exists := entry.response["version"]; exists {
+				c.JSON(http.StatusOK, gin.H{"version": normalizeVersion(v)})
+				return
+			}
 		}
 	}
 
-	// 缓存未命中才读文件
+	// 缓存未命中或已过期，从磁盘读取最新版本
 	var userData map[string]interface{}
 	if err := utils.ReadJSON(userFile, &userData); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User data not found"})
@@ -544,7 +691,93 @@ func GetVersion(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"version": v})
 }
 
+// GetSyncManifest 返回轻量级版本清单 { navVersion, version, widgets: { [id]: version }, leases }
+// 前端上线、重连或轮询时先比对清单，版本一致直接复用本地缓存，实现 0 正文传输。
+func GetSyncManifest(c *gin.Context) {
+	setNoStoreHeaders(c)
+	username := c.GetString("username")
+	isGuest := false
+	if username == "" {
+		username = "admin"
+		isGuest = true
+	}
+
+	sysConfig := getCachedSystemConfig()
+	userFile := filepath.Join(config.UsersDir, username+".json")
+	if username == "admin" && sysConfig.AuthMode == "single" {
+		userFile = filepath.Join(config.DataDir, "data.json")
+	}
+
+	var userData map[string]interface{}
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
+	err := utils.ReadJSON(userFile, &userData)
+	userLock.Unlock()
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "User data not found"})
+		return
+	}
+
+	version := normalizeVersion(userData["version"])
+	navVersion := normalizeVersion(userData["navVersion"])
+	if navVersion == 0 {
+		navVersion = version
+	}
+
+	widgetVersions := make(map[string]int64)
+	var nonPublicGroupIds map[string]bool
+	if isGuest {
+		nonPublicGroupIds = collectNonPublicGroupIDs(userData)
+	}
+	if widgets, ok := userData["widgets"].([]interface{}); ok {
+		for _, w := range widgets {
+			wm, ok := w.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if isGuest {
+				if isPub, ok := wm["isPublic"].(bool); !ok || !isPub {
+					continue
+				}
+				if gid, _ := wm["groupId"].(string); gid != "" && nonPublicGroupIds[gid] {
+					continue
+				}
+			}
+			wID, _ := wm["id"].(string)
+			if wID == "" {
+				continue
+			}
+			wType, _ := wm["type"].(string)
+			if wType == "memo" {
+				memoFile := memoFilePath(username, wID)
+				mLock := getMemoLock(memoFile)
+				mLock.Lock()
+				memoData, mErr := ensureMemoFile(userFile, memoFile, wID, wm["data"], userData)
+				mLock.Unlock()
+				if mErr == nil {
+					widgetVersions[wID] = memoData.ServerTS
+					continue
+				}
+			}
+			widgetVersions[wID] = normalizeVersion(wm["widgetVersion"])
+		}
+	}
+
+	resp := gin.H{
+		"success":    true,
+		"version":    version,
+		"navVersion": navVersion,
+		"widgets":    widgetVersions,
+		"serverTime": time.Now().UnixMilli(),
+	}
+	if !isGuest {
+		resp["leases"] = sharedLeaseManager.GetAllForUser(username)
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
 func GetWidget(c *gin.Context) {
+	setNoStoreHeaders(c)
 	username := c.GetString("username")
 	if username == "" {
 		username = "admin"
@@ -585,6 +818,7 @@ func GetWidget(c *gin.Context) {
 
 // GetWidgetsBatch 批量查询 widget（POST /api/widgets/batch）
 func GetWidgetsBatch(c *gin.Context) {
+	setNoStoreHeaders(c)
 	username := c.GetString("username")
 	if username == "" {
 		username = "admin"
@@ -754,6 +988,7 @@ func ensureMemoFile(userFile, memoFile, widgetID string, preloadedData interface
 }
 
 func GetMemo(c *gin.Context) {
+	setNoStoreHeaders(c)
 	username := c.GetString("username")
 	if username == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
@@ -772,8 +1007,9 @@ func GetMemo(c *gin.Context) {
 	}
 	memoFile := memoFilePath(username, widgetID)
 
-	memoFileMu.Lock()
-	defer memoFileMu.Unlock()
+	mLock := getMemoLock(memoFile)
+	mLock.Lock()
+	defer mLock.Unlock()
 	data, err := ensureMemoFile(userFile, memoFile, widgetID, nil, nil)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read memo"})
@@ -829,8 +1065,9 @@ func SaveMemo(c *gin.Context) {
 	}
 	memoFile := memoFilePath(username, widgetID)
 
-	memoFileMu.Lock()
-	defer memoFileMu.Unlock()
+	mLock := getMemoLock(memoFile)
+	mLock.Lock()
+	defer mLock.Unlock()
 
 	current, err := ensureMemoFile(userFile, memoFile, widgetID, nil, nil)
 	if err != nil {
@@ -871,14 +1108,9 @@ func SaveMemo(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save memo"})
 		return
 	}
+	bumpMemoLastMod(userFile)
+	invalidateGetDataCache(userFile)
 
-	if socketServer != nil {
-		socketServer.BroadcastToRoom("/", SocketUserRoom(username), "memo:updated", map[string]interface{}{
-			"widgetId": widgetID,
-			"content":  next,
-			"username": username,
-		})
-	}
 	if b := ws.GetBroadcaster(); b != nil {
 		ws.BroadcastMemoUpdated(b.Manager, username, widgetID, next)
 	}
@@ -938,6 +1170,10 @@ func computeWidgetDiff(oldData, newData map[string]interface{}) (changed []strin
 }
 
 func SaveData(c *gin.Context) {
+	saveDataInternal(c, false)
+}
+
+func saveDataInternal(c *gin.Context, isImport bool) {
 	start := time.Now() // 记录开始时间，监控慢请求
 	username := c.GetString("username")
 	if username == "" {
@@ -960,6 +1196,10 @@ func SaveData(c *gin.Context) {
 		userFile = filepath.Join(config.DataDir, "data.json")
 	}
 
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
+	defer userLock.Unlock()
+
 	// 2. Read existing data to map to preserve EVERYTHING in file
 	var existingData map[string]interface{}
 	utils.ReadJSON(userFile, &existingData)
@@ -967,6 +1207,10 @@ func SaveData(c *gin.Context) {
 		existingData = make(map[string]interface{})
 	}
 	existingVersion := normalizeVersion(existingData["version"])
+	existingNavVersion := normalizeVersion(existingData["navVersion"])
+	if existingNavVersion == 0 {
+		existingNavVersion = existingVersion
+	}
 	clientVersion := int64(0)
 	hasClientVersion := false
 	if v, ok := payload["version"]; ok {
@@ -978,24 +1222,68 @@ func SaveData(c *gin.Context) {
 		return
 	}
 	newVersion := existingVersion + 1
+	newNavVersion := existingNavVersion + 1
 	payload["version"] = newVersion
+	payload["navVersion"] = newNavVersion
 
-	// 3. Handle Password Hashing
-	// Check if payload has a password string
-	if pwd, ok := payload["password"].(string); ok && pwd != "" {
-		// Hash new password
-		hashed, err := utils.HashPassword(pwd)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash password"})
-			return
-		}
-		payload["password"] = hashed
-	} else {
-		// Keep existing password
-		if existingPwd, ok := existingData["password"]; ok {
-			payload["password"] = existingPwd
+	// 保留各组件已有 widgetVersion，并对变更组件递增；memo 独立存储，避免大配置保存覆盖备忘录数据
+	existingWidgetMap := make(map[string]map[string]interface{})
+	if existingWidgets, ok := existingData["widgets"].([]interface{}); ok {
+		for _, ew := range existingWidgets {
+			if ewm, ok := ew.(map[string]interface{}); ok {
+				if eid, _ := ewm["id"].(string); eid != "" {
+					existingWidgetMap[eid] = ewm
+				}
+			}
 		}
 	}
+	if incomingWidgets, ok := payload["widgets"].([]interface{}); ok {
+		for i, iw := range incomingWidgets {
+			iwm, ok := iw.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			wid, _ := iwm["id"].(string)
+			wType, _ := iwm["type"].(string)
+			oldWm := existingWidgetMap[wid]
+			if wType == "memo" {
+				// 备忘录正文由 memo_{user}_{id}.json 独立管理，SaveData 不回写旧正文
+				if oldWm != nil {
+					if oldData, exists := oldWm["data"]; exists {
+						iwm["data"] = oldData
+					} else {
+						delete(iwm, "data")
+					}
+				} else {
+					delete(iwm, "data")
+				}
+			}
+			if oldWm != nil {
+				oldWVer := normalizeVersion(oldWm["widgetVersion"])
+				oldDataBytes, _ := json.Marshal(oldWm["data"])
+				newDataBytes, _ := json.Marshal(iwm["data"])
+				if wType != "memo" && string(oldDataBytes) != string(newDataBytes) {
+					iwm["widgetVersion"] = oldWVer + 1
+				} else if normalizeVersion(iwm["widgetVersion"]) < oldWVer {
+					iwm["widgetVersion"] = oldWVer
+				}
+			}
+			incomingWidgets[i] = iwm
+		}
+	}
+
+	// 3. Handle Password Change via unified credential store (decoupled from data.json)
+	var newToken string
+	if pwd, ok := payload["password"].(string); ok && pwd != "" {
+		issuedToken, _, err := ApplyUserPasswordChange(username, pwd)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update password"})
+			return
+		}
+		newToken = issuedToken
+	}
+	delete(payload, "password")
+	delete(existingData, "password")
 
 	// 4. Merge other fields?
 	// Actually, payload contains the full state of groups, widgets, appConfig etc.
@@ -1008,6 +1296,53 @@ func SaveData(c *gin.Context) {
 			payload[k] = v
 		}
 	}
+
+	if isImport {
+		if existingCfg, ok := existingData["appConfig"].(map[string]interface{}); ok {
+			if incomingCfg, ok := payload["appConfig"].(map[string]interface{}); ok {
+				for k, v := range existingCfg {
+					if _, exists := incomingCfg[k]; !exists {
+						incomingCfg[k] = v
+					}
+				}
+			}
+		}
+		if incomingWidgets, ok := payload["widgets"].([]interface{}); ok {
+			for i, iw := range incomingWidgets {
+				iwm, ok := iw.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				wVal, hasW := iwm["w"].(float64)
+				hVal, hasH := iwm["h"].(float64)
+				colSpan, _ := iwm["colSpan"].(float64)
+				rowSpan, _ := iwm["rowSpan"].(float64)
+				if !hasW || wVal <= 0 {
+					if colSpan > 0 {
+						iwm["w"] = colSpan
+					} else {
+						iwm["w"] = float64(1)
+					}
+				}
+				if !hasH || hVal <= 0 {
+					if rowSpan > 0 {
+						iwm["h"] = rowSpan
+					} else {
+						iwm["h"] = float64(1)
+					}
+				}
+				if colSpan <= 0 {
+					iwm["colSpan"] = iwm["w"]
+				}
+				if rowSpan <= 0 {
+					iwm["rowSpan"] = iwm["h"]
+				}
+				incomingWidgets[i] = iwm
+			}
+		}
+	}
+
+	normalizeLegacyGroupDefaults(payload)
 
 	// Clean up legacy "items" field if "groups" is present in payload
 	// This prevents the issue where deleting all groups causes legacy items to reappear as a "Default Group"
@@ -1029,6 +1364,7 @@ func SaveData(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save data"})
 		return
 	}
+	invalidateGetDataCache(userFile)
 
 	// Trigger weather poll for new cities
 	oldCities := GetCitiesFromPayload(existingData)
@@ -1043,24 +1379,22 @@ func SaveData(c *gin.Context) {
 		log.Printf("SaveData 成功 user=%s elapsed=%dms version=%d", username, elapsed, newVersion)
 	}
 
-	if socketServer != nil {
-		socketServer.BroadcastToRoom("/", SocketUserRoom(username), "data-updated", map[string]interface{}{
-			"username": username,
-			"version":  newVersion,
-		})
-	}
 	if b := ws.GetBroadcaster(); b != nil {
 		changedWidgets, deletedWidgets, structureChanged := computeWidgetDiff(existingData, payload)
 		ws.BroadcastDataUpdated(b.Manager, username, newVersion, changedWidgets, deletedWidgets, structureChanged)
 	}
 
-	c.JSON(http.StatusOK, gin.H{"success": true, "version": newVersion})
+	resp := gin.H{"success": true, "version": newVersion, "navVersion": newNavVersion}
+	if newToken != "" {
+		resp["token"] = newToken
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // ImportData handles importing JSON configuration
 func ImportData(c *gin.Context) {
-	// Re-use SaveData logic as it handles the exact same payload structure
-	SaveData(c)
+	// Re-use SaveData logic while preserving newer appConfig keys & normalizing legacy fields
+	saveDataInternal(c, true)
 }
 
 func SaveDefault(c *gin.Context) {
@@ -1122,34 +1456,35 @@ func ResetData(c *gin.Context) {
 		userFile = filepath.Join(config.DataDir, "data.json")
 	}
 
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
+	defer userLock.Unlock()
+
 	// Read current data to preserve password/username
 	var currentData map[string]interface{}
 	utils.ReadJSON(userFile, &currentData)
 
-	// Merge: Use default data, but keep current password and username
+	// Merge: Use default data, keep username only (credentials live in auth.json)
+	delete(defaultData, "password")
 	if currentData != nil {
-		if pwd, ok := currentData["password"]; ok {
-			defaultData["password"] = pwd
-		}
 		if sysConfig.AuthMode == "single" && username == "admin" {
 			defaultData["username"] = "admin"
 		} else if usr, ok := currentData["username"]; ok {
 			defaultData["username"] = usr
 		}
 	} else {
-		// If current data is missing, ensure username is set
 		if sysConfig.AuthMode == "single" && username == "admin" {
 			defaultData["username"] = "admin"
 		} else {
 			defaultData["username"] = username
 		}
-		// Password might be missing if it was empty
 	}
 
 	if err := utils.WriteJSON(userFile, defaultData); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to reset data"})
 		return
 	}
+	invalidateGetDataCache(userFile)
 
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }
@@ -1206,6 +1541,22 @@ func UpdateSystemConfig(c *gin.Context) {
 	c.JSON(http.StatusOK, sysConfig)
 }
 
+func stripPasswordBytes(raw []byte) []byte {
+	var doc map[string]interface{}
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return raw
+	}
+	if _, exists := doc["password"]; !exists {
+		return raw
+	}
+	delete(doc, "password")
+	cleaned, err := json.Marshal(doc)
+	if err != nil {
+		return raw
+	}
+	return cleaned
+}
+
 func migrateAuthModeData(from, to string) error {
 	dataFile := filepath.Join(config.DataDir, "data.json")
 	adminUserFile := filepath.Join(config.UsersDir, "admin.json")
@@ -1221,7 +1572,7 @@ func migrateAuthModeData(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(adminUserFile, src, 0644)
+		return os.WriteFile(adminUserFile, stripPasswordBytes(src), 0644)
 	}
 
 	if from == "multi" && to == "single" {
@@ -1232,7 +1583,7 @@ func migrateAuthModeData(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(dataFile, src, 0644)
+		return os.WriteFile(dataFile, stripPasswordBytes(src), 0644)
 	}
 
 	return nil

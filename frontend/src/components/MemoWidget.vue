@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted, nextTick, toRef } from "vue";
-import type { WidgetConfig } from "@/types";
+import type { WidgetConfig, WidgetLease } from "@/types";
 import { useMainStore } from "../stores/main";
 import { useDevice } from "@/composables/useDevice";
 import MemoEditor from "./Memo/MemoEditor.vue";
@@ -38,6 +38,7 @@ const syncState = ref<'idle' | 'inputting' | 'cooldown' | 'broadcasting' | 'offl
 // State
 const mode = ref<"simple" | "rich">("simple");
 const localData = ref(""); // Stores HTML for rich mode or text for simple mode
+const simpleTextareaRef = ref<HTMLTextAreaElement | null>(null);
 const editorRef = ref<InstanceType<typeof MemoEditor> | null>(null);
 const isEditing = ref(false);
 const isSaving = ref(false); // Fix Risk 3: Track saving status
@@ -50,13 +51,16 @@ const serverTs = ref(0);
 const lastInputAt = ref(0);
 const isBroadcasting = ref(false);
 const isPageVisible = ref(document.visibilityState === "visible");
+const isHydrating = ref(true);
+const hasUserEdited = ref(false);
 
 // Persistence
 const { saveToIndexedDB, loadFromIndexedDB, status, saveVersionSnapshot, loadVersions, deleteVersion } =
   useMemoPersistence(
   props.widget.id,
   localData,
-  mode
+  mode,
+  serverTs,
 );
 
 // Toast State
@@ -71,7 +75,182 @@ const autoSaveDelay = computed(() => {
   if (!store.isLanModeInited || store.effectiveIsLan) return 800;
   return Math.max(900, CONFIG.TUNNEL_FORWARD_BASELINE_MS * 3);
 });
-const preferSocketSync = computed(() => store.isLanModeInited && store.effectiveIsLan);
+const preferSocketSync = computed(() => Boolean(store.isConnected));
+
+// ---- Soft Lease (Active Editing Lease) ----
+const leaseNowMs = ref(Date.now());
+const leaseBusy = ref(false);
+let leaseRenewTimer: ReturnType<typeof setInterval> | null = null;
+let lastLeaseRenewAt = 0;
+
+const hasLeaseSupport = () =>
+  Boolean(store.isLogged && store.clientId && import.meta.env.MODE !== "test");
+
+const activeLease = computed<WidgetLease | null>(() => {
+  const lease = store.widgetLeases?.[props.widget.id] || null;
+  if (!lease) return null;
+  if (lease.expiresAt && lease.expiresAt < leaseNowMs.value) return null;
+  return lease;
+});
+
+const isLockedByOther = computed(() =>
+  Boolean(activeLease.value && store.clientId && activeLease.value.holderClientId !== store.clientId),
+);
+
+const isHoldingLease = computed(() =>
+  Boolean(activeLease.value && store.clientId && activeLease.value.holderClientId === store.clientId),
+);
+
+const stopLeaseRenewLoop = () => {
+  if (leaseRenewTimer) {
+    clearInterval(leaseRenewTimer);
+    leaseRenewTimer = null;
+  }
+};
+
+const renewLease = async (): Promise<boolean> => {
+  if (!hasLeaseSupport()) return true;
+  const id = props.widget.id;
+  if (!id) return false;
+  try {
+    const res = await fetch(`/api/widgets/${encodeURIComponent(id)}/lease/renew`, {
+      method: "POST",
+      headers: { ...store.getHeaders(), "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({
+        clientId: store.clientId,
+        deviceLabel: store.deviceLabel || "当前设备",
+      }),
+    });
+    const body = (await res.json().catch(() => null)) as { lease?: WidgetLease | null } | null;
+    if (body && "lease" in body) {
+      store.setWidgetLease?.(id, body.lease ?? null);
+    }
+    if (res.status === 409 || !res.ok) {
+      stopLeaseRenewLoop();
+      isEditing.value = false;
+      updateSyncMode();
+      return false;
+    }
+    lastLeaseRenewAt = Date.now();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const startLeaseRenewLoop = () => {
+  if (!hasLeaseSupport() || leaseRenewTimer) return;
+  leaseRenewTimer = setInterval(() => {
+    if (!isEditing.value || !hasLeaseSupport()) {
+      stopLeaseRenewLoop();
+      return;
+    }
+    // 仅真实输入时续租（超过 12 秒无输入停止续租，交由服务端 15s TTL 自动释放）
+    const idleMs = Date.now() - lastInputAt.value;
+    if (idleMs > 12000) {
+      stopLeaseRenewLoop();
+      return;
+    }
+    if (lastInputAt.value > lastLeaseRenewAt || idleMs <= 6000) {
+      void renewLease();
+    }
+  }, 5000);
+};
+
+const claimLease = async (force = false): Promise<boolean> => {
+  if (!hasLeaseSupport()) return true;
+  if (!force && isLockedByOther.value) return false;
+  const id = props.widget.id;
+  if (!id) return false;
+  try {
+    const res = await fetch(`/api/widgets/${encodeURIComponent(id)}/lease/claim`, {
+      method: "POST",
+      headers: { ...store.getHeaders(), "Content-Type": "application/json" },
+      cache: "no-store",
+      body: JSON.stringify({
+        clientId: store.clientId,
+        deviceLabel: store.deviceLabel || "当前设备",
+        force,
+      }),
+    });
+    const body = (await res.json().catch(() => null)) as { lease?: WidgetLease | null } | null;
+    if (body && "lease" in body) {
+      store.setWidgetLease?.(id, body.lease ?? null);
+    }
+    if (!res.ok) {
+      stopLeaseRenewLoop();
+      return false;
+    }
+    lastLeaseRenewAt = Date.now();
+    startLeaseRenewLoop();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const releaseLease = async (useKeepalive = false) => {
+  stopLeaseRenewLoop();
+  if (!hasLeaseSupport()) return;
+  const id = props.widget.id;
+  if (!id) return;
+  const current = store.widgetLeases?.[id];
+  if (!current || current.holderClientId !== store.clientId) return;
+  store.setWidgetLease?.(id, null);
+  try {
+    await fetch(`/api/widgets/${encodeURIComponent(id)}/lease/release`, {
+      method: "POST",
+      headers: { ...store.getHeaders(), "Content-Type": "application/json" },
+      cache: "no-store",
+      keepalive: useKeepalive,
+      body: JSON.stringify({ clientId: store.clientId }),
+    });
+  } catch { /* ignore */ }
+};
+
+const takeoverEdit = async () => {
+  if (!store.isLogged || leaseBusy.value) return;
+  const id = props.widget.id;
+  if (!id) return;
+  leaseBusy.value = true;
+  try {
+    // 接管前强制从服务端拉取最新正文，避免老缓存覆盖
+    if (import.meta.env.MODE !== "test") {
+      try {
+        const res = await fetch(`/api/memo/${encodeURIComponent(id)}`, {
+          headers: store.getHeaders(),
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as {
+            success?: boolean;
+            data?: WidgetConfig["data"];
+          } | null;
+          if (json?.success && json.data) {
+            isEditing.value = false;
+            hasUserEdited.value = false;
+            applyRemotePayload(json.data, true);
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    const ok = await claimLease(true);
+    if (ok) {
+      isEditing.value = true;
+      lastInputAt.value = Date.now();
+      updateSyncMode();
+      await nextTick();
+      if (mode.value === "simple") {
+        simpleTextareaRef.value?.focus();
+      } else {
+        (editorRef.value as unknown as { editorRef?: HTMLDivElement | null })?.editorRef?.focus();
+      }
+    }
+  } finally {
+    leaseBusy.value = false;
+  }
+};
 
 type VersionOption = {
   id: string;
@@ -124,6 +303,7 @@ const syncLocalFromEditorIfRich = () => {
 
 const triggerSave = async () => {
   syncLocalFromEditorIfRich();
+  hasUserEdited.value = true;
   await saveVersionSnapshot(true);
   await saveToIndexedDB();
   await refreshVersions();
@@ -150,6 +330,7 @@ const toggleMode = () => {
     }
   }
   mode.value = mode.value === "simple" ? "rich" : "simple";
+  hasUserEdited.value = true;
   saveToServer(true);
 };
 
@@ -369,6 +550,7 @@ const saveToServer = async (immediate = false, keepalive = false) => {
           if (remoteParsed.serverTs) {
             serverTs.value = remoteParsed.serverTs;
           }
+          hasUserEdited.value = false;
           conflictState.value = { hasConflict: false, remoteData: null };
           syncState.value = "idle";
           showToast.value = false;
@@ -376,31 +558,7 @@ const saveToServer = async (immediate = false, keepalive = false) => {
           return;
         }
 
-        if (remoteParsed.serverTs) {
-          serverTs.value = remoteParsed.serverTs;
-          const retryPayload = buildPayload();
-          const retryRequestID = createSaveRequestID(id, retryPayload);
-          const retryRes = await requestMemoSave(id, retryPayload, keepalive, retryRequestID);
-          const retryParsedBody = await parseJsonBody(retryRes);
-          const retryData = retryParsedBody.isJson
-            ? (retryParsedBody.data as { data?: WidgetConfig["data"] } | null)
-            : null;
-          if (retryRes.ok && retryParsedBody.isJson) {
-            if (retryData?.data) {
-              applyRemotePayload(retryData.data);
-            }
-            conflictState.value = { hasConflict: false, remoteData: null };
-            syncState.value = "idle";
-            showToast.value = false;
-            saveRetryCount = 0;
-            return;
-          }
-          if (!retryParsedBody.isJson) {
-            markSaveError("保存失败：服务返回异常页面");
-            return;
-          }
-        }
-
+        // 存在实质内容差异时严禁自动替换 serverTs 强行覆盖服务端，交由用户解决冲突
         const signature = buildConflictSignature(
           remoteParsed.content,
           remoteParsed.serverTs,
@@ -444,7 +602,10 @@ const saveToServer = async (immediate = false, keepalive = false) => {
         return;
       }
       if (data?.data) {
+        hasUserEdited.value = false;
         applyRemotePayload(data.data);
+      } else {
+        hasUserEdited.value = false;
       }
       saveRetryCount = 0;
       if (saveRetryTimer) {
@@ -489,11 +650,13 @@ const resolveConflict = (action: 'local' | 'remote') => {
   }
   if (action === 'local') {
     // Keep local content, but update serverTs to allow overwrite
-    serverTs.value = remote.server_ts;
+    hasUserEdited.value = true;
+    serverTs.value = remoteParsed.serverTs;
     // Trigger save immediately
     saveToServer(true);
   } else {
     // Use remote content
+    hasUserEdited.value = false;
     applyRemotePayload(remote, true);
   }
   // Clear conflict state
@@ -514,10 +677,18 @@ const applyRemotePayload = (payload: WidgetConfig["data"], force = false) => {
     return;
   }
   if (parsed.content !== localData.value || parsed.serverTs !== serverTs.value) {
+    isHydrating.value = true;
     localData.value = parsed.content;
     serverTs.value = parsed.serverTs;
-  }
-  if (parsed.mode === "simple" || parsed.mode === "rich") {
+    if (parsed.mode === "simple" || parsed.mode === "rich") {
+      mode.value = parsed.mode;
+    }
+    hasUserEdited.value = false;
+    void nextTick(() => {
+      isHydrating.value = false;
+    });
+    void saveToIndexedDB();
+  } else if (parsed.mode === "simple" || parsed.mode === "rich") {
     mode.value = parsed.mode;
   }
 };
@@ -529,7 +700,7 @@ let pollRetryCount = 0;
 
 const pollRemote = async (force = false) => {
   // Fix Risk 3: Check isSaving to avoid race condition
-  // 外网/隧道场景下 socket.io 可能不稳定，但 HTTP `/api/memo/:id` 仍可用。
+  // 外网/隧道场景下 WebSocket 可能被阻断，此时 HTTP `/api/memo/:id` 仍可用。
   // 因此只要用户已登录且组件状态允许，就继续用 HTTP 轮询兜底。
   if (!store.isLogged || isEditing.value || isSaving.value || syncState.value !== "idle") return;
   const id = props.widget.id;
@@ -545,7 +716,7 @@ const pollRemote = async (force = false) => {
   try {
     const res = await fetchWithTimeout(
       `/api/memo/${id}`,
-      { headers: store.getHeaders() },
+      { headers: store.getHeaders(), cache: "no-store" },
       CONFIG.POLL_TIMEOUT_MS,
     );
     if (!res.ok) throw new Error(res.statusText);
@@ -566,23 +737,25 @@ const pollRemote = async (force = false) => {
 };
 
 const scheduleNextPoll = () => {
-  if (pollTimer) clearTimeout(pollTimer);
-  
-  if (syncState.value !== "idle") return;
-
-  let interval = CONFIG.POLL_IDLE_INTERVAL;
-  if (isPageVisible.value) {
-     interval = userActivityState.value === "active" 
-        ? CONFIG.POLL_ACTIVE_INTERVAL 
-        : CONFIG.POLL_SILENT_INTERVAL;
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
   }
-  
+  if (!store.isLogged || syncState.value !== "idle") return;
+  // 后台挂机或 WS 健康在线时不启动轮询定时器
+  if (!isPageVisible.value || document.visibilityState === "hidden") return;
+  if (preferSocketSync.value && store.isConnected) return;
+
+  let interval = userActivityState.value === "active"
+    ? CONFIG.POLL_ACTIVE_INTERVAL
+    : CONFIG.POLL_SILENT_INTERVAL;
+
   // Backoff strategy
   if (pollRetryCount > 0) {
     const backoff = Math.min(5000 * Math.pow(2, pollRetryCount), 30000);
     interval = Math.max(interval, backoff);
   }
-  
+
   pollTimer = setTimeout(pollRemote, interval);
   currentPollInterval = interval;
 };
@@ -687,9 +860,19 @@ const updateSyncMode = () => {
 
 const handleVisibilityChange = () => {
   isPageVisible.value = document.visibilityState === "visible";
+  leaseNowMs.value = Date.now();
+  if (!isPageVisible.value) {
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    return;
+  }
   updateSyncMode();
-  if (isPageVisible.value && pendingSave.value) {
+  if (pendingSave.value) {
     void saveToServer(true);
+  } else if (store.isLogged && !isEditing.value && !(preferSocketSync.value && store.isConnected)) {
+    void pollRemote(true);
   }
 };
 
@@ -721,19 +904,40 @@ const handleOffline = () => {
 };
 
 const handleFocus = () => {
+  if (isLockedByOther.value) {
+    isEditing.value = false;
+    return;
+  }
   isEditing.value = true;
   lastInputAt.value = Date.now();
   updateSyncMode();
+  if (hasLeaseSupport()) {
+    void claimLease(false);
+  }
 };
 
 const handleBlur = () => {
   isEditing.value = false;
   updateSyncMode();
-  saveToServer(true);
+  if (hasUserEdited.value || pendingSave.value) {
+    saveToServer(true);
+  }
+  if (hasLeaseSupport()) {
+    void releaseLease(false);
+  }
 };
 
 const handleInputActivity = () => {
+  if (isLockedByOther.value) return;
+  hasUserEdited.value = true;
   lastInputAt.value = Date.now();
+  if (hasLeaseSupport()) {
+    if (!isHoldingLease.value) {
+      void claimLease(false);
+    } else if (!leaseRenewTimer) {
+      startLeaseRenewLoop();
+    }
+  }
   handleUserActivity(); // Also trigger activity
   updateSyncMode();
   scheduleBroadcast();
@@ -791,12 +995,14 @@ const toggleVersionMenu = () => {
 };
 
 const createNewMemo = async () => {
+  hasUserEdited.value = true;
   localData.value = "";
   await saveToIndexedDB();
   saveToServer(true);
 };
 
 const applyVersion = async (version: MemoVersion) => {
+  hasUserEdited.value = true;
   localData.value = version.content;
   mode.value = version.mode;
   await saveToIndexedDB();
@@ -872,48 +1078,56 @@ const handleBeforeUnload = () => {
     clearTimeout(serverSaveTimer);
     serverSaveTimer = null;
   }
+  void releaseLease(true);
+  if (!hasUserEdited.value && !pendingSave.value) return;
+  if (conflictState.value.hasConflict) return;
   // Try to persist locally as well (fire and forget)
   saveToIndexedDB();
   saveToServer(true, true);
 };
 
 // Initial Load
-loadFromIndexedDB().then(async () => {
-  if (!localData.value && props.widget.data) {
-     if (typeof props.widget.data === "string") {
-        localData.value = props.widget.data;
-     } else {
-        const d = props.widget.data as { rich?: string; simple?: string; mode?: "simple" | "rich"; server_ts?: number; updatedAt?: number };
-        localData.value = d.rich || d.simple || "";
-        // Auto-detect mode: use saved mode if present, otherwise infer from content shape
-        const looksLikeHtml = localData.value && /<[a-z][\s\S]*>/i.test(localData.value);
-        if (d.mode === "rich") {
-          mode.value = "rich";
-        } else if (d.mode === "simple" && looksLikeHtml) {
-          // Dirty data fix: mode says simple but content is HTML (from old toggleMode bug)
-          // Switch to rich to render properly instead of showing raw tags
-          mode.value = "rich";
-        } else if (!d.mode && looksLikeHtml) {
-          mode.value = "rich";
-        } else {
-          mode.value = "simple";
-        }
-        serverTs.value = typeof d.server_ts === "number" ? d.server_ts : (typeof d.updatedAt === "number" ? d.updatedAt : 0);
-     }
+loadFromIndexedDB().then(async (cached) => {
+  const remoteParsed = props.widget.data ? parsePayload(props.widget.data) : null;
+  const cachedTs = cached?.serverTs ?? 0;
+  const shouldAdoptRemote = Boolean(
+    remoteParsed &&
+    (
+      !cached ||
+      (remoteParsed.serverTs > 0 && remoteParsed.serverTs >= cachedTs) ||
+      (!localData.value && remoteParsed.content)
+    ),
+  );
+
+  if (shouldAdoptRemote && remoteParsed) {
+    localData.value = remoteParsed.content;
+    if (remoteParsed.mode === "simple" || remoteParsed.mode === "rich") {
+      mode.value = remoteParsed.mode;
+    } else {
+      const looksLikeHtml = Boolean(localData.value && /<[a-z][\s\S]*>/i.test(localData.value));
+      mode.value = looksLikeHtml ? "rich" : "simple";
+    }
+    if (remoteParsed.serverTs > 0) {
+      serverTs.value = remoteParsed.serverTs;
+    }
   }
   // Dirty data fix: if IndexedDB or widget.data loaded HTML content with mode="simple",
   // auto-correct to "rich" so the contenteditable renders it instead of showing raw tags
   if (mode.value === "simple" && localData.value && /<[a-z][\s\S]*>/i.test(localData.value)) {
     mode.value = "rich";
   }
+  if (shouldAdoptRemote && remoteParsed) {
+    await saveToIndexedDB();
+  }
+  hasUserEdited.value = false;
+  await nextTick();
+  isHydrating.value = false;
   await refreshVersions();
 });
 
-// Auto-save wrapper (optional, but requested "Persistent Button" behavior implies manual action is the focus, 
-// but user data usually needs autosave. The prompt emphasizes the "Persistent Button" feedback.)
-// I will keep manual save for the "Persistent Button" requirement demo, and maybe autosave silently.
 let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
 watch([localData, mode], () => {
+  if (isHydrating.value || !hasUserEdited.value) return;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => {
     saveToIndexedDB();
@@ -963,7 +1177,10 @@ watch(
 
 onMounted(() => {
   updateSyncMode();
-  idleCheckTimer = setInterval(updateSyncMode, 1000);
+  idleCheckTimer = setInterval(() => {
+    leaseNowMs.value = Date.now();
+    updateSyncMode();
+  }, 1000);
   document.addEventListener("visibilitychange", handleVisibilityChange);
   document.addEventListener("pointerdown", handleDocPointerDown);
   
@@ -982,6 +1199,8 @@ onMounted(() => {
 onUnmounted(() => {
   if (pollTimer) clearTimeout(pollTimer);
   if (idleCheckTimer) clearInterval(idleCheckTimer);
+  stopLeaseRenewLoop();
+  void releaseLease(true);
   if (serverSaveTimer) clearTimeout(serverSaveTimer);
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
   if (broadcastTimer) clearTimeout(broadcastTimer);
@@ -1000,7 +1219,9 @@ onUnmounted(() => {
   unbindMemoSocketListeners();
 
   if (activityTimer) clearTimeout(activityTimer);
-  saveToServer(true, true);
+  if (hasUserEdited.value || pendingSave.value) {
+    saveToServer(true, true);
+  }
 });
 
 
@@ -1107,7 +1328,7 @@ onUnmounted(() => {
           status === 'success' ? 'bg-green-500 animate-pulse' : 'bg-[#0052D9] hover:brightness-110',
           status === 'saving' ? 'opacity-70 cursor-wait' : ''
         ]"
-        :disabled="status === 'saving'"
+        :disabled="status === 'saving' || isLockedByOther"
         title="保存"
       >
         <svg v-if="status === 'success'" class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -1120,16 +1341,35 @@ onUnmounted(() => {
       </button>
     </div>
 
+    <!-- Soft Lease Banner -->
+    <div
+      v-if="isLockedByOther && store.isLogged"
+      class="mx-2 mb-1 px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-500/30 text-[11px] text-amber-900 flex items-center justify-between gap-2 shrink-0 z-20"
+    >
+      <span class="truncate">
+        {{ activeLease?.holderLabel || "其他设备" }} 正在编辑（只读同步中）
+      </span>
+      <button
+        type="button"
+        :disabled="leaseBusy"
+        @click="takeoverEdit"
+        class="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-medium shrink-0 transition-colors cursor-pointer"
+      >
+        {{ leaseBusy ? "拉取中..." : "接管编辑" }}
+      </button>
+    </div>
+
     <!-- Content Area -->
     <div class="flex-1 min-h-0 relative">
       <Transition name="page-tear" mode="out-in">
         <div :key="mode" class="w-full h-full">
           <textarea
             v-if="mode === 'simple'"
+            ref="simpleTextareaRef"
             v-model="localData"
             class="w-full h-full bg-transparent resize-none outline-none text-sm placeholder-gray-600 font-medium p-4 pt-4"
-            :placeholder="store.isLogged ? '写点什么...' : '请先登录'"
-            :readonly="!store.isLogged"
+            :placeholder="store.isLogged ? (isLockedByOther ? '只读同步中...' : '写点什么...') : '请先登录'"
+            :readonly="!store.isLogged || isLockedByOther"
             @focus="handleFocus"
             @blur="handleBlur"
             @input="handleInputActivity"
@@ -1140,8 +1380,8 @@ onUnmounted(() => {
             v-else
             ref="editorRef"
             v-model:content="localData"
-            :editable="store.isLogged"
-            :placeholder="store.isLogged ? '在此输入内容...' : '请先登录'"
+            :editable="store.isLogged && !isLockedByOther"
+            :placeholder="store.isLogged ? (isLockedByOther ? '只读同步中...' : '在此输入内容...') : '请先登录'"
             @focus="handleFocus"
             @blur="handleBlur"
             @input="handleInputActivity"

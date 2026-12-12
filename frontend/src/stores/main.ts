@@ -24,6 +24,8 @@ export const useMainStore = defineStore("main", () => {
   const register = auth.register;
   const logout = sync.doLogout;
   const changePassword = auth.changePassword;
+  const submitPasswordChange = auth.submitPasswordChange;
+  const setToken = auth.setToken;
   const fetchUsers = auth.fetchUsers;
   const addUser = auth.addUser;
   const deleteUser = auth.deleteUser;
@@ -136,14 +138,64 @@ export const useMainStore = defineStore("main", () => {
   const groups = computed(() => groupsStore.groups);
   const items = computed(() => groupsStore.items);
   const addGroup = groupsStore.addGroup;
-  const deleteGroup = groupsStore.deleteGroup;
+  const deleteGroup = (groupId: string, skipConfirm = false) => {
+    if (!skipConfirm && !confirm("确定删除？")) return;
+    groupsStore.deleteGroup(groupId, true);
+    widgetsStore.widgets.forEach((w) => {
+      if (w.groupId === groupId) {
+        w.groupId = undefined;
+      }
+    });
+  };
   const updateGroupTitle = groupsStore.updateGroupTitle;
   const updateGroup = groupsStore.updateGroup;
   const addItem = groupsStore.addItem;
   const updateItem = groupsStore.updateItem;
   const deleteItem = groupsStore.deleteItem;
+  const moveItemToGroup = groupsStore.moveItemToGroup;
   const cleanInvalidGroups = groupsStore.cleanInvalidGroups;
   const reorderGroups = groupsStore.reorderGroups;
+  const reorderNamedGroups = groupsStore.reorderNamedGroups;
+
+  const moveWidgetToGroup = (
+    widgetId: string,
+    targetGroupId?: string,
+    coords?: {
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+      deviceKey?: "desktop" | "tablet" | "mobile";
+    },
+  ) => {
+    const widget = widgetsStore.widgets.find((w) => w.id === widgetId);
+    if (!widget) return;
+    widget.groupId = targetGroupId && targetGroupId !== "__canvas__" ? targetGroupId : undefined;
+    if (coords) {
+      const key = coords.deviceKey || "desktop";
+      const nextW = coords.w ?? widget.layouts?.[key]?.w ?? widget.w ?? widget.colSpan ?? 1;
+      const nextH = coords.h ?? widget.layouts?.[key]?.h ?? widget.h ?? widget.rowSpan ?? 1;
+      const layouts = { ...(widget.layouts || {}) };
+      if (coords.x !== undefined && coords.y !== undefined) {
+        layouts[key] = { x: coords.x, y: coords.y, w: nextW, h: nextH };
+      } else {
+        delete layouts[key];
+      }
+      widget.layouts = layouts;
+      if (key === "desktop") {
+        widget.x = coords.x;
+        widget.y = coords.y;
+        widget.w = nextW;
+        widget.h = nextH;
+        widget.colSpan = nextW;
+        widget.rowSpan = nextH;
+      }
+    } else {
+      widget.x = undefined;
+      widget.y = undefined;
+      widget.layouts = undefined;
+    }
+  };
 
   // ---- Widgets ----
   const widgets = computed({
@@ -159,14 +211,27 @@ export const useMainStore = defineStore("main", () => {
     sync.markDirty();
   };
   const saveSingleWidget = (widgetId: string, payload: Record<string, unknown>) =>
-    widgetsStore.saveSingleWidget(widgetId, payload, getHeaders, {
-      get value() {
-        return sync.dataVersion;
+    widgetsStore.saveSingleWidget(
+      widgetId,
+      payload,
+      getHeaders,
+      {
+        get value() {
+          return sync.dataVersion;
+        },
+        set value(v: number) {
+          sync.dataVersion = v;
+        },
       },
-      set value(v: number) {
-        sync.dataVersion = v;
+      {
+        get value() {
+          return sync.navVersion;
+        },
+        set value(v: number) {
+          sync.navVersion = v;
+        },
       },
-    });
+    );
 
   // ---- Sync / WS ----
   const isConnected = computed(() => sync.isConnected);
@@ -175,6 +240,13 @@ export const useMainStore = defineStore("main", () => {
   const wsOpen = sync.wsOpen;
   const status = computed(() => sync.status);
   const dataVersion = computed(() => sync.dataVersion);
+  const navVersion = computed(() => sync.navVersion);
+  const widgetVersions = computed(() => sync.widgetVersions);
+  const widgetLeases = computed(() => sync.widgetLeases);
+  const clientId = computed(() => sync.clientId);
+  const deviceLabel = computed(() => sync.deviceLabel);
+  const setWidgetLease = sync.setWidgetLease;
+  const syncWithManifest = sync.syncWithManifest;
   const pendingServerVersion = computed(() => sync.pendingServerVersion);
   const rssFeeds = computed({
     get: () => sync.rssFeeds,
@@ -271,7 +343,9 @@ export const useMainStore = defineStore("main", () => {
     login,
     register,
     logout,
+    setToken,
     changePassword,
+    submitPasswordChange,
     fetchUsers,
     addUser,
     deleteUser,
@@ -309,8 +383,11 @@ export const useMainStore = defineStore("main", () => {
     addItem,
     updateItem,
     deleteItem,
+    moveItemToGroup,
+    moveWidgetToGroup,
     cleanInvalidGroups,
     reorderGroups,
+    reorderNamedGroups,
     // Widgets
     widgets,
     mergedWidgets,
@@ -324,6 +401,13 @@ export const useMainStore = defineStore("main", () => {
     wsOpen,
     status,
     dataVersion,
+    navVersion,
+    widgetVersions,
+    widgetLeases,
+    clientId,
+    deviceLabel,
+    setWidgetLease,
+    syncWithManifest,
     pendingServerVersion,
     rssFeeds,
     rssCategories,

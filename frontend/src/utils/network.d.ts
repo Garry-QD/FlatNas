@@ -11,7 +11,7 @@ export function classifyNetworkTarget(
 ): NetworkTargetType;
 
 export function detectNetworkByLatency(
-  measuredLatencyMs: number,
+  measuredLatencyMs: number | null | undefined,
   thresholdMs?: number,
 ): "lan" | "wan" | "unknown";
 
@@ -21,10 +21,12 @@ export function getNetworkConfig(appConfig?: {
   internalDomains?: string;
   networkRules?: string;
   networkPresets?: Record<string, boolean>;
+  whitelistLatencyMode?: boolean;
   latencyThresholdMs?: number;
 }, localForceNetworkMode?: "auto" | "lan" | "wan" | "latency"): {
   internalDomains: string;
   networkRules: string;
+  whitelistLatencyMode: boolean;
   forceNetworkMode: "auto" | "lan" | "wan" | "latency";
   latencyThresholdMs: number;
 };
@@ -33,11 +35,13 @@ export function computeEffectiveNetworkMode(
   hostname: string,
   clientIp: string,
   clientIpSource: string,
-  measuredLatencyMs: number,
+  measuredLatencyMs: number | null | undefined,
   config?: {
     internalDomains?: string;
     networkRules?: string;
+    whitelistLatencyMode?: boolean;
     forceNetworkMode?: "auto" | "lan" | "wan" | "latency";
     latencyThresholdMs?: number;
+    viaCdn?: boolean;
   },
-): { isLan: boolean; reason: string; measuredLatencyMs: number };
+): { isLan: boolean; reason: string; measuredLatencyMs: number | null | undefined };

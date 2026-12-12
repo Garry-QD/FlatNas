@@ -11,9 +11,10 @@ type User struct {
 }
 
 type Group struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
-	Items []Item `json:"items"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	IsPublic bool   `json:"isPublic"`
+	Items    []Item `json:"items"`
 }
 
 type Item struct {

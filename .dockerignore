@@ -15,11 +15,33 @@ flatnas-helper/node_modules
 backend/*.exe
 backend/flatnas-backend
 backend/flatnas-linux
+backend/flatnas-server
+backend/flatnas-server-*
 backend/server.exe
 backend/server_debug.exe
 backend/server_run.exe
 backend/debug_weather.exe
+server/*.exe
 *.exe
+docker_images/
+release_pack_*/
+*.zip
+*.tar.gz
+
+# Runtime User Data, Media & Local Dev Directories
+# Note: keep server/public available for Dockerfile COPY server/public
+server/data/
+server/PC/
+server/APP/
+server/music/
+server/doc/
+server/daily-bing/
+debian/
+win/
+go/
+frontend/tmp/
+frontend/server/
+flatnas-helper/
 
 # Logs
 *.log

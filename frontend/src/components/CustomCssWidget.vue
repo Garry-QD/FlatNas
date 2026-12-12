@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, computed } from "vue";
+import DOMPurify from "dompurify";
 import type { WidgetConfig } from "../types";
 import { useMainStore } from "@/stores/main";
 
@@ -129,6 +130,7 @@ const destroyWidgetJs = () => {
 
 const applyWidgetJs = () => {
   destroyWidgetJs();
+  if (!store.isLogged) return;
   const src = jsContent.value?.trim();
   if (!src) return;
 
@@ -278,6 +280,8 @@ const handleFileUpload = (event: Event) => {
   reader.readAsText(file);
 };
 
+const sanitizedHtmlContent = computed(() => DOMPurify.sanitize(htmlContent.value || ""));
+
 onMounted(() => {
   applyStyles();
   applyWidgetJs();
@@ -291,7 +295,14 @@ onUnmounted(() => {
 
 watch(
   () => store.isLogged,
-  (val) => { if (!val) isEditing.value = false; },
+  (val) => {
+    if (!val) {
+      isEditing.value = false;
+      destroyWidgetJs();
+    } else {
+      applyWidgetJs();
+    }
+  },
   { immediate: true },
 );
 </script>
@@ -305,7 +316,7 @@ watch(
     <div
       v-if="!isEditing"
       class="w-full h-full overflow-auto custom-content"
-      v-html="htmlContent"
+      v-html="sanitizedHtmlContent"
     ></div>
 
     <!-- Edit Overlay Button -->

@@ -2,24 +2,37 @@
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import type { WidgetConfig } from "@/types";
 import { useMainStore } from "../stores/main";
+import { formatLocalDateTimeInput } from "@/utils/widgetRegistry";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 
 const props = defineProps<{ widget: WidgetConfig }>();
 const store = useMainStore();
+
+const resolveCountUpStartTime = (data?: Record<string, any>): string => {
+  if (!data) return "";
+  if (typeof data.startTime === "string" && data.startTime.trim()) return data.startTime;
+  if (typeof data.startDate === "string" && data.startDate.trim()) return data.startDate;
+  return "";
+};
 
 // Initialize data structure
 const initData = () => {
   const w = store.widgets.find((item) => item.id === props.widget.id);
   if (w && !w.data) {
     w.data = {
-      startTime: new Date().toISOString().slice(0, 16), // Default to now
+      startTime: formatLocalDateTimeInput(), // Default to local time
       title: "正计时",
       style: "card",
+      displayFormat: "d-hms",
       isRunning: false,
       totalPauseDuration: 0,
       pauseStartTime: null,
     };
   } else if (w && w.data) {
+    // Legacy compatibility: migrate startDate -> startTime
+    if (!w.data.startTime && typeof w.data.startDate === "string" && w.data.startDate.trim()) {
+      w.data.startTime = w.data.startDate;
+    }
     // Ensure new fields exist for migration
     if (w.data.isRunning === undefined) w.data.isRunning = false;
     if (w.data.totalPauseDuration === undefined) w.data.totalPauseDuration = 0;
@@ -45,13 +58,15 @@ const formData = ref({
 });
 
 const openConfig = () => {
-  const data = props.widget.data || {
-    startTime: new Date().toISOString().slice(0, 16),
-    title: "正计时",
+  const data = props.widget.data || {};
+  const resolvedStart = resolveCountUpStartTime(data) || formatLocalDateTimeInput();
+  formData.value = {
     style: "card",
     displayFormat: "d-hms",
+    title: "正计时",
+    ...data,
+    startTime: resolvedStart,
   };
-  formData.value = { ...data };
   showConfig.value = true;
 };
 
@@ -151,7 +166,8 @@ const diffCalendarParts = (startDate: Date, endDate: Date) => {
 
 const calculate = () => {
   const data = props.widget.data;
-  if (!data || !data.startTime) return;
+  const rawStart = resolveCountUpStartTime(data);
+  if (!data || !rawStart) return;
 
   const now = Date.now();
   let effectiveNow = now;
@@ -161,7 +177,8 @@ const calculate = () => {
     effectiveNow = data.pauseStartTime;
   }
 
-  const start = new Date(data.startTime).getTime();
+  const start = new Date(rawStart).getTime();
+  if (!Number.isFinite(start)) return;
   // Effective start time shifts by total pause duration
   const effectiveStart = start + (data.totalPauseDuration || 0);
 

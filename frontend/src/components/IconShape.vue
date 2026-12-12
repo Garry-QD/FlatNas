@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
+import DOMPurify from "dompurify";
 import { useMainStore } from "../stores/main";
 
 // 生成唯一ID，避免多个组件实例间clipPath冲突
@@ -25,6 +26,8 @@ const imgGeometry = computed(() => {
   return { x: pos, y: pos, width: dim, height: dim };
 });
 
+const SVG_ICON_PATTERN = /^\s*(?:<!--[\s\S]*?-->\s*)*<svg\b/i;
+
 const isImg = computed(() => {
   const s = props.icon || "";
   return (
@@ -34,7 +37,7 @@ const isImg = computed(() => {
       s.startsWith("blob:") ||
       s.includes("/") ||
       s.includes(".")) &&
-    !s.trim().startsWith("<svg")
+    !SVG_ICON_PATTERN.test(s)
   );
 });
 
@@ -42,6 +45,9 @@ const finalIcon = computed(() => {
   const icon = props.icon || "";
   if (isImg.value) {
     return store.getAssetUrl(icon);
+  }
+  if (SVG_ICON_PATTERN.test(icon)) {
+    return DOMPurify.sanitize(icon, { USE_PROFILES: { svg: true, svgFilters: true } });
   }
   return icon;
 });
@@ -81,7 +87,7 @@ const fallbackText = computed(() => {
 
 const isSvg = computed(() => {
   const s = props.icon || "";
-  return !!s && s.trim().startsWith("<svg");
+  return !!s && SVG_ICON_PATTERN.test(s);
 });
 
 const textScale = computed(() => ((props.size ?? 48) >= 48 ? 0.52 : 0.56) * scaleVal.value);

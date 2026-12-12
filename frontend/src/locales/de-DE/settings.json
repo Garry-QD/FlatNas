@@ -314,6 +314,7 @@
     "hot": "Trending",
     "rss": "RSS-Feed",
     "docker": "Docker-Verwaltung",
+    "system-status": "Systemstatus",
     "custom-css": "Benutzerdefinierte Komponente",
     "music": "Daoliyu Music",
     "amap-weather": "Amap-Wetter",
@@ -341,6 +342,7 @@
     "hot": "Hot",
     "rss": "RSS",
     "docker": "Dock",
+    "system-status": "Sys",
     "custom-css": "CSS",
     "music": "Mus",
     "amap-weather": "Wet",
@@ -1286,9 +1288,5 @@
     "switchEffect": "Effekt wechseln",
     "noLyrics": "Kein Songtext",
     "title": "Daoli-Fish-Musik"
-  },
-  "iconSelectionModal": {
-    "title": "Icon auswählen",
-    "loading": "Laden..."
   }
 }

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from "vue";
-import { useStorage } from "@vueuse/core";
 import { useI18n } from "vue-i18n";
 import { useMainStore } from "../stores/main";
 import { useI18nStore, type SupportedLocale } from "@/stores/i18n";
@@ -8,17 +7,15 @@ import type { WidgetConfig, NavGroup, NavItem } from "@/types";
 import IconUploader from "./IconUploader.vue";
 import WallpaperLibrary from "./WallpaperLibrary.vue";
 import PasswordConfirmModal from "./PasswordConfirmModal.vue";
-import DockerWidget from "./DockerWidget.vue";
-import ProxyToggle from "./ProxyToggle.vue";
+import DockerManageModal from "./DockerManageModal.vue";
 import SystemStatusWidget from "./SystemStatusWidget.vue";
-import RssSettings from "./RssSettings.vue";
-import SearchSettings from "./SearchSettings.vue";
+import PortScanSettings from "./PortScanSettings.vue";
 import ScriptManager from "./ScriptManager.vue";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 import { DEFAULT_NETWORK_RULES, NETWORK_PRESET_RULES } from "@/utils/network";
-import { createDefaultWidgetList } from "@/utils/widgetUtils";
 import { toApiUrl } from "@/utils/runtimeUrls";
-import daoliyuLogo from "@/assets/daoliyu.svg";
+import { normalizeIncomingWidgets } from "@/utils/widgetUtils";
+import { stripForceNetworkMode } from "@/utils/storeHelpers";
 
 const { t } = useI18n();
 const props = defineProps<{ show: boolean }>();
@@ -240,14 +237,6 @@ const daylightMaskPercent = computed({
     store.markDirty();
   },
 });
-const musicVolume = useStorage<number>("flat-nas-music-volume", 0.7);
-const musicVolumePercent = computed({
-  get: () => Math.round((musicVolume.value ?? 0.7) * 100),
-  set: (val: number) => {
-    const v = Number.isFinite(val) ? val : 70;
-    musicVolume.value = Math.min(1, Math.max(0, v / 100));
-  },
-});
 const cardBorderHoverPreview = computed(() =>
   store.appConfig.cardBorderColor && store.appConfig.cardBorderColor !== "transparent"
     ? store.appConfig.cardBorderColor
@@ -335,30 +324,6 @@ const handleNavWheel = (e: WheelEvent) => {
 const dockerWidget = computed(() => store.widgets.find((w) => w.type === "docker"));
 const systemStatusWidget = computed(() => store.widgets.find((w) => w.type === "system-status"));
 const musicWidget = computed(() => store.widgets.find((w) => w.type === "music"));
-const multiOpenWidgetTypes = ["iframe", "countdown", "countup", "amap-weather"];
-const dedicatedWidgetTypes = ["docker"];
-const isSingleOpenWidget = (type: string) =>
-  !multiOpenWidgetTypes.includes(type) && !dedicatedWidgetTypes.includes(type);
-const isDockerComponentCreated = computed(() => !!dockerWidget.value);
-const isDockerComponentEnabled = computed(() => !!dockerWidget.value && dockerWidget.value.enable);
-const sortedWidgets = computed(() => {
-  const list = [...store.widgets];
-  const playerIndex = list.findIndex((w) => w.type === "player");
-  if (playerIndex > -1) {
-    const [player] = list.splice(playerIndex, 1);
-    if (player) {
-      list.unshift(player);
-    }
-  }
-  return list;
-});
-const singleOpenWidgets = computed(() =>
-  sortedWidgets.value.filter((w) => isSingleOpenWidget(w.type)),
-);
-const shouldShowSingleWidgetDiagnostic = computed(() => singleOpenWidgets.value.length <= 2);
-const singleWidgetDiagnosticTypes = computed(() =>
-  singleOpenWidgets.value.map((w) => w.type).join("、") || "无",
-);
 
 // Debug Active Tab
 watch(activeTab, (val) => {
@@ -387,22 +352,6 @@ onUnmounted(() => {
 const testWeatherResult = ref<{ success: boolean; message: string } | null>(null);
 const isTestingWeather = ref(false);
 
-const tempInputs = ref<Record<string, string>>({});
-
-const updateTempInput = (key: string, value: string) => {
-  tempInputs.value[key] = value;
-};
-
-const confirmTempInput = (w: WidgetConfig, field: string, key: string) => {
-  if (tempInputs.value[key] !== undefined) {
-    if (!w.data) w.data = {};
-    w.data[field] = tempInputs.value[key];
-    store.markDirty();
-    // Clear temp input so it falls back to the saved value
-    delete tempInputs.value[key];
-  }
-};
-
 const testMusicAuthResult = ref<{ success: boolean; message: string } | null>(null);
 const isTestingMusicAuth = ref(false);
 
@@ -417,16 +366,6 @@ watch(
   },
   { immediate: true },
 );
-
-const scrollToMusicSettings = () => {
-  activeTab.value = "lucky-stun";
-  setTimeout(() => {
-    const el = document.getElementById("music-settings");
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-  }, 100);
-};
 
 const setMusicSize = (cols: number, rows: number) => {
   const index = store.widgets.findIndex((w) => w.type === "music");
@@ -651,19 +590,33 @@ const toggleDockerSystemEnabled = async (checked: boolean) => {
   }
 };
 
-const toggleDockerMock = (checked: boolean) => {
-  const w = dockerWidget.value;
-  if (w) {
-    if (!w.data) w.data = {};
-    w.data.useMock = checked;
-    store.markDirty();
+const ensureDockerConfigRecord = (): WidgetConfig => {
+  let w = store.widgets.find((item) => item.type === "docker" || item.id === "docker");
+  if (!w) {
+    w = {
+      id: "docker",
+      type: "docker",
+      enable: false,
+      isPublic: true,
+      colSpan: 1,
+      rowSpan: 2,
+      data: { useMock: false },
+    };
+    store.widgets.push(w);
   }
+  if (!w.data) w.data = {};
+  return w;
+};
+
+const toggleDockerMock = (checked: boolean) => {
+  const w = ensureDockerConfigRecord();
+  w.data!.useMock = checked;
+  store.markDirty();
 };
 
 // Delete Confirmation Logic
 const showDeleteWidgetConfirm = ref(false);
 const widgetToDeleteId = ref("");
-const editingOpacityId = ref<string | null>(null);
 
 const confirmRemoveWidget = () => {
   const index = store.widgets.findIndex((w) => w.id === widgetToDeleteId.value);
@@ -675,100 +628,6 @@ const confirmRemoveWidget = () => {
   widgetToDeleteId.value = "";
 };
 const fileInput = ref<HTMLInputElement | null>(null);
-const uploadStatus = ref("");
-const musicManagerOpen = ref(false);
-const isMusicListLoading = ref(false);
-const musicFiles = ref<string[]>([]);
-const musicManagerStatus = ref("");
-
-const fetchMusicFiles = async () => {
-  isMusicListLoading.value = true;
-  musicManagerStatus.value = "";
-  try {
-    const res = await fetch("/api/music-list");
-    if (!res.ok) throw new Error(String(res.status));
-    const list = (await res.json()) as unknown;
-    musicFiles.value = Array.isArray(list) ? list.map((x) => String(x)) : [];
-  } catch {
-    musicFiles.value = [];
-    musicManagerStatus.value = t('settings.messages.fetchFailed');
-  } finally {
-    isMusicListLoading.value = false;
-  }
-};
-
-const toggleMusicManager = async () => {
-  musicManagerOpen.value = !musicManagerOpen.value;
-  if (musicManagerOpen.value) {
-    await fetchMusicFiles();
-  }
-};
-
-const deleteMusicFile = async (filePath: string) => {
-  if (!filePath) return;
-  // Removed native confirm as per user request for cleaner UI
-  try {
-    const token = localStorage.getItem("flat-nas-token");
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
-    const res = await fetch("/api/music", {
-      method: "DELETE",
-      headers,
-      body: JSON.stringify({ path: filePath }),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || String(res.status));
-    }
-    await fetchMusicFiles();
-  } catch (e: unknown) {
-    console.error(e);
-    const msg = e instanceof Error ? e.message : String(e);
-    alert(`${t('settings.messages.deleteFailed')}: ${msg}`);
-  }
-};
-
-const uploadMusic = async (event: Event) => {
-  const files = (event.target as HTMLInputElement).files;
-  if (!files || files.length === 0) return;
-
-  const formData = new FormData();
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i];
-    if (file) {
-      formData.append("files", file);
-    }
-  }
-
-  uploadStatus.value = `${t('settings.messages.uploading')} ${files.length} ${t('settings.messages.files')}`;
-  try {
-    const token = localStorage.getItem("flat-nas-token");
-    const headers: Record<string, string> = {};
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
-    const res = await fetch("/api/music/upload", {
-      method: "POST",
-      headers,
-      body: formData,
-    });
-    const data = await res.json();
-    if (data.success) {
-      uploadStatus.value = `${t('settings.messages.uploadSuccess')} ${data.count} ${t('settings.messages.files')}`;
-      if (musicManagerOpen.value) {
-        await fetchMusicFiles();
-      }
-      setTimeout(() => {
-        uploadStatus.value = "";
-      }, 3000);
-    } else {
-      uploadStatus.value = `${t('settings.messages.uploadFailed')}: ${data.error || t('settings.messages.weatherUnknown')}`;
-    }
-  } catch (e) {
-    console.error(e);
-    uploadStatus.value = t('settings.messages.uploadError');
-  }
-};
 
 const formatDockerConnectionError = (error: string, socketPath?: string) => {
   const lower = error.toLowerCase();
@@ -809,6 +668,38 @@ const checkDockerConnection = async () => {
 };
 
 const isExportingDockerLogs = ref(false);
+const showDockerManageModal = ref(false);
+const dockerHostDraft = ref(store.systemConfig.dockerHost || "");
+const isSavingDockerHost = ref(false);
+
+watch(
+  () => store.systemConfig.dockerHost,
+  (val) => {
+    dockerHostDraft.value = val || "";
+  },
+);
+
+const boundDockerCardsCount = computed(() =>
+  store.groups.reduce(
+    (sum, g) => sum + g.items.filter((i) => Boolean(i.containerId || i.containerName)).length,
+    0,
+  ),
+);
+
+const saveDockerHostConfig = async (preset?: string) => {
+  if (typeof preset === "string") dockerHostDraft.value = preset;
+  isSavingDockerHost.value = true;
+  try {
+    const ok = await store.updateSystemConfig({ dockerHost: dockerHostDraft.value.trim() });
+    if (ok) {
+      await checkDockerConnection();
+    } else {
+      alert("保存 Docker Host 失败（需要管理员权限）");
+    }
+  } finally {
+    isSavingDockerHost.value = false;
+  }
+};
 const exportDockerLogs = async () => {
   if (isExportingDockerLogs.value) return;
   if (!isDockerSystemEnabled.value) {
@@ -879,21 +770,15 @@ const handleLogin = async () => {
 const handleChangePassword = () => {
   if (!newPasswordInput.value || newPasswordInput.value.length < 4) return alert(t('settings.validation.passwordMin'));
   requestAuth(async () => {
-    store.changePassword(newPasswordInput.value);
-    store.markDirty();
-    await store.saveData(true);
-    alert(t('settings.messages.passwordChanged'));
-    newPasswordInput.value = "";
+    try {
+      await store.submitPasswordChange(newPasswordInput.value);
+      alert(t('settings.messages.passwordChanged'));
+      newPasswordInput.value = "";
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : t('settings.validation.enterPassword');
+      alert(msg);
+    }
   }, t('settings.messages.confirmPassword'));
-};
-
-const onMobileDockerDisplayChange = (e: Event) => {
-  const checked = (e.target as HTMLInputElement | null)?.checked ?? false;
-  const w = dockerWidget.value;
-  if (w) {
-    w.hideOnMobile = !checked;
-    store.markDirty();
-  }
 };
 
 const handleUltrawideChange = (e: Event) => {
@@ -1191,75 +1076,6 @@ onMounted(() => {
   store.fetchLuckyStunData();
 });
 
-const isUnknownWidget = (type: string) => {
-  const knownTypes = [
-    "clock",
-    "weather",
-    "clockweather",
-    "calendar",
-    "memo",
-    "search",
-    "quote",
-    "bookmarks",
-    "todo",
-    "calculator",
-    "ip",
-    "player",
-    "hot",
-    "rss",
-    "sidebar",
-    "iframe",
-    "countdown",
-    "countup",
-    "amap-weather",
-    "docker",
-    "system-status",
-    "status-monitor",
-    "file-transfer",
-    "music",
-  ];
-
-  return !knownTypes.includes(type);
-};
-
-const restoreMissingWidgets = () => {
-  const defaultWidgets = createDefaultWidgetList(store.isLogged);
-
-  let addedCount = 0;
-  defaultWidgets.forEach((def) => {
-    const exists = store.widgets.some((w) => w.type === def.type);
-    if (!exists) {
-      store.widgets.push(def);
-      addedCount++;
-    }
-  });
-
-  if (addedCount > 0) {
-    store.markDirty();
-    alert(`${t('settings.messages.componentsRestored')} ${addedCount} ${t('settings.messages.missingComponents')}`);
-} else {
-  alert(t('settings.messages.noMissingComponents'));
-  }
-};
-
-const addCustomCssWidget = () => {
-  const newId = "custom-css-" + Date.now();
-  store.widgets.push({
-    id: newId,
-    type: "custom-css",
-    enable: true,
-    data: {
-      title: t('settings.messages.customComponentTitle'),
-      html: t('settings.messages.customComponentHtml'),
-      css: ".my-custom-component {\n  padding: 10px;\n  background: linear-gradient(to right, #e0eafc, #cfdef3);\n  border-radius: 8px;\n  text-align: center;\n  height: 100%;\n  display: flex;\n  flex-direction: column;\n  justify-content: center;\n}\n.my-custom-component h3 {\n  margin: 0 0 5px 0;\n  color: #333;\n}",
-    },
-    colSpan: 1,
-    rowSpan: 1,
-    isPublic: true,
-  });
-  store.markDirty();
-};
-
 const addAmapWeatherWidget = () => {
   const newId = "amap-weather-" + Date.now();
   store.widgets.push({
@@ -1287,26 +1103,6 @@ const addMusicWidget = () => {
     isPublic: true,
   });
   store.markDirty();
-};
-
-const enableDockerWidget = () => {
-  const def: WidgetConfig = {
-    id: "docker",
-    type: "docker",
-    enable: true,
-    isPublic: true,
-    colSpan: 1,
-    rowSpan: 1,
-    data: { useMock: false },
-  };
-  const exists = store.widgets.find((w) => w.type === "docker");
-  if (!exists) {
-    store.widgets.push(def);
-    store.markDirty();
-  } else {
-    exists.enable = true;
-    store.markDirty();
-  }
 };
 
 const toggleSystemStatusMock = (checked: boolean) => {
@@ -1464,6 +1260,7 @@ const handleFileChange = (event: Event) => {
           ) => ({
             id: Date.now().toString() + "_" + gIdx,
             title: g.title || "New Group",
+            isPublic: true,
             items: (g.children || []).map(
               (
                 c: {
@@ -1517,7 +1314,27 @@ const handleFileChange = (event: Event) => {
           ...item,
           isPublic: item.isPublic ?? true,
         }));
-        data.groups = [{ id: Date.now().toString(), title: "默认分组", items: items }];
+        data.groups = [{ id: Date.now().toString(), title: "默认分组", isPublic: true, items: items }];
+      } else if (Array.isArray(data.groups)) {
+        data.groups = data.groups.map((g: NavGroup) => ({
+          ...g,
+          isPublic: typeof g.isPublic === "boolean" ? g.isPublic : true,
+          items: Array.isArray(g.items)
+            ? g.items.map((item: NavItem) => ({
+                ...item,
+                isPublic: typeof item.isPublic === "boolean" ? item.isPublic : true,
+              }))
+            : [],
+        }));
+      }
+      if (data.appConfig && typeof data.appConfig === "object") {
+        data.appConfig = {
+          ...stripForceNetworkMode(store.appConfig as unknown as Record<string, unknown>),
+          ...(data.appConfig as Record<string, unknown>),
+        };
+      }
+      if (Array.isArray(data.widgets)) {
+        data.widgets = normalizeIncomingWidgets(data.widgets as WidgetConfig[], true);
       }
       if ("password" in data) {
         delete data.password;
@@ -1619,6 +1436,66 @@ const handleReset = async () => {
   }, "请输入密码以确认恢复初始化");
 };
 
+const isCleaningIconCache = ref(false);
+
+const formatCacheBytes = (bytes: number): string => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+};
+
+const handleCleanIconCache = async () => {
+  if (isCleaningIconCache.value || !hasAdminAccess.value) return;
+  isCleaningIconCache.value = true;
+  try {
+    const dryRes = await fetch("/api/icon-cache/gc", {
+      method: "POST",
+      headers: store.getHeaders(),
+      body: JSON.stringify({ dryRun: true }),
+    });
+    const dryData = await dryRes.json().catch(() => null);
+    if (!dryRes.ok || !dryData?.success) {
+      throw new Error(dryData?.error || `HTTP ${dryRes.status}`);
+    }
+
+    const deletedCount = Number(dryData.deletedCount || 0);
+    const scannedFiles = Number(dryData.scannedFiles || 0);
+    const skippedRecent = Number(dryData.skippedRecentCount || 0);
+    const freedText = formatCacheBytes(Number(dryData.freedBytes || 0));
+
+    if (deletedCount === 0) {
+      alert(
+        `当前没有可清理的未使用图标缓存（共扫描 ${scannedFiles} 个文件，24 小时内受保护跳过 ${skippedRecent} 个）。`,
+      );
+      return;
+    }
+
+    const confirmed = window.confirm(
+      `扫描完成：发现 ${deletedCount} 个超过 24 小时且未被任何配置引用的图标缓存，预计可释放 ${freedText}（另保护跳过 ${skippedRecent} 个 24 小时内文件）。\n\n确认立即清理吗？`,
+    );
+    if (!confirmed) return;
+
+    const runRes = await fetch("/api/icon-cache/gc", {
+      method: "POST",
+      headers: store.getHeaders(),
+      body: JSON.stringify({ dryRun: false }),
+    });
+    const runData = await runRes.json().catch(() => null);
+    if (!runRes.ok || !runData?.success) {
+      throw new Error(runData?.error || `HTTP ${runRes.status}`);
+    }
+    alert(
+      `图标缓存清理完成：共删除 ${Number(runData.deletedCount || 0)} 个文件，释放 ${formatCacheBytes(Number(runData.freedBytes || 0))}。`,
+    );
+  } catch (e: unknown) {
+    const err = e as Error;
+    alert("清理图标缓存失败: " + (err.message || "未知错误"));
+  } finally {
+    isCleaningIconCache.value = false;
+  }
+};
+
 const handleSaveAsDefault = async () => {
   requestAuth(async () => {
     // 密码验证通过后直接执行
@@ -1686,66 +1563,9 @@ onMounted(() => {
   normalizeFileTransferWidgets();
 });
 
-const addIframeWidget = () => {
-  const newId = "w-" + Date.now();
-  store.widgets.push({
-    id: newId,
-    type: "iframe",
-    enable: true,
-    data: { url: "" },
-    colSpan: 2,
-    rowSpan: 2,
-    isPublic: true,
-  });
-  store.markDirty();
-};
-
-const addCountdownWidget = () => {
-  const newId = "w-cd-" + Date.now();
-  store.widgets.push({
-    id: newId,
-    type: "countdown",
-    enable: true,
-    data: {
-      targetDate: "",
-      title: "重要时刻",
-      style: "card",
-    },
-    colSpan: 1,
-    rowSpan: 1,
-    isPublic: true,
-  });
-  store.markDirty();
-};
-
-const addCountUpWidget = () => {
-  const newId = "w-cup-" + Date.now();
-  store.widgets.push({
-    id: newId,
-    type: "countup",
-    enable: true,
-    data: {
-      startTime: new Date().toISOString().slice(0, 16),
-      title: "正计时",
-      style: "card",
-      isRunning: false,
-      totalPauseDuration: 0,
-      pauseStartTime: null,
-    },
-    colSpan: 1,
-    rowSpan: 1,
-    isPublic: true,
-  });
-  store.markDirty();
-};
-
 const removeWidget = (id: string) => {
   widgetToDeleteId.value = id;
   showDeleteWidgetConfirm.value = true;
-};
-
-const deleteWidget = (id: string) => {
-  removeWidget(id);
 };
 
 // Wallpaper Library Logic
@@ -1928,29 +1748,7 @@ watch(activeTab, (val) => {
           >
             {{ $t('settings.tabs.style') }}
           </button>
-          <button
-            @click="activeTab = 'widgets'"
-            :class="
-              activeTab === 'widgets'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.widgets') }}
-          </button>
 
-          <button
-            @click="activeTab = 'universal-window'"
-            :class="
-              activeTab === 'universal-window'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.universalWindow') }}
-          </button>
           <button
             @click="activeTab = 'docker'"
             :class="
@@ -1984,6 +1782,17 @@ watch(activeTab, (val) => {
             class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 rounded-lg"
           >
             {{ $t('settings.tabs.network') }}
+          </button>
+          <button
+            @click="activeTab = 'port-scan'"
+            :class="
+              activeTab === 'port-scan'
+                ? 'selected-outline text-gray-900'
+                : 'border border-transparent text-gray-600 hover:bg-gray-50'
+            "
+            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
+          >
+            端口扫描
           </button>
           <button
             @click="activeTab = 'lucky-stun'"
@@ -2458,412 +2267,122 @@ watch(activeTab, (val) => {
             </div>
           </div>
 
-          <div v-if="activeTab === 'widgets'" class="space-y-4">
-            <div class="flex items-center justify-between mb-4 mr-8">
-              <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                {{ $t('settings.sections.desktopWidgets') }}
-              </h4>
-              <div class="flex items-center gap-3 text-xs mr-[10px]">
-                <button
-                  @click="restoreMissingWidgets"
-                  class="text-gray-600 hover:text-gray-900 underline mr-2"
-                >
-                  恢复默认组件
-                </button>
-                <button
-                  @click="addCustomCssWidget"
-                  class="text-gray-600 hover:text-gray-900 underline mr-2"
-                >
-                  + 自定义组件
-                </button>
-              </div>
-            </div>
-
-            <div
-              v-if="shouldShowSingleWidgetDiagnostic"
-              class="rounded-xl border border-amber-200 bg-amber-50/80 p-4 text-sm text-amber-900"
-            >
-              <div class="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-                <div class="space-y-1">
-                  <div class="font-bold">{{ $t('settings.sections.singleWidgetDiagnostic') }}</div>
-                  <p class="text-xs leading-relaxed text-amber-800">
-                    {{ $t('settings.sections.singleWidgetDiagnosticDesc', { count: singleOpenWidgets.length, total: store.widgets.length, types: singleWidgetDiagnosticTypes }) }}
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  @click="restoreMissingWidgets"
-                  class="shrink-0 rounded-lg bg-amber-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-amber-700"
-                >
-                  恢复默认组件
-                </button>
-              </div>
-            </div>
-
-            <!-- Normal Widgets Grid -->
-            <div class="grid grid-cols-2 md:grid-cols-4 gap-3 md:gap-4">
-              <template v-for="w in singleOpenWidgets" :key="w.id">
-                <div
-                  :class="[
-                    'border border-gray-100 rounded-xl bg-white/60 hover:shadow-md transition-all relative',
-                    w.type === 'player'
-                      ? 'col-span-2 md:col-span-4 flex flex-col gap-3 p-4 md:grid md:grid-cols-[auto_1fr_auto] md:items-center md:gap-4'
-                      : 'flex flex-col items-stretch gap-2 p-3',
-                  ]"
-                >
-                  <button
-                    v-if="isUnknownWidget(w.type)"
-                    @click="deleteWidget(w.id)"
-                    class="absolute top-1 right-1 w-5 h-5 flex items-center justify-center bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-full text-xs transition-colors z-20"
-                    :title="$t('settings.sections.deleteWidget')"
-                  >
-                    ✕
-                  </button>
-                  <template v-if="w.type === 'player'">
-                    <div class="flex items-center gap-3 flex-shrink-0">
-                      <div
-                        class="w-10 h-10 rounded-full bg-gray-50 flex items-center justify-center text-sm font-medium text-gray-700 shadow-sm"
-                      >
-                        {{ $t('settings.widgetAbbr.player') }}
-                      </div>
-                      <span class="font-bold text-gray-700 text-sm">{{ $t('settings.sections.randomMusic') }}</span>
-                    </div>
-                    <div class="flex flex-wrap items-center gap-2">
-                      <label
-                        class="px-3 py-1.5 text-gray-700 text-xs rounded-lg cursor-pointer transition-colors flex items-center gap-1 whitespace-nowrap glass-chip selectable-outline"
-                      >
-                        <span>{{ $t('settings.sections.uploadMusic') }}</span>
-                        <input
-                          type="file"
-                          accept="audio/*"
-                          class="hidden"
-                          multiple
-                          @change="uploadMusic"
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        @click="toggleMusicManager"
-                        class="px-3 py-1.5 text-gray-700 text-xs rounded-lg cursor-pointer transition-colors flex items-center gap-1 whitespace-nowrap glass-chip selectable-outline"
-                      >
-                        {{ musicManagerOpen ? $t('settings.sections.collapseFiles') : $t('settings.sections.fileManagement') }} ({{ musicFiles.length }})
-                      </button>
-                      <span
-                        v-if="uploadStatus"
-                        class="text-xs"
-                        :class="(uploadStatus.includes(t('settings.messages.uploadFailed')) || uploadStatus.includes('失败')) ? 'text-red-500' : 'text-green-500'"
-                        >{{ uploadStatus }}</span
-                      >
-                    </div>
-                    <div class="flex flex-col items-stretch gap-2 md:items-end">
-                      <div class="flex items-center gap-2 justify-end">
-                        <span class="text-xs text-gray-500 whitespace-nowrap">{{ $t('settings.sections.musicVolume') }}</span>
-                        <input
-                          v-model.number="musicVolumePercent"
-                          type="range"
-                          min="0"
-                          max="100"
-                          step="1"
-                          class="w-28 h-1 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-                        />
-                      </div>
-                      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                        <div class="flex flex-col items-center gap-0.5">
-                          <span class="text-[10px] text-gray-400 scale-90">{{ $t('settings.sections.publicAccess') }}</span>
-                          <label
-                            class="relative inline-flex items-center cursor-pointer"
-                            :title="$t('settings.sections.publicAccess')"
-                            ><input type="checkbox" v-model="w.isPublic" class="sr-only peer" @change="store.saveData()" />
-                            <div
-                              class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-500"
-                            ></div
-                          ></label>
-                        </div>
-                        <div class="flex flex-col items-center gap-0.5">
-                          <span class="text-[10px] text-gray-400 scale-90">{{ $t('settings.sections.enabled') }}</span>
-                          <label
-                            class="relative inline-flex items-center cursor-pointer"
-                            :title="$t('settings.sections.enabled')"
-                            ><input type="checkbox" v-model="w.enable" class="sr-only peer" @change="store.saveData()" />
-                            <div
-                              class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-green-500"
-                            ></div
-                          ></label>
-                        </div>
-                        <div class="flex flex-col items-center gap-0.5">
-                          <span class="text-[10px] text-gray-400 scale-90">{{ $t('settings.sections.mobileAccess') }}</span>
-                          <label
-                            class="relative inline-flex items-center cursor-pointer"
-                            :title="$t('settings.sections.mobileAccess')"
-                            ><input
-                              type="checkbox"
-                              :checked="!w.hideOnMobile"
-                              class="sr-only peer"
-                              @change="
-                                (e) => {
-                                  w.hideOnMobile = !(e.target as HTMLInputElement).checked;
-                                  store.markDirty();
-                                }
-                              " />
-                            <div
-                              class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-orange-500"
-                            ></div
-                          ></label>
-                        </div>
-                        <div class="flex flex-col items-center gap-0.5">
-                          <span class="text-[10px] text-gray-400 scale-90">{{ $t('settings.sections.autoPlay') }}</span>
-                          <label
-                            class="relative inline-flex items-center cursor-pointer"
-                            :title="$t('settings.sections.autoPlayTitle')"
-                            ><input
-                              type="checkbox"
-                              v-model="store.appConfig.autoPlayMusic"
-                              @change="store.markDirty()"
-                              class="sr-only peer" />
-                            <div
-                              class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600"
-                            ></div
-                          ></label>
-                        </div>
-                      </div>
-                    </div>
-                    <div v-if="musicManagerOpen" class="md:col-start-1 md:col-span-3 space-y-2">
-                      <div class="flex items-center gap-2">
-                        <button
-                          type="button"
-                          @click="fetchMusicFiles"
-                          class="px-3 py-1.5 bg-gray-100 text-gray-700 text-xs rounded-lg cursor-pointer hover:bg-gray-200 transition-colors flex items-center gap-1 whitespace-nowrap"
-                          :disabled="isMusicListLoading"
-                        >
-                          {{ isMusicListLoading ? $t('settings.sections.refreshing') : $t('settings.sections.refreshList') }}
-                        </button>
-                        <span v-if="musicManagerStatus" class="text-xs text-red-500">{{
-                          musicManagerStatus
-                        }}</span>
-                        <span v-else class="text-xs text-gray-500"
-                          >{{ $t('settings.sections.totalFiles', { count: musicFiles.length }) }}</span
-                        >
-                      </div>
-                      <div
-                        class="border border-gray-100 rounded-xl bg-gray-50 p-3 max-h-44 overflow-auto"
-                      >
-                        <div v-if="isMusicListLoading" class="text-xs text-gray-500">{{ $t('settings.extraSections.loadingVersions') }}</div>
-                        <div v-else-if="musicFiles.length === 0" class="text-xs text-gray-500">
-                          {{ $t('settings.sections.noMusicFiles') }}
-                        </div>
-                        <div v-else class="space-y-1">
-                          <div
-                            v-for="f in musicFiles"
-                            :key="f"
-                            class="flex items-center gap-2 text-xs"
-                          >
-                            <span class="flex-1 truncate text-gray-700" :title="f">{{ f }}</span>
-                            <button
-                              type="button"
-                              class="px-2 py-1 rounded-md bg-red-50 text-red-600 hover:bg-red-100 transition-colors"
-                              @click="deleteMusicFile(f)"
-                            >
-                              {{ $t('settings.sections.delete') }}
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </template>
-                  <template v-else>
-                    <div
-                      class="flex flex-col items-center gap-1.5 scale-100 cursor-pointer hover:bg-gray-50 rounded-lg transition-colors w-full py-1"
-                      @click="
-                        w.type === 'music'
-                          ? scrollToMusicSettings()
-                          : w.type === 'system-status'
-                            ? (activeTab = 'docker')
-                            : (editingOpacityId = w.id)
-                      "
-                      :title="
-                        w.type === 'music' || w.type === 'system-status'
-                          ? $t('settings.sections.clickToSettings')
-                          : $t('settings.sections.clickToStyle')
-                      "
-                    >
-                      <template v-if="editingOpacityId === w.id">
-                        <div class="w-full px-2" @click.stop>
-                          <label class="text-[10px] text-gray-500 block mb-1"
-                            >{{ $t('settings.sections.opacity') }}
-                            {{
-                              Math.round((w.opacity ?? (w.type === "search" ? 0.9 : 1)) * 100)
-                            }}%</label
-                          >
-                          <input
-                            type="range"
-                            min="0.1"
-                            max="1"
-                            step="0.1"
-                            :value="w.opacity ?? (w.type === 'search' ? 0.9 : 1)"
-                            @input="
-                              (e) => {
-                                w.opacity = parseFloat((e.target as HTMLInputElement).value);
-                                store.markDirty();
-                              }
-                            "
-                            class="w-full h-1 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-                          />
-                          <div class="flex items-center justify-between mt-2 gap-2">
-                            <label class="text-[10px] text-gray-500">{{ $t('settings.sections.textColor') }}</label>
-                            <div class="flex items-center gap-2">
-                              <input
-                                type="color"
-                                :value="
-                                  w.textColor || (w.type === 'search' ? '#111827' : '#374151')
-                                "
-                                @input="
-                                  (e) => {
-                                    w.textColor = (e.target as HTMLInputElement).value;
-                                    store.markDirty();
-                                  }
-                                "
-                                @change="store.markDirty()"
-                                class="w-5 h-5 p-0 border-0 rounded-full cursor-pointer overflow-hidden shadow-sm"
-                                :title="$t('settings.extraSections.selectColor')"
-                              />
-                              <button
-                                v-if="w.textColor"
-                                @click.stop="
-                                  w.textColor = undefined;
-                                  store.markDirty();
-                                "
-                                class="text-[10px] text-red-400 hover:text-red-600"
-                                :title="$t('settings.extraSections.resetColor')"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                          </div>
-                          <button
-                            @click.stop="editingOpacityId = null"
-                            class="mt-2 text-xs text-gray-600 hover:text-gray-900 w-full text-center border-t border-gray-100 pt-1"
-                          >
-                            {{ $t('settings.sections.done') }}
-                          </button>
-                        </div>
-                      </template>
-                      <template v-else>
-                        <div
-                          class="w-9 h-9 rounded-full bg-gray-50 flex items-center justify-center text-xs font-medium text-gray-700 shadow-sm"
-                        >
-                          <img
-                            v-if="w.type === 'music'"
-                            :src="daoliyuLogo"
-                            class="w-6 h-6 object-contain"
-                          />
-                          <template v-else>
-                            {{ $t(`settings.widgetAbbr.${w.type}`, w.type) }}
-                          </template>
-                        </div>
-                        <span
-                          class="font-bold text-gray-700 text-xs leading-snug text-center truncate w-full px-1"
-                        >
-                          {{
-                            w.type === "custom-css"
-                              ? (w.data?.title || $t('settings.widgetTypes.custom-css'))
-                              : $t(`settings.widgetTypes.${w.type}`, `未知组件 (${w.type})`)
-                          }}
-                        </span>
-                      </template>
-                    </div>
-                    <div class="grid grid-cols-3 gap-1.5 w-full mt-1">
-                      <div class="flex flex-col items-center gap-0.5">
-                        <span class="text-[10px] text-gray-400 scale-90">公开</span>
-                        <label class="relative inline-flex items-center cursor-pointer" title="公开"
-                          ><input type="checkbox" v-model="w.isPublic" class="sr-only peer" @change="store.saveData()" />
-                          <div
-                            class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-500"
-                          ></div
-                        ></label>
-                      </div>
-                      <div class="flex flex-col items-center gap-0.5">
-                        <span class="text-[10px] text-gray-400 scale-90">启用</span>
-                        <label class="relative inline-flex items-center cursor-pointer" title="启用"
-                          ><input type="checkbox" v-model="w.enable" class="sr-only peer" @change="store.saveData()" />
-                          <div
-                            class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-green-500"
-                          ></div
-                        ></label>
-                      </div>
-                      <div class="flex flex-col items-center gap-0.5">
-                        <span class="text-[10px] text-gray-400 scale-90">手机</span>
-                        <label class="relative inline-flex items-center cursor-pointer" title="手机"
-                          ><input
-                            type="checkbox"
-                            :checked="!w.hideOnMobile"
-                            class="sr-only peer"
-                            @change="
-                              (e) => {
-                                w.hideOnMobile = !(e.target as HTMLInputElement).checked;
-                                store.markDirty();
-                              }
-                            " />
-                          <div
-                            class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-orange-500"
-                          ></div
-                        ></label>
-                      </div>
-                      <div v-if="w.type === 'player'" class="flex flex-col items-center gap-0.5">
-                        <span class="text-[10px] text-gray-400 scale-90">自动</span>
-                        <label
-                          class="relative inline-flex items-center cursor-pointer"
-                          title="自动播放"
-                          ><input
-                            type="checkbox"
-                            v-model="store.appConfig.autoPlayMusic"
-                            @change="store.markDirty()"
-                            class="sr-only peer" />
-                          <div
-                            class="w-7 h-4 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-3 after:w-3 after:transition-all peer-checked:bg-blue-600"
-                          ></div
-                        ></label>
-                      </div>
-                    </div>
-                  </template>
-                </div>
-              </template>
-            </div>
-
-            <div class="border-2 border-gray-900 rounded-xl p-4 mt-6 bg-white">
-              <h4 class="text-base font-bold text-gray-900 mb-4 flex items-center gap-2">
-                高级组件配置
-              </h4>
-              <div class="space-y-8">
-                <RssSettings />
-                <div class="border-t border-gray-200"></div>
-                <SearchSettings />
-              </div>
-            </div>
-          </div>
-
           <div v-if="activeTab === 'docker'" class="space-y-4">
-            <div class="flex items-center justify-between mb-4 mr-8">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-4 mr-8">
               <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                Docker 管理 (内测中)
+                Docker 管理
               </h4>
               <div
                 v-if="dockerWidget || isDockerSystemEnabled"
-                class="flex items-center gap-3 text-xs mr-[10px]"
+                class="flex items-center gap-2 text-xs mr-[10px]"
               >
+                <button
+                  @click="showDockerManageModal = true"
+                  class="px-3 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors font-semibold shadow-sm"
+                >
+                  打开管理控制台
+                </button>
                 <button
                   @click="exportDockerLogs"
                   :disabled="isExportingDockerLogs || !isDockerSystemEnabled"
-                  class="text-gray-900 px-3 py-1 rounded-lg transition-colors font-bold disabled:opacity-60 glass-chip selectable-outline"
+                  class="text-gray-900 px-3 py-1.5 rounded-lg transition-colors font-bold disabled:opacity-60 glass-chip selectable-outline"
                 >
                   {{ isExportingDockerLogs ? "导出中" : "导出日志" }}
                 </button>
                 <button
                   @click="checkDockerConnection"
                   :disabled="!isDockerSystemEnabled || isUpdatingDockerSystem"
-                  class="text-gray-900 px-3 py-1 rounded-lg transition-colors font-bold disabled:opacity-50 glass-chip selectable-outline"
+                  class="text-gray-900 px-3 py-1.5 rounded-lg transition-colors font-bold disabled:opacity-50 glass-chip selectable-outline"
                 >
                   测试连接
                 </button>
+              </div>
+            </div>
+
+            <!-- 宽屏完整管理台入口 + Docker Host 快速调优卡片 -->
+            <div class="rounded-2xl border border-gray-200/80 bg-gray-50/80 p-4 space-y-3 mb-5">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div class="space-y-1">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-bold text-gray-900">Docker 容器管理中心</span>
+                    <span
+                      class="px-2 py-0.5 rounded-full text-[11px] font-medium"
+                      :class="
+                        dockerWidget?.data?.useMock
+                          ? 'bg-indigo-100 text-indigo-700'
+                          : isDockerSystemEnabled
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-gray-200 text-gray-600'
+                      "
+                    >
+                      {{
+                        dockerWidget?.data?.useMock
+                          ? "模拟数据模式"
+                          : isDockerSystemEnabled
+                            ? "Docker 服务已启用"
+                            : "Docker 服务已关闭"
+                      }}
+                    </span>
+                    <span class="px-2 py-0.5 rounded-full text-[11px] bg-blue-100 text-blue-700 font-medium">
+                      已绑定 {{ boundDockerCardsCount }} 张卡片
+                    </span>
+                  </div>
+                  <p class="text-xs text-gray-500">
+                    在宽屏弹窗中全面管理容器启停/升级重建、日志检索、详情检查、镜像清理、网络及桌面容器卡片绑定。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  @click="showDockerManageModal = true"
+                  class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors shrink-0"
+                >
+                  🐳 打开 Docker 管理台 ↗
+                </button>
+              </div>
+
+              <div class="pt-3 border-t border-gray-200/70 flex flex-wrap items-center gap-2">
+                <span class="text-xs font-medium text-gray-700 shrink-0">Docker Host:</span>
+                <input
+                  v-model="dockerHostDraft"
+                  type="text"
+                  placeholder="留空自动探测 (如 unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine)"
+                  class="flex-1 min-w-[200px] px-2.5 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-lg focus:border-blue-500 outline-none"
+                  @keydown.enter="saveDockerHostConfig()"
+                />
+                <div class="flex items-center gap-1 flex-wrap">
+                  <button
+                    type="button"
+                    @click="saveDockerHostConfig('')"
+                    :disabled="isSavingDockerHost || !hasAdminAccess"
+                    class="px-2 py-1 text-[11px] rounded bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 disabled:opacity-50"
+                  >
+                    自动
+                  </button>
+                  <button
+                    type="button"
+                    @click="saveDockerHostConfig('unix:///var/run/docker.sock')"
+                    :disabled="isSavingDockerHost || !hasAdminAccess"
+                    class="px-2 py-1 text-[11px] rounded bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 disabled:opacity-50"
+                  >
+                    Linux Sock
+                  </button>
+                  <button
+                    type="button"
+                    @click="saveDockerHostConfig('npipe:////./pipe/docker_engine')"
+                    :disabled="isSavingDockerHost || !hasAdminAccess"
+                    class="px-2 py-1 text-[11px] rounded bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 disabled:opacity-50"
+                  >
+                    Win Pipe
+                  </button>
+                  <button
+                    type="button"
+                    @click="saveDockerHostConfig()"
+                    :disabled="isSavingDockerHost || !hasAdminAccess"
+                    class="px-2.5 py-1 text-xs font-medium rounded-lg bg-gray-900 text-white hover:bg-black disabled:opacity-50"
+                  >
+                    {{ isSavingDockerHost ? "保存中..." : "保存并测试" }}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -3006,652 +2525,120 @@ watch(activeTab, (val) => {
               </div>
             </div>
 
-            <div class="space-y-4">
-              <!-- 未启用时的提示 -->
-              <template v-if="!isDockerComponentCreated">
-                <div class="flex items-center justify-between">
-                  <span class="text-sm font-bold text-gray-900">{{ $t('settings.sections.containerManagement') }}</span>
-                  <button
-                    @click="enableDockerWidget"
-                    class="px-4 py-2 bg-gray-900 text-white rounded-lg hover:bg-black transition-colors shadow-sm text-sm"
-                  >
-                    启用容器管理
-                  </button>
-                </div>
-              </template>
+            <!-- Docker 策略与参数（组件添加/移除统一在桌面编辑模式的「添加卡片与组件」操作） -->
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <span class="text-sm font-bold text-gray-900">策略与连接参数</span>
+                <span class="text-[11px] text-gray-400">
+                  桌面组件请在编辑模式「添加卡片与组件」中添加或删除
+                </span>
+              </div>
 
-              <!-- 已启用后的管理区 -->
-              <template v-else>
-                <!-- 主控制区 -->
-                <div class="flex items-center justify-between">
-                  <span class="text-sm font-bold text-gray-900">容器管理</span>
-                  <div class="flex items-center gap-4">
-                    <div class="flex items-center gap-4 animate-fade-in">
-                      <div class="flex items-center gap-2">
-                        <span class="text-xs text-gray-700 font-medium">公开访问</span>
-                        <label class="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" v-model="dockerWidget.isPublic" class="sr-only peer" />
-                          <div
-                            class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                          ></div>
-                        </label>
-                      </div>
-                      <div class="flex items-center gap-2">
-                        <span class="text-xs text-gray-700 font-medium">手机端显示</span>
-                        <label class="relative inline-flex items-center cursor-pointer">
-                          <input type="checkbox" :checked="!dockerWidget.hideOnMobile" @change="onMobileDockerDisplayChange" class="sr-only peer" />
-                          <div
-                            class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"
-                          ></div>
-                        </label>
-                      </div>
-                    </div>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input type="checkbox" v-model="dockerWidget.enable" :aria-label="$t('settings.sections.containerManagementWidget')" class="sr-only peer" />
-                      <div class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500"></div>
-                      <span class="text-sm text-gray-700 ml-3">{{ $t('settings.sections.containerManagementWidget') }}</span>
-                    </label>
-                  </div>
-                </div>
-
-                <!-- 功能配置区 -->
-                <div class="flex flex-wrap items-center gap-4 border-t border-gray-100 pt-3">
-                  <!-- 模拟数据 -->
-                  <div class="flex items-center gap-2">
-                    <span class="text-xs text-gray-500">{{ $t('settings.sections.mockData') }}</span>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        :checked="!!dockerWidget.data?.useMock"
-                        @change="(e) => toggleDockerMock((e.target as HTMLInputElement).checked)"
-                        class="sr-only peer"
-                      />
-                      <div
-                        class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
-                      ></div>
-                    </label>
-                  </div>
-
-                  <!-- 自动升级 -->
-                  <div class="flex items-center gap-2">
-                    <span class="text-xs text-gray-500">{{ $t('settings.sections.autoUpdate') }}</span>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        :checked="!!dockerWidget.data?.autoUpdate"
-                        @change="
-                          (e) => {
-                            if (!dockerWidget.data) dockerWidget.data = {};
-                            dockerWidget.data.autoUpdate = (e.target as HTMLInputElement).checked;
-                            store.markDirty();
-                          }
-                        "
-                        class="sr-only peer"
-                      />
-                      <div
-                        class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
-                      ></div>
-                    </label>
-                  </div>
-
-                  <!-- 升级配置 -->
-                  <div class="flex items-center gap-2">
-                    <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.keepVersions') }}</span>
+              <div class="flex flex-wrap items-center gap-4 border-t border-gray-100 pt-3">
+                <!-- 模拟数据 -->
+                <div class="flex items-center gap-2">
+                  <span class="text-xs text-gray-500">{{ $t('settings.sections.mockData') }}</span>
+                  <label class="relative inline-flex items-center cursor-pointer">
                     <input
-                      type="number"
-                      min="1"
-                      max="20"
-                      :disabled="!dockerWidget?.data?.autoUpdate"
-                      :value="dockerWidget?.data?.autoUpdateKeepImages ?? 2"
+                      type="checkbox"
+                      :checked="!!dockerWidget?.data?.useMock"
+                      @change="(e) => toggleDockerMock((e.target as HTMLInputElement).checked)"
+                      class="sr-only peer"
+                    />
+                    <div
+                      class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
+                    ></div>
+                  </label>
+                </div>
+
+                <!-- 自动升级 -->
+                <div class="flex items-center gap-2">
+                  <span class="text-xs text-gray-500">{{ $t('settings.sections.autoUpdate') }}</span>
+                  <label class="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      :checked="!!dockerWidget?.data?.autoUpdate"
                       @change="
                         (e) => {
-                          if (!dockerWidget.data) dockerWidget.data = {};
-                          dockerWidget.data.autoUpdateKeepImages = Math.max(
-                            1,
-                            Math.min(20, Number((e.target as HTMLInputElement).value || 2)),
-                          );
+                          const w = ensureDockerConfigRecord();
+                          w.data!.autoUpdate = (e.target as HTMLInputElement).checked;
                           store.markDirty();
                         }
                       "
-                      class="w-16 px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none disabled:bg-gray-50 disabled:text-gray-400"
+                      class="sr-only peer"
                     />
-                    <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.unitCount') }}</span>
-                  </div>
-
-                  <div class="flex items-center gap-2">
-                    <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.diskThreshold') }}</span>
-                    <input
-                      type="number"
-                      min="0"
-                      step="0.5"
-                      :disabled="!dockerWidget?.data?.autoUpdate"
-                      :value="dockerWidget?.data?.autoUpdateMinFreeGB ?? 5"
-                      @change="
-                        (e) => {
-                          if (!dockerWidget.data) dockerWidget.data = {};
-                          dockerWidget.data.autoUpdateMinFreeGB = Math.max(
-                            0,
-                            Number((e.target as HTMLInputElement).value || 5),
-                          );
-                          store.markDirty();
-                        }
-                      "
-                      class="w-20 px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none disabled:bg-gray-50 disabled:text-gray-400"
-                    />
-                    <span class="text-[10px] text-gray-500">GB</span>
-                  </div>
-
-                  <!-- 内网主机 -->
-                  <div class="flex items-center gap-2">
-                    <span class="text-xs text-gray-700 font-medium">{{ $t('settings.extraSections.intranetHost') }}</span>
-                    <input
-                      :value="dockerWidget?.data?.lanHost"
-                      @change="
-                        (e) => {
-                          if (!dockerWidget.data) dockerWidget.data = {};
-                          dockerWidget.data.lanHost = (e.target as HTMLInputElement).value;
-                          store.markDirty();
-                        }
-                      "
-                      type="text"
-                      :placeholder="$t('settings.extraSections.placeholderIntranetHost')"
-                      class="px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none"
-                    />
-                  </div>
-                </div>
-
-                <!-- 容器预览（始终可见） -->
-                <div class="border-t border-gray-100 pt-3">
-                  <div
-                    v-if="isDockerSystemEnabled"
-                    class="h-[500px]"
-                  >
-                    <DockerWidget :widget="dockerWidget" :compact="true" />
-                  </div>
-                  <div
-                    v-else
-                    class="h-[160px] rounded-2xl border border-dashed border-gray-200 bg-gray-50/80 flex items-center justify-center text-center px-6"
-                  >
-                    <div class="text-sm text-gray-500 space-y-2">
-                      <p>{{ $t('settings.extraSections.dockerServiceClosed') }}</p>
-                      <p class="text-xs text-gray-400">
-                        {{ $t('settings.extraSections.dockerServiceClosedDesc') }}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </template>
-            </div>
-          </div>
-
-          <div v-if="activeTab === 'universal-window'" class="flatnas-handshake-signal space-y-4">
-            <!-- Universal Window Widget Section -->
-            <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-4">
-              <div class="flex items-center gap-2">
-                <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                  {{ $t('settings.extraSections.universalWindow') }}
-                </h4>
-                <span class="text-xs text-gray-500 px-2 py-1 rounded-full glass-chip selected-outline">{{ $t('settings.extraSections.multiOpen') }}</span>
-                <button
-                  @click="addIframeWidget"
-                  class="px-3 py-1.5 text-xs font-medium text-gray-900 rounded-lg transition-colors flex items-center gap-1 ml-2 glass-chip selectable-outline"
-                >
-                  <span class="text-base leading-none">+</span> {{ $t('settings.extraSections.addWindow') }}
-                </button>
-              </div>
-            </div>
-
-            <template v-for="w in store.widgets" :key="'iframe-' + w.id">
-              <div
-                v-if="w.type === 'iframe'"
-                class="flatnas-handshake-signal flex flex-col gap-3 p-4 border border-gray-100 rounded-xl hover:shadow-md transition-all glass-card"
-              >
-                <div class="flex items-center justify-between">
-                  <div class="flex items-center gap-4">
                     <div
-                      class="w-10 h-10 rounded-full bg-white flex items-center justify-center text-sm font-medium text-gray-700 shadow-sm"
-                    >
-                      {{ $t('settings.widgetAbbr.iframe') }}
-                    </div>
-                    <div class="flex flex-col">
-                      <span class="font-bold text-gray-700">{{ $t('settings.extraSections.universalWindow') }}</span>
-                      <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-6">
-                    <button
-                      @click="removeWidget(w.id)"
-                      class="text-red-400 hover:text-red-600 text-xs underline px-2"
-                      :title="$t('settings.extraSections.deleteWindow')"
-                    >
-                      {{ $t('settings.extraSections.modalDelete') }}
-                    </button>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.publicAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.isPublic"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.mobileAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          :checked="!w.hideOnMobile"
-                          class="sr-only peer"
-                          @change="
-                            (e) => {
-                              w.hideOnMobile = !(e.target as HTMLInputElement).checked;
-                              store.markDirty();
-                            }
-                          " />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.enabled') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.enable"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500"
-                        ></div
-                      ></label>
-                    </div>
-                  </div>
+                      class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
+                    ></div>
+                  </label>
                 </div>
-                <div class="w-full bg-white/60 p-3 rounded-lg border border-gray-100 space-y-3">
-                  <div>
-                    <div class="flex justify-between items-center mb-1">
-                      <label class="block text-xs font-bold text-gray-600"
-                        >{{ $t('settings.extraSections.publicNetworkUrl') }}</label
-                      >
-                      <ProxyToggle v-model="w.data.useProxy" @update:model-value="store.markDirty()" />
-                    </div>
-                    <div class="flex gap-2">
-                      <input
-                        :value="tempInputs[`${w.id}-url`] ?? w.data.url"
-                        @input="
-                          (e: Event) =>
-                            updateTempInput(`${w.id}-url`, (e.target as HTMLInputElement).value)
-                        "
-                        type="url"
-                        :placeholder="$t('settings.extraSections.placeholderExampleUrl')"
-                        class="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none"
-                        @keydown.enter="confirmTempInput(w, 'url', `${w.id}-url`)"
-                      />
-                      <button
-                        @click="confirmTempInput(w, 'url', `${w.id}-url`)"
-                        class="px-3 py-2 bg-yellow-500 text-white rounded-lg text-xs font-bold hover:bg-yellow-600 transition-colors whitespace-nowrap"
-                      >
-                        {{ $t('settings.extraSections.modalConfirm') }}
-                      </button>
-                    </div>
-                  </div>
-                  <div>
-                    <label
-                      class="block text-xs font-bold text-gray-600 mb-1 flex items-center gap-1"
-                    >
-                      <span>{{ $t('settings.extraSections.lanUrlLabel') }}</span>
-                      <span class="text-[10px] font-normal text-gray-400 px-1.5 rounded glass-chip selected-outline"
-                        >{{ $t('settings.extraSections.lanPriority') }}</span
-                      >
-                    </label>
-                    <div class="flex gap-2">
-                      <input
-                        :value="tempInputs[`${w.id}-lanUrl`] ?? w.data.lanUrl"
-                        @input="
-                          (e: Event) =>
-                            updateTempInput(`${w.id}-lanUrl`, (e.target as HTMLInputElement).value)
-                        "
-                        type="url"
-                        :placeholder="$t('settings.extraSections.placeholderLanUrl')"
-                        class="flex-1 px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none"
-                        @keydown.enter="confirmTempInput(w, 'lanUrl', `${w.id}-lanUrl`)"
-                      />
-                      <button
-                        @click="confirmTempInput(w, 'lanUrl', `${w.id}-lanUrl`)"
-                        class="px-3 py-2 bg-yellow-500 text-white rounded-lg text-xs font-bold hover:bg-yellow-600 transition-colors whitespace-nowrap"
-                      >
-                        确定
-                      </button>
-                    </div>
-                  </div>
-                  <p class="text-[10px] text-gray-500 mt-1">
-                    点击<a
-                      href="/flatnas-helper.zip"
-                      download="flatnas-helper.zip"
-                      target="_blank"
-                      class="text-blue-500 underline mx-1"
-                      >{{ $t('settings.extraSections.downloadBrowserPlugin') }}</a
-                    >{{ $t('settings.extraSections.removeRestriction') }}
-                  </p>
-                  <p class="text-[10px] text-gray-400 mt-1">
-                    {{ $t('settings.extraSections.networkSwitchHint') }}
-                  </p>
-                </div>
-              </div>
-            </template>
 
-            <!-- Amap Weather Widget Section -->
-            <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-4 mt-8">
-              <div class="flex items-center gap-2">
-                <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                  {{ $t('settings.extraSections.amapWeatherFull') }}
-                </h4>
-                <span class="text-xs text-gray-500 px-2 py-1 rounded-full glass-chip selected-outline">{{ $t('settings.extraSections.multiOpen') }}</span>
-                <button
-                  @click="addAmapWeatherWidget"
-                  class="px-3 py-1.5 text-xs font-medium text-gray-900 rounded-lg transition-colors flex items-center gap-1 ml-2 glass-chip selectable-outline"
-                >
-                  <span class="text-base leading-none">+</span> {{ $t('settings.extraSections.addWeatherWidget') }}
-                </button>
+                <!-- 升级配置 -->
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.keepVersions') }}</span>
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    :disabled="!dockerWidget?.data?.autoUpdate"
+                    :value="dockerWidget?.data?.autoUpdateKeepImages ?? 2"
+                    @change="
+                      (e) => {
+                        const w = ensureDockerConfigRecord();
+                        w.data!.autoUpdateKeepImages = Math.max(
+                          1,
+                          Math.min(20, Number((e.target as HTMLInputElement).value || 2)),
+                        );
+                        store.markDirty();
+                      }
+                    "
+                    class="w-16 px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none disabled:bg-gray-50 disabled:text-gray-400"
+                  />
+                  <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.unitCount') }}</span>
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.diskThreshold') }}</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    :disabled="!dockerWidget?.data?.autoUpdate"
+                    :value="dockerWidget?.data?.autoUpdateMinFreeGB ?? 5"
+                    @change="
+                      (e) => {
+                        const w = ensureDockerConfigRecord();
+                        w.data!.autoUpdateMinFreeGB = Math.max(
+                          0,
+                          Number((e.target as HTMLInputElement).value || 5),
+                        );
+                        store.markDirty();
+                      }
+                    "
+                    class="w-20 px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none disabled:bg-gray-50 disabled:text-gray-400"
+                  />
+                  <span class="text-[10px] text-gray-500">GB</span>
+                </div>
+
+                <!-- 内网主机 -->
+                <div class="flex items-center gap-2">
+                  <span class="text-xs text-gray-700 font-medium">{{ $t('settings.extraSections.intranetHost') }}</span>
+                  <input
+                    :value="dockerWidget?.data?.lanHost"
+                    @change="
+                      (e) => {
+                        const w = ensureDockerConfigRecord();
+                        w.data!.lanHost = (e.target as HTMLInputElement).value;
+                        store.markDirty();
+                      }
+                    "
+                    type="text"
+                    :placeholder="$t('settings.extraSections.placeholderIntranetHost')"
+                    class="px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none"
+                  />
+                </div>
               </div>
             </div>
-
-            <template v-for="w in store.widgets" :key="'amap-' + w.id">
-              <div
-                v-if="w.type === 'amap-weather'"
-                class="flatnas-handshake-signal flex flex-col gap-3 p-4 border border-gray-100 rounded-xl bg-gray-50 hover:bg-white hover:shadow-md transition-all"
-              >
-                <div class="flex items-center justify-between">
-                  <div class="flex items-center gap-4">
-                    <div
-                      class="w-10 h-10 rounded-full bg-white flex items-center justify-center text-sm font-medium text-gray-700 shadow-sm"
-                    >
-                      {{ $t('settings.widgetAbbr.amap-weather') }}
-                    </div>
-                    <div class="flex flex-col">
-                      <span class="font-bold text-gray-700">{{ $t('settings.extraSections.amapWeatherFull') }}</span>
-                      <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-6">
-                    <button
-                      @click="removeWidget(w.id)"
-                      class="text-gray-400 hover:text-gray-900 text-xs underline px-2"
-                      :title="$t('settings.extraSections.deleteComponent')"
-                    >
-                      删除
-                    </button>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.publicAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.isPublic"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.mobileAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          :checked="!w.hideOnMobile"
-                          class="sr-only peer"
-                          @change="
-                            (e) => {
-                              w.hideOnMobile = !(e.target as HTMLInputElement).checked;
-                              store.markDirty();
-                            }
-                          " />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.enabled') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.enable"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500"
-                        ></div
-                      ></label>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </template>
-
-            <!-- Countdown Widget Section -->
-            <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-4 mt-8">
-              <div class="flex items-center gap-2">
-                <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                  {{ $t('settings.extraSections.countdownSection') }}
-                </h4>
-                <span class="text-xs text-gray-500 px-2 py-1 rounded-full glass-chip selected-outline">{{ $t('settings.extraSections.multiOpen') }}</span>
-                <button
-                  @click="addCountdownWidget"
-                  class="px-3 py-1.5 text-xs font-medium text-gray-900 rounded-lg transition-colors flex items-center gap-1 ml-2 glass-chip selectable-outline"
-                >
-                  <span class="text-base leading-none">+</span> {{ $t('settings.extraSections.addCountdown') }}
-                </button>
-              </div>
-            </div>
-
-            <template v-for="w in store.widgets" :key="'cd-' + w.id">
-              <div
-                v-if="w.type === 'countdown'"
-                class="flatnas-handshake-signal flex flex-col gap-3 p-4 border border-gray-100 rounded-xl bg-gray-50 hover:bg-white hover:shadow-md transition-all"
-              >
-                <div class="flex items-center justify-between">
-                  <div class="flex items-center gap-4">
-                    <div
-                      class="w-10 h-10 rounded-full bg-white flex items-center justify-center text-sm font-medium text-gray-700 shadow-sm">
-                      {{ $t('settings.widgetAbbr.countdown') }}
-                    </div>
-                    <div class="flex flex-col">
-                      <span class="font-bold text-gray-700">{{ $t('settings.extraSections.countdownSection') }}</span>
-                      <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-6">
-                    <button
-                      @click="removeWidget(w.id)"
-                      class="text-gray-400 hover:text-gray-900 text-xs underline px-2"
-                      :title="$t('settings.extraSections.deleteComponent')"
-                    >
-                      删除
-                    </button>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.publicAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.isPublic"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.mobileAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          :checked="!w.hideOnMobile"
-                          class="sr-only peer"
-                          @change="
-                            (e) => {
-                              w.hideOnMobile = !(e.target as HTMLInputElement).checked;
-                              store.markDirty();
-                            }
-                          " />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.enabled') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.enable"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500"
-                        ></div
-                      ></label>
-                    </div>
-                  </div>
-                </div>
-                <div class="w-full bg-white/60 p-3 rounded-lg border border-gray-100 space-y-3">
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">标题</label>
-                    <input
-                      v-model="w.data.title"
-                      type="text"
-                      :placeholder="$t('settings.extraSections.placeholderCountdownTitle')"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">目标时间</label>
-                    <input
-                      v-model="w.data.targetDate"
-                      type="datetime-local"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-            </template>
-
-            <!-- CountUp Widget Section -->
-            <div class="flex items-center justify-between mb-4 border-b border-gray-100 pb-4 mt-8">
-              <div class="flex items-center gap-2">
-                <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                  {{ $t('settings.extraSections.countupSection') }}
-                </h4>
-                <span class="text-xs text-gray-500 px-2 py-1 rounded-full glass-chip selected-outline">{{ $t('settings.extraSections.multiOpen') }}</span>
-                <button
-                  @click="addCountUpWidget"
-                  class="px-3 py-1.5 text-xs font-medium text-gray-900 rounded-lg transition-colors flex items-center gap-1 ml-2 glass-chip selectable-outline"
-                >
-                  <span class="text-base leading-none">+</span> {{ $t('settings.extraSections.addCountup') }}
-                </button>
-              </div>
-            </div>
-
-            <template v-for="w in store.widgets" :key="'cup-' + w.id">
-              <div
-                v-if="w.type === 'countup'"
-                class="flatnas-handshake-signal flex flex-col gap-3 p-4 border border-gray-100 rounded-xl bg-gray-50 hover:bg-white hover:shadow-md transition-all"
-              >
-                <div class="flex items-center justify-between">
-                  <div class="flex items-center gap-4">
-                    <div
-                      class="w-10 h-10 rounded-full bg-white flex items-center justify-center text-sm font-medium text-gray-700 shadow-sm"
-                    >
-                      正
-                    </div>
-                    <div class="flex flex-col">
-                      <span class="font-bold text-gray-700">{{ $t('settings.extraSections.countupSection') }}</span>
-                      <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
-                    </div>
-                  </div>
-                  <div class="flex items-center gap-6">
-                    <button
-                      @click="removeWidget(w.id)"
-                      class="text-gray-400 hover:text-gray-900 text-xs underline px-2"
-                      :title="$t('settings.extraSections.deleteComponent')"
-                    >
-                      删除
-                    </button>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.publicAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.isPublic"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.mobileAccess') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          :checked="!w.hideOnMobile"
-                          class="sr-only peer"
-                          @change="
-                            (e) => {
-                              w.hideOnMobile = !(e.target as HTMLInputElement).checked;
-                              store.markDirty();
-                            }
-                          " />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"
-                        ></div
-                      ></label>
-                    </div>
-                    <div class="flex flex-col items-end gap-1">
-                      <span class="text-[10px] text-gray-400 font-medium">{{ $t('settings.sections.enabled') }}</span
-                      ><label class="relative inline-flex items-center cursor-pointer"
-                        ><input
-                          type="checkbox"
-                          v-model="w.enable"
-                          class="sr-only peer"
-                          @change="store.markDirty()" />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500"
-                        ></div
-                      ></label>
-                    </div>
-                  </div>
-                </div>
-                <div class="w-full bg-white/60 p-3 rounded-lg border border-gray-100 space-y-3">
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">标题</label>
-                    <input
-                      v-model="w.data.title"
-                      type="text"
-                      :placeholder="$t('settings.extraSections.placeholderCountupTitle')"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">开始时间</label>
-                    <input
-                      v-model="w.data.startTime"
-                      type="datetime-local"
-                      step="1"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-            </template>
           </div>
 
           <div v-if="activeTab === 'network'" class="p-4 space-y-4">
@@ -3756,6 +2743,10 @@ watch(activeTab, (val) => {
                 {{ $t('settings.extraSections.latencyThresholdDesc', { ms: DEFAULT_LATENCY_THRESHOLD_MS }) }}
               </p>
             </div>
+          </div>
+
+          <div v-if="activeTab === 'port-scan'" class="p-4 space-y-4">
+            <PortScanSettings />
           </div>
 
           <div v-if="activeTab === 'lucky-stun'" class="p-4 space-y-4">
@@ -4410,6 +3401,16 @@ document.querySelector('.card-item').addEventListener('click', () => {
                   >
                     🧹 恢复初始化
                   </button>
+                  <button
+                    v-if="hasAdminAccess"
+                    type="button"
+                    data-testid="clean-icon-cache-btn"
+                    :disabled="isCleaningIconCache"
+                    @click="handleCleanIconCache"
+                    class="col-span-2 bg-white text-gray-700 border border-gray-200 px-4 py-2 rounded-lg text-sm font-bold hover:bg-amber-50 hover:text-amber-700 hover:border-amber-200 transition-colors disabled:opacity-50"
+                  >
+                    {{ isCleaningIconCache ? "⏳ 正在扫描图标缓存..." : "🗑️ 清理未使用图标缓存" }}
+                  </button>
                   <input
                     ref="fileInput"
                     type="file"
@@ -4975,6 +3976,9 @@ document.querySelector('.card-item').addEventListener('click', () => {
       </div>
     </div>
   </OverlayMotion>
+
+  <!-- 独立的宽屏 Docker 容器管理弹窗 -->
+  <DockerManageModal v-model:show="showDockerManageModal" :widget="dockerWidget" />
 
 </template>
 

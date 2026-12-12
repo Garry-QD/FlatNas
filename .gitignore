@@ -110,24 +110,44 @@ jspm_packages/
 *.test
 *.out
 
-# Specific binaries in root/backend
+# Specific binaries in root/backend/debian/server
+server.exe
 backend/flatnas-linux
 backend/flatnasgo-backend
+backend/flatnas-server
+backend/flatnas-server-*
 backend/server
 backend/test_build
 backend/debug_weather.go.bak
+debian/flatnas-server
+server/flatnas-server*
+docker_images/
+release_pack_*/
 
 # ----------------------
-# Frontend
+# Frontend & Tests
 # ----------------------
 frontend/dist/
+frontend/tmp/
+frontend/server/
+frontend/playwright-report/
+frontend/test-results/
+playwright-report/
+test-results/
 
 # ----------------------
 # Project Data & Config
 # ----------------------
-# User generated data
+# User generated data & secrets (server/ and debian/server/)
+server/data/*
+!server/data/.gitkeep
 debian/server/data/*.json
-debian/server/data/users/*.json
+debian/server/data/*.bak
+debian/server/data/secret.key
+debian/server/data/users/
+debian/server/data/icon-cache/
+debian/server/data/config_versions/
+debian/server/data/images/
 debian/server/data/visitors.json
 debian/server/data/custom_scripts.json
 debian/server/data/amap_stats.json
@@ -137,13 +157,29 @@ debian/server/data/system.json
 # If it's modified runtime, ignore it.
 debian/server/data/default.json
 
-# Uploads
+# Uploads & Runtime Media/Cache
+server/music/*
+!server/music/.gitkeep
+server/PC/*
+!server/PC/.gitkeep
+server/APP/*
+!server/APP/.gitkeep
+server/doc/*
+!server/doc/.gitkeep
+server/daily-bing/*
+!server/daily-bing/.gitkeep
+
 debian/server/music/*
 !debian/server/music/.gitkeep
 debian/server/PC/*
 !debian/server/PC/.gitkeep
 debian/server/APP/*
 !debian/server/APP/.gitkeep
+debian/server/doc/*
+!debian/server/doc/.gitkeep
+debian/server/daily-bing/*
+!debian/server/daily-bing/.gitkeep
+
 .fnsync_temp_dir/
 win/
 .cursor/
@@ -153,14 +189,22 @@ win/
 *.tar.gz
 flatnas-helper/
 
-# Local / Dev (not shipped in Docker)
+# Local / Dev / OS / IDE (not shipped in Docker)
 go/
 docs/
 .cursor
+.claude/
+.agent/
+.idea/
 .fnsync_temp_dir
-.github
+# .github/ 不要忽略:CI workflow 必须随仓库走,否则 Actions 不触发
 .vscode
 .zcode
 .qodo
 gui-test-screenshots
 LOG.md
+*.bak
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store

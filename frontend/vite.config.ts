@@ -87,12 +87,6 @@ export default defineConfig(({ mode }) => {
           target: backendTarget,
           changeOrigin: true,
         },
-        // ✨ Socket.IO 代理
-        "/socket.io": {
-          target: backendTarget,
-          ws: true,
-          changeOrigin: true,
-        },
         // ✨ WebSocket 代理（原生 ws）
         "/ws": {
           target: backendWsTarget,

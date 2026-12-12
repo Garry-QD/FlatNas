@@ -32,6 +32,25 @@ const isPrivateIpv4 = (host) => {
   return /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
 };
 
+const isDockerBridgeIpv4 = (host) => {
+  if (!isIpv4(host)) return false;
+  return /^172\.(1[6-9]|2\d|3[0-1])\./.test(host);
+};
+
+const isUntrustedDockerBridgeClientIp = (clientIp, clientIpSource, networkRules = "") => {
+  const ip = extractHost(clientIp).toLowerCase().replace(/^\[|\]$/g, "");
+  if (!isDockerBridgeIpv4(ip)) return false;
+  // 若用户在规则中显式声明了该网段/IP，则尊重显式配置
+  if (classifyByRules(ip, parseNetworkRules(networkRules)) === "lan") {
+    return false;
+  }
+  // Docker 默认 bridge SNAT 会把外部 RemoteAddr 洗成 172.16.0.0/12（常见 172.17.0.1）
+  if (clientIpSource === "remoteAddr") return true;
+  // 反向代理若错传默认 docker0 网桥段 172.17.x.x 头同样不可信
+  if (clientIpSource === "header" && /^172\.17\./.test(ip)) return true;
+  return false;
+};
+
 const isOverlayIpv4 = (host) => {
   if (!isIpv4(host)) return false;
   // CGNAT range, often used by overlay networks (e.g. tailscale)
@@ -127,7 +146,7 @@ export const DEFAULT_NETWORK_RULES = [
   ...NETWORK_PRESET_RULES.ngrok,
 ].join("\n");
 
-const DEFAULT_LATENCY_THRESHOLD_MS = 50;
+const DEFAULT_LATENCY_THRESHOLD_MS = 200;
 
 export const classifyNetworkTarget = (url, networkRules = "", internalDomains = "") => {
   const raw = typeof url === "string" ? url.trim() : String(url ?? "").trim();
@@ -148,7 +167,14 @@ export const classifyNetworkTarget = (url, networkRules = "", internalDomains = 
 };
 
 export const detectNetworkByLatency = (measuredLatencyMs, thresholdMs = DEFAULT_LATENCY_THRESHOLD_MS) => {
-  if (!Number.isFinite(measuredLatencyMs) || measuredLatencyMs < 0) return "unknown";
+  if (
+    measuredLatencyMs === null ||
+    measuredLatencyMs === undefined ||
+    !Number.isFinite(measuredLatencyMs) ||
+    measuredLatencyMs < 0
+  ) {
+    return "unknown";
+  }
   if (measuredLatencyMs <= thresholdMs) return "lan";
   return "wan";
 };
@@ -170,11 +196,16 @@ export const buildRulesFromPresets = (presets = {}) => {
 };
 
 const isDomainInWhitelist = (hostname, whitelistStr) => {
-  if (!hostname || !whitelistStr) return false;
-  const lines = whitelistStr.split("\n").map(l => l.trim().toLowerCase()).filter(Boolean);
+  const cleanHost = normalizeRuleHostLike(hostname);
+  if (!cleanHost || !whitelistStr) return false;
+  const lines = String(whitelistStr)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"));
   for (const line of lines) {
-    const domain = line.replace(/^\*\./, "").replace(/^https?:\/\//, "");
-    if (hostname === domain || hostname.endsWith(`.${domain}`)) {
+    const domain = normalizeRuleHostLike(line);
+    if (!domain) continue;
+    if (cleanHost === domain || cleanHost.endsWith(`.${domain}`)) {
       return true;
     }
   }
@@ -183,13 +214,14 @@ const isDomainInWhitelist = (hostname, whitelistStr) => {
 
 export const getNetworkConfig = (appConfig = {}, localForceNetworkMode) => {
   const internalDomains = typeof appConfig.internalDomains === "string" ? appConfig.internalDomains : "";
+  const networkRules = typeof appConfig.networkRules === "string" ? appConfig.networkRules : "";
   const whitelistLatencyMode = appConfig.whitelistLatencyMode === true;
   const mode = typeof localForceNetworkMode === "string" ? localForceNetworkMode : "";
-  const forceNetworkMode = ["auto", "lan", "wan"].includes(mode) ? mode : "auto";
+  const forceNetworkMode = ["auto", "lan", "wan", "latency"].includes(mode) ? mode : "auto";
   const raw = appConfig.latencyThresholdMs;
-  const base = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : 50;
+  const base = typeof raw === "number" && Number.isFinite(raw) ? Math.trunc(raw) : DEFAULT_LATENCY_THRESHOLD_MS;
   const latencyThresholdMs = Math.min(30000, Math.max(10, base));
-  return { internalDomains, whitelistLatencyMode, forceNetworkMode, latencyThresholdMs };
+  return { internalDomains, networkRules, whitelistLatencyMode, forceNetworkMode, latencyThresholdMs };
 };
 
 export const computeEffectiveNetworkMode = (
@@ -197,33 +229,70 @@ export const computeEffectiveNetworkMode = (
   clientIp,
   clientIpSource,
   measuredLatencyMs,
-  { internalDomains = "", whitelistLatencyMode = false, forceNetworkMode = "auto", latencyThresholdMs = 50 } = {},
+  {
+    internalDomains = "",
+    networkRules = "",
+    whitelistLatencyMode = false,
+    forceNetworkMode = "auto",
+    latencyThresholdMs = DEFAULT_LATENCY_THRESHOLD_MS,
+    viaCdn = false,
+  } = {},
 ) => {
+  const hasValidLatency =
+    measuredLatencyMs !== null &&
+    measuredLatencyMs !== undefined &&
+    Number.isFinite(measuredLatencyMs) &&
+    measuredLatencyMs >= 0;
+  const latencyBasedLan = hasValidLatency && measuredLatencyMs <= latencyThresholdMs;
   const hostnameIntrinsicLan = isInternalNetwork(hostname, "", "");
-  const canTrustClientIp = clientIpSource === "header";
-  const clientIsLan = canTrustClientIp && !!clientIp && isInternalNetwork(clientIp, "", "");
-  const latencyBasedLan = Number.isFinite(measuredLatencyMs) && measuredLatencyMs > 0 && measuredLatencyMs <= latencyThresholdMs;
+  const hasClientIp = Boolean(clientIp) && (clientIpSource === "header" || clientIpSource === "remoteAddr");
+  const clientIsLan = hasClientIp && isInternalNetwork(clientIp, "", networkRules);
   const isInWhitelist = isDomainInWhitelist(hostname, internalDomains);
 
-  // 强制模式优先级最高
+  // 1. 强制模式优先级最高
   if (forceNetworkMode === "lan") return { isLan: true, reason: "force_lan", measuredLatencyMs };
   if (forceNetworkMode === "wan") return { isLan: false, reason: "force_wan", measuredLatencyMs };
+  if (forceNetworkMode === "latency") {
+    if (!hasValidLatency) {
+      return { isLan: false, reason: "force_latency_unknown", measuredLatencyMs };
+    }
+    return latencyBasedLan
+      ? { isLan: true, reason: "force_latency_ok", measuredLatencyMs }
+      : { isLan: false, reason: "force_latency_high", measuredLatencyMs };
+  }
 
-  // 域名本身是内网地址
+  // 2. Auto 模式下 CDN 代理特征头一票否决直接判外网（不受延迟抖动或 cloudflared / Docker 私网 IP 干扰）
+  if (viaCdn) {
+    return { isLan: false, reason: "cdn_proxy_detected", measuredLatencyMs };
+  }
+
+  // 3. 域名本身为本机或私网地址
   if (hostnameIntrinsicLan) return { isLan: true, reason: "hostname_intrinsic", measuredLatencyMs };
 
-  // 白名单域名：启用延迟判定时根据延迟判定，未启用则直接判定为外网
+  // 4. 白名单域名：开启白名单延迟模式时按实测延迟（含 0ms）判定，否则默认判为外网
   if (isInWhitelist) {
     if (whitelistLatencyMode) {
       if (latencyBasedLan) return { isLan: true, reason: "whitelist_latency_ok", measuredLatencyMs };
-      return { isLan: false, reason: "whitelist_latency_high", measuredLatencyMs };
+      return {
+        isLan: false,
+        reason: hasValidLatency ? "whitelist_latency_high" : "whitelist_latency_unknown",
+        measuredLatencyMs,
+      };
     }
-    return { isLan: true, reason: "whitelist_matched", measuredLatencyMs };
+    return { isLan: false, reason: "whitelist_wan_default", measuredLatencyMs };
   }
 
-  // 客户端IP是内网
-  if (canTrustClientIp && clientIsLan) return { isLan: true, reason: "client_ip_header", measuredLatencyMs };
+  // 5. 非 CDN 反代防误判：Docker bridge SNAT 网桥 IP 降权，且私网来源 IP 需同时满足未经过 CDN 与延迟达标
+  if (clientIsLan) {
+    if (isUntrustedDockerBridgeClientIp(clientIp, clientIpSource, networkRules)) {
+      return { isLan: false, reason: "docker_bridge_ip_untrusted", measuredLatencyMs };
+    }
+    if (latencyBasedLan) {
+      return { isLan: true, reason: "client_ip_verified", measuredLatencyMs };
+    }
+    return { isLan: false, reason: "client_ip_unverified_latency", measuredLatencyMs };
+  }
 
-  // 默认外网
+  // 6. 默认外网
   return { isLan: false, reason: "default_wan", measuredLatencyMs };
 };

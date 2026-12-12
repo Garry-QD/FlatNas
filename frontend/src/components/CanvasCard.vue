@@ -1,0 +1,354 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import type { NavGroup, NavItem } from "@/types";
+import { useMainStore } from "@/stores/main";
+import IconShape from "./IconShape.vue";
+
+export interface ContainerStatusInfo {
+  state: string;
+  hasUpdate?: boolean;
+  stats?: {
+    cpuPercent: number;
+    memPercent: number;
+    memUsage: number;
+    netIO?: { rx: number; tx: number };
+    blockIO?: { read: number; write: number };
+  };
+}
+
+const props = defineProps<{
+  item: NavItem;
+  group?: NavGroup;
+  isEditMode: boolean;
+  containerStatus?: ContainerStatusInfo;
+  isUpdating?: boolean;
+  processIcon: (icon: string) => string;
+  formatBytes: (bytes: number, decimals?: number) => string;
+}>();
+
+const emit = defineEmits<{
+  (e: "card-click", item: NavItem): void;
+  (e: "card-contextmenu", event: MouseEvent, item: NavItem, groupId?: string): void;
+  (e: "card-contextmenu-pointerdown", event: MouseEvent, item: NavItem, groupId?: string): void;
+  (e: "card-pointerdown", event: PointerEvent, item: NavItem, groupId?: string): void;
+  (e: "card-pointermove", event: PointerEvent): void;
+  (e: "card-pointerup"): void;
+  (e: "card-touchstart", event: TouchEvent, item: NavItem, groupId?: string): void;
+  (e: "card-touchmove", event: TouchEvent): void;
+  (e: "card-touchend"): void;
+  (e: "open-backup", url: string | { name?: string; url: string }): void;
+}>();
+
+const store = useMainStore();
+
+const cardLayout = computed(
+  () => props.group?.cardLayout || store.appConfig.cardLayout || "vertical",
+);
+const isHorizontal = computed(() => cardLayout.value === "horizontal");
+
+const showCardBackground = computed(
+  () => props.group?.showCardBackground ?? store.appConfig.showCardBackground ?? true,
+);
+
+const iconShape = computed(() => props.group?.iconShape || store.appConfig.iconShape || "rounded");
+
+const effectiveIconSize = computed(() => {
+  const base = props.group?.iconSize || store.appConfig.iconSize || 48;
+  const modeScale = showCardBackground.value === false ? 0.85 : 1;
+  return isHorizontal.value ? Math.round(base * (40 / 48) * modeScale) : Math.round(base * modeScale);
+});
+
+const shapeClass = computed(() => {
+  const shape = iconShape.value;
+  if (shape === "circle" || shape === "rounded") return "rounded-2xl";
+  if (shape === "leaf") return "rounded-tl-3xl rounded-br-3xl rounded-tr-md rounded-bl-md";
+  return "rounded-lg";
+});
+
+const hoverEffectClass = computed(() => {
+  if (props.isEditMode) return "";
+  const eff = store.appConfig.mouseHoverEffect;
+  if (eff === "lift") return "hover:-translate-y-1 hover:shadow-lg";
+  if (eff === "glow") return "hover:shadow-[0_0_15px_rgba(168,85,247,0.5)]";
+  if (eff === "none") return "";
+  return "hover:scale-[1.03] active:scale-[0.97]";
+});
+
+const resolvedBgImage = computed(() => props.item.backgroundImage || props.group?.backgroundImage);
+const resolvedBgBlur = computed(() =>
+  props.item.backgroundImage ? (props.item.backgroundBlur ?? 6) : (props.group?.backgroundBlur ?? 6),
+);
+const resolvedBgMask = computed(() =>
+  props.item.backgroundImage ? (props.item.backgroundMask ?? 0.3) : (props.group?.backgroundMask ?? 0.3),
+);
+
+const primaryTitleColor = computed(() => {
+  if (props.item.titleColor) return props.item.titleColor;
+  if (resolvedBgImage.value) return "#ffffff";
+  if (props.group?.cardTitleColor) return props.group.cardTitleColor;
+  if (showCardBackground.value === false && (store.appConfig.background || store.appConfig.solidBackgroundColor)) {
+    return "#ffffff";
+  }
+  return store.appConfig.cardTitleColor || "#111827";
+});
+
+const secondaryTextColor = computed(() => {
+  if (resolvedBgImage.value) return "#e5e7eb";
+  return props.group?.cardTitleColor || store.appConfig.cardTitleColor || "#4b5563";
+});
+
+const cardBackgroundStyle = computed(() => {
+  if (showCardBackground.value === false) return "transparent";
+  return props.group?.cardBgColor || store.appConfig.cardBgColor || "var(--card-bg-color)";
+});
+</script>
+
+<template>
+  <div
+    @click="emit('card-click', item)"
+    @mousedown.right.prevent.stop="emit('card-contextmenu-pointerdown', $event, item, group?.id)"
+    @contextmenu.prevent.stop="emit('card-contextmenu', $event, item, group?.id)"
+    @pointerdown="emit('card-pointerdown', $event, item, group?.id)"
+    @pointermove="emit('card-pointermove', $event)"
+    @pointerup="emit('card-pointerup')"
+    @pointercancel="emit('card-pointerup')"
+    @touchstart="emit('card-touchstart', $event, item, group?.id)"
+    @touchmove="emit('card-touchmove', $event)"
+    @touchend="emit('card-touchend')"
+    @touchcancel="emit('card-touchend')"
+    class="card-item div-card-click-target w-full h-full flex items-center justify-center transition-all select-none relative group"
+    :class="[
+      isUpdating ? 'opacity-50 pointer-events-none !cursor-not-allowed animate-pulse ring-2 ring-yellow-400' : '',
+      isEditMode ? 'cursor-move' : 'cursor-pointer hover:z-[20]',
+      isHorizontal ? 'flex-row px-3.5 py-2.5 gap-3 justify-start' : 'flex-col justify-center p-2',
+      shapeClass,
+      showCardBackground === false ? '' : 'border backdrop-blur-sm',
+      hoverEffectClass,
+    ]"
+    :style="{
+      backgroundColor: cardBackgroundStyle,
+      borderColor: showCardBackground === false ? 'transparent' : 'var(--card-border-color)',
+    }"
+  >
+    <!-- Background Layer -->
+    <div
+      v-if="resolvedBgImage"
+      class="absolute inset-0 z-0 pointer-events-none overflow-hidden rounded-[inherit]"
+    >
+      <div
+        class="absolute inset-0 bg-cover bg-center transition-all duration-300"
+        :style="{
+          backgroundImage: `url('${store.getAssetUrl(resolvedBgImage)}')`,
+          filter: `blur(${resolvedBgBlur}px)`,
+          transform: 'scale(1.1)',
+        }"
+      ></div>
+      <div
+        class="absolute inset-0"
+        :style="{ backgroundColor: `rgba(0,0,0,${resolvedBgMask})` }"
+      ></div>
+    </div>
+
+    <!-- Docker Stats Background Bars -->
+    <div
+      v-if="containerStatus"
+      class="absolute inset-0 z-0 pointer-events-none overflow-hidden rounded-[inherit]"
+    >
+      <div
+        v-if="containerStatus.hasUpdate && !isUpdating"
+        class="absolute top-1.5 left-1.5 w-2.5 h-2.5 rounded-full bg-red-500 z-50 shadow-[0_0_4px_rgba(239,68,68,0.8)] border border-white/40 animate-pulse"
+        title="Container Image Update Available"
+      ></div>
+
+      <div
+        v-if="isUpdating"
+        class="absolute inset-0 z-[60] flex items-center justify-center bg-black/10 backdrop-blur-[1px]"
+      >
+        <div class="animate-spin w-8 h-8 border-4 border-yellow-400 border-t-transparent rounded-full"></div>
+      </div>
+
+      <div class="absolute top-0 right-0 w-full h-1/2 bg-transparent opacity-20">
+        <div
+          class="absolute top-0 right-0 h-full bg-blue-500 transition-all duration-1000 ease-out"
+          :style="{
+            width: Math.min(100, Math.max(0, containerStatus.stats?.cpuPercent || 0)) + '%',
+          }"
+        ></div>
+      </div>
+
+      <div class="absolute bottom-0 left-0 w-full h-1/2 bg-transparent opacity-20">
+        <div
+          class="absolute top-0 left-0 h-full bg-green-500 transition-all duration-1000 ease-out"
+          :style="{
+            width: Math.min(100, Math.max(0, containerStatus.stats?.memPercent || 0)) + '%',
+          }"
+        ></div>
+      </div>
+    </div>
+
+    <!-- Icon -->
+    <div
+      v-if="iconShape !== 'hidden'"
+      class="relative flex items-center justify-center flex-shrink-0 transition-all duration-300 z-10"
+      :class="!isHorizontal ? 'mb-1.5' : ''"
+      :style="{
+        width: effectiveIconSize + 'px',
+        height: effectiveIconSize + 'px',
+      }"
+    >
+      <div class="absolute inset-0 overflow-hidden flex items-center justify-center rounded-[inherit]">
+        <IconShape
+          :shape="iconShape"
+          :size="effectiveIconSize"
+          :imgScale="item.iconSize"
+          :bgClass="
+            item.color &&
+            !item.color.includes('sky') &&
+            item.color !== '#000000' &&
+            item.color !== 'bg-black'
+              ? item.color
+              : 'bg-white'
+          "
+          :icon="processIcon(item.icon || '')"
+          class="transition-all duration-300 relative z-10 w-full h-full"
+          :class="resolvedBgImage ? 'drop-shadow-lg' : ''"
+        />
+      </div>
+
+      <!-- Container Status Dot -->
+      <div
+        v-if="containerStatus"
+        class="absolute -bottom-1 -right-1 w-3 h-3 rounded-full border-2 border-white z-20"
+        :class="containerStatus.state === 'running' ? 'bg-green-500' : 'bg-gray-400'"
+        :title="containerStatus.state"
+      ></div>
+
+      <!-- Backup WAN URLs -->
+      <div
+        v-if="item.backupUrls && item.backupUrls.length > 0"
+        class="absolute -top-1 -left-3 z-20 flex flex-col gap-0.5 pointer-events-auto"
+      >
+        <div
+          v-for="(url, idx) in item.backupUrls"
+          :key="'wan-' + idx"
+          @click.stop="emit('open-backup', url)"
+          class="flex items-center justify-center rounded-full bg-blue-600 text-white font-sans font-bold cursor-pointer hover:scale-110 hover:bg-blue-500 transition-all shadow-sm border border-white/50"
+          :style="{
+            width: Math.max(16, effectiveIconSize * 0.22) + 'px',
+            height: Math.max(16, effectiveIconSize * 0.22) + 'px',
+            fontSize: Math.max(10, effectiveIconSize * 0.14) + 'px',
+            lineHeight: 1,
+          }"
+          :title="typeof url === 'string' ? '外网: ' + url : url.name || '外网: ' + url.url"
+        >
+          {{ idx + 1 }}
+        </div>
+      </div>
+
+      <!-- Backup LAN URLs -->
+      <div
+        v-if="item.backupLanUrls && item.backupLanUrls.length > 0"
+        class="absolute -top-1 -right-3 z-20 flex flex-col gap-0.5 pointer-events-auto"
+      >
+        <div
+          v-for="(url, idx) in item.backupLanUrls"
+          :key="'lan-' + idx"
+          @click.stop="emit('open-backup', url)"
+          class="flex items-center justify-center rounded-full bg-green-600 text-white font-sans font-bold cursor-pointer hover:scale-110 hover:bg-green-500 transition-all shadow-sm border border-white/50"
+          :style="{
+            width: Math.max(16, effectiveIconSize * 0.22) + 'px',
+            height: Math.max(16, effectiveIconSize * 0.22) + 'px',
+            fontSize: Math.max(10, effectiveIconSize * 0.14) + 'px',
+            lineHeight: 1,
+          }"
+          :title="typeof url === 'string' ? '内网: ' + url : url.name || '内网: ' + url.url"
+        >
+          {{ idx + 1 }}
+        </div>
+      </div>
+    </div>
+
+    <!-- Horizontal Mode Text -->
+    <div
+      v-if="isHorizontal"
+      class="flex-1 flex flex-col h-full justify-center gap-0.5 overflow-hidden relative z-10 min-w-0"
+    >
+      <div
+        :class="[
+          !item.description1 && !item.description2 && !item.description3 ? 'text-left' : 'text-xs',
+          'truncate font-medium leading-tight flex justify-between items-center',
+        ]"
+        :style="{
+          color: primaryTitleColor,
+          fontSize: group?.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
+          textShadow: resolvedBgImage ? '0 1px 2px rgba(0,0,0,0.8)' : 'none',
+          opacity: item.description1 || (!item.description2 && !item.description3) ? 1 : 0.5,
+        }"
+      >
+        <span class="truncate flex-1">{{ item.description1 || item.title }}</span>
+      </div>
+
+      <div
+        v-if="containerStatus"
+        class="flex flex-col gap-0.5 text-[10px] mt-0.5 w-full opacity-90 leading-none font-mono"
+        :style="{
+          color: primaryTitleColor,
+          textShadow: resolvedBgImage ? '0 1px 2px rgba(0,0,0,0.8)' : 'none',
+        }"
+      >
+        <div class="flex justify-between items-center" title="Network I/O (RX/TX)">
+          <span class="font-bold opacity-70">NET</span>
+          <span class="font-mono truncate ml-1">
+            <template v-if="containerStatus.stats">
+              ↓{{ formatBytes(containerStatus.stats.netIO?.rx || 0, 0) }}/s
+            </template>
+            <template v-else>--</template>
+          </span>
+        </div>
+        <div class="flex justify-between items-center" title="Block I/O (Read/Write)">
+          <span class="font-bold opacity-70">IO</span>
+          <span class="font-mono truncate ml-1">
+            <template v-if="containerStatus.stats">
+              R{{ formatBytes(containerStatus.stats.blockIO?.read || 0, 0) }}/s
+            </template>
+            <template v-else>--</template>
+          </span>
+        </div>
+      </div>
+
+      <div
+        v-if="item.description2"
+        class="text-[10px] truncate leading-tight opacity-80"
+        :style="{
+          color: secondaryTextColor,
+          textShadow: resolvedBgImage ? '0 1px 2px rgba(0,0,0,0.8)' : 'none',
+        }"
+      >
+        {{ item.description2 }}
+      </div>
+      <div
+        v-if="item.description3"
+        class="text-[10px] truncate leading-tight opacity-70"
+        :style="{
+          color: secondaryTextColor,
+          textShadow: resolvedBgImage ? '0 1px 2px rgba(0,0,0,0.8)' : 'none',
+        }"
+      >
+        {{ item.description3 }}
+      </div>
+    </div>
+
+    <!-- Vertical Mode Text -->
+    <span
+      v-else
+      class="font-medium truncate relative z-10 text-center px-1.5 w-full text-sm"
+      :style="{
+        color: primaryTitleColor,
+        fontSize: group?.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
+        textShadow: resolvedBgImage ? '0 2px 4px rgba(0,0,0,0.8)' : 'none',
+      }"
+    >
+      {{ item.title }}
+    </span>
+  </div>
+</template>

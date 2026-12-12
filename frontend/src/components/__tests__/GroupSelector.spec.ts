@@ -1,8 +1,22 @@
+// @vitest-environment jsdom
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mount } from '@vue/test-utils';
 import type { VueWrapper } from '@vue/test-utils';
 import { createTestingPinia } from '@pinia/testing';
 import GroupSelector from '../GroupSelector.vue';
+
+if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localStorage.getItem !== 'function') {
+  const storeMap = new Map<string, string>();
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => storeMap.set(k, String(v)),
+      removeItem: (k: string) => storeMap.delete(k),
+      clear: () => storeMap.clear(),
+    },
+    configurable: true,
+  });
+}
 
 describe('GroupSelector', () => {
   let wrapper: VueWrapper;
@@ -17,7 +31,7 @@ describe('GroupSelector', () => {
           createTestingPinia({
             createSpy: vi.fn,
             initialState: {
-              main: {
+              groups: {
                 groups: [
                   { id: 'group-1', title: 'Group 1', items: [] },
                   { id: 'group-2', title: 'Group 2', items: [] },

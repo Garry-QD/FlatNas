@@ -369,11 +369,16 @@ const fetch = async (input, init) => {
 
 watch(
   [
+    () => store.isLogged,
     () => store.appConfig.customJs,
     () => store.appConfig.customJsList,
     () => store.appConfig.customJsDisclaimerAgreed,
   ],
-  ([newJs, newList, agreed]) => {
+  ([logged, newJs, newList, agreed]) => {
+    if (!logged) {
+      void customJsRuntime.destroy();
+      return;
+    }
     if (newList && newList.length > 0) {
       void customJsRuntime.apply(newList, Boolean(agreed));
     } else {

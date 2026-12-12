@@ -7,6 +7,7 @@ import { useMainStore } from "../stores/main";
 import { useDevice } from "../composables/useDevice";
 import type { BookmarkCategory, BookmarkItem } from "@/types";
 import { parseBookmarks } from "../utils/bookmark";
+import { isFreeCanvasGroup } from "@/utils/canvasMigration";
 import { VueDraggable } from "vue-draggable-plus";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 
@@ -25,6 +26,14 @@ const isCollapsed = computed(() => {
   return props.collapsed && !isHovered.value;
 });
 const isHiddenMode = ref(false);
+
+const sidebarGroups = computed({
+  get: () => store.groups.filter((g) => !isFreeCanvasGroup(g)),
+  set: (newNamedGroups) => {
+    const canvasGroups = store.groups.filter((g) => isFreeCanvasGroup(g));
+    store.groups.splice(0, store.groups.length, ...canvasGroups, ...newNamedGroups);
+  },
+});
 
 const toggleHiddenMode = () => {
   isHiddenMode.value = !isHiddenMode.value;
@@ -102,7 +111,7 @@ const handleCategoryClick = (category: BookmarkCategory | BookmarkItem) => {
   if (!("children" in category) && (category as { type?: string }).type !== "category") {
     const item = category as BookmarkItem;
     if (item.url) {
-      window.open(item.url, "_blank");
+      window.open(item.url, "_blank", "noopener,noreferrer");
     }
     return;
   }
@@ -1391,8 +1400,8 @@ const toggle = () => {
       <!-- Groups View -->
       <template v-else>
         <VueDraggable
-          v-if="store.groups.length > 0 && store.isLogged"
-          v-model="store.groups"
+          v-if="sidebarGroups.length > 0 && store.isLogged"
+          v-model="sidebarGroups"
           class="space-y-1"
           :animation="150"
           :forceFallback="true"
@@ -1403,7 +1412,7 @@ const toggle = () => {
           :class="{ 'flex flex-col items-center w-full': isCollapsed }"
         >
           <button
-            v-for="group in store.groups"
+            v-for="group in sidebarGroups"
             :key="group.id"
             @click="scrollToGroup(group.id)"
             class="w-full flex items-center transition-all group relative text-left text-black bg-white/10 backdrop-blur-md border border-white/15 hover:bg-white/25 hover:shadow-md hover:-translate-y-[1px] active:translate-y-0 active:bg-white/15"
@@ -1460,12 +1469,12 @@ const toggle = () => {
           </button>
         </VueDraggable>
         <div
-          v-else-if="store.groups.length > 0"
+          v-else-if="sidebarGroups.length > 0"
           class="space-y-1"
           :class="{ 'flex flex-col items-center w-full': isCollapsed }"
         >
           <button
-            v-for="group in store.groups"
+            v-for="group in sidebarGroups"
             :key="group.id"
             @click="scrollToGroup(group.id)"
             class="w-full flex items-center transition-all group relative text-left text-black bg-white/10 backdrop-blur-md border border-white/15 hover:bg-white/25 hover:shadow-md hover:-translate-y-[1px] active:translate-y-0 active:bg-white/15"

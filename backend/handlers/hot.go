@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	socketio "github.com/googollee/go-socket.io"
 )
 
 type HotItem struct {
@@ -26,56 +25,6 @@ var hotTTLs = map[string]time.Duration{
 	"news":     8 * time.Minute,
 	"zhihu":    5 * time.Minute,
 	"bilibili": 4 * time.Minute,
-}
-
-func BindHotHandlers(server *socketio.Server) {
-	server.OnEvent("/", "hot:fetch", func(s socketio.Conn, msg interface{}) {
-		var payload map[string]interface{}
-		if m, ok := msg.(map[string]interface{}); ok {
-			payload = m
-		} else {
-			return
-		}
-
-		t, _ := payload["type"].(string)
-		force, _ := payload["force"].(bool)
-		switch t {
-		case "weibo", "news", "zhihu", "bilibili":
-			cacheKey := buildHotCacheKey(t)
-			var cached []HotItem
-			hasCache, isFresh, _, err := sharedWidgetCache.Get(widgetCacheKindHot, cacheKey, &cached)
-			if err == nil && hasCache && len(cached) > 0 {
-				s.Emit("hot:data", map[string]interface{}{
-					"type": t,
-					"data": cached,
-				})
-			}
-			if hasCache && isFresh && !force {
-				return
-			}
-			if hasCache {
-				go refreshHotAsync(server, t)
-				return
-			}
-			items, fetchErr := refreshHotData(t)
-			if fetchErr != nil || len(items) == 0 {
-				s.Emit("hot:error", map[string]interface{}{
-					"type":  t,
-					"error": fmt.Sprintf("fetch failed: %v", fetchErr),
-				})
-				return
-			}
-			s.Emit("hot:data", map[string]interface{}{
-				"type": t,
-				"data": items,
-			})
-		default:
-			s.Emit("hot:error", map[string]interface{}{
-				"type":  t,
-				"error": "unsupported type",
-			})
-		}
-	})
 }
 
 func refreshHotData(t string) ([]HotItem, error) {
@@ -102,22 +51,6 @@ func refreshHotData(t string) ([]HotItem, error) {
 	}
 	_ = sharedWidgetCache.MarkStatus(widgetCacheKindHot, buildHotCacheKey(t), "error")
 	return nil, err
-}
-
-func refreshHotAsync(server *socketio.Server, t string) {
-	tag := "hot:" + t
-	if !sharedWidgetCache.StartRefresh(tag) {
-		return
-	}
-	defer sharedWidgetCache.EndRefresh(tag)
-	items, err := refreshHotData(t)
-	if err != nil || len(items) == 0 {
-		return
-	}
-	server.BroadcastToNamespace("/", "hot:data", map[string]interface{}{
-		"type": t,
-		"data": items,
-	})
 }
 
 func refreshHotHTTP(t string) {

@@ -4,6 +4,7 @@
  */
 
 import type { WidgetConfig } from "@/types";
+import { getWidgetDefaultSize } from "@/utils/widgetRegistry";
 
 /**
  * Create default widget list when no widgets are provided.
@@ -24,7 +25,7 @@ export function createDefaultWidgetList(isLoggedIn: boolean): WidgetConfig[] {
       isPublic: true,
     },
     { id: "sidebar", type: "sidebar", enable: false, isPublic: true },
-    { id: "docker", type: "docker", enable: false, isPublic: true, colSpan: 1, rowSpan: 1 },
+    { id: "docker", type: "docker", enable: false, isPublic: true, colSpan: 1, rowSpan: 2 },
     {
       id: "file-transfer",
       type: "file-transfer",
@@ -108,8 +109,8 @@ export function normalizeIncomingWidgets(
     finalDockerWidget = dockerCandidate;
     finalDockerWidget.id = "docker";
     finalDockerWidget.type = "docker";
-    if (typeof finalDockerWidget.colSpan !== "number") finalDockerWidget.colSpan = 1;
-    if (typeof finalDockerWidget.rowSpan !== "number") finalDockerWidget.rowSpan = 1;
+    finalDockerWidget.colSpan = Math.max(1, typeof finalDockerWidget.colSpan === "number" ? finalDockerWidget.colSpan : 1);
+    finalDockerWidget.rowSpan = Math.max(2, typeof finalDockerWidget.rowSpan === "number" ? finalDockerWidget.rowSpan : 2);
     if (typeof finalDockerWidget.enable !== "boolean") finalDockerWidget.enable = false;
     if (typeof finalDockerWidget.isPublic !== "boolean") finalDockerWidget.isPublic = true;
   } else if (isLoggedIn) {
@@ -119,7 +120,7 @@ export function normalizeIncomingWidgets(
       enable: false,
       isPublic: true,
       colSpan: 1,
-      rowSpan: 1,
+      rowSpan: 2,
     };
   }
   if (finalDockerWidget) {
@@ -168,17 +169,28 @@ export function normalizeIncomingWidgets(
     nextWidgets.push(...listWithoutDocker);
   }
 
-  // Keep normalization and "restore defaults" aligned to the same source of truth.
-  // In guest mode, only use defaults as fillers for missing types that are already marked isPublic in user data.
-  // In logged-in mode, freely add missing defaults.
-  const isGuest = !isLoggedIn;
-  for (const fallback of createDefaultWidgetList(!!isLoggedIn)) {
-    if (!nextWidgets.some((widget) => widget.type === fallback.type)) {
-      if (isGuest) {
-        continue;
-      }
-      nextWidgets.push(fallback);
-    }
+  // Respect intentionally deleted/omitted widgets when user config already exists.
+  // Defaults are applied only when incoming widget list is empty (above).
+
+  // Legacy compatibility fallback: ensure w/h and colSpan/rowSpan stay synchronized
+  for (const widget of nextWidgets) {
+    const fallbackSize = getWidgetDefaultSize(widget.type);
+    const resolvedW =
+      typeof widget.w === "number" && Number.isFinite(widget.w) && widget.w > 0
+        ? widget.w
+        : typeof widget.colSpan === "number" && Number.isFinite(widget.colSpan) && widget.colSpan > 0
+          ? widget.colSpan
+          : fallbackSize.w;
+    const resolvedH =
+      typeof widget.h === "number" && Number.isFinite(widget.h) && widget.h > 0
+        ? widget.h
+        : typeof widget.rowSpan === "number" && Number.isFinite(widget.rowSpan) && widget.rowSpan > 0
+          ? widget.rowSpan
+          : fallbackSize.h;
+    widget.w = resolvedW;
+    widget.h = resolvedH;
+    widget.colSpan = resolvedW;
+    widget.rowSpan = resolvedH;
   }
 
   return nextWidgets;

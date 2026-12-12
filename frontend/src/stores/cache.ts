@@ -26,9 +26,9 @@ export const useCacheStore = defineStore("cache", () => {
   const cacheLoadedAt = ref<number | null>(null);
   const hasServerSnapshot = ref(false);
   const deferredSaveRequested = ref(false);
-  const isFetchingData = false;
+  const isFetchingData = ref(false);
   let isLoadingSnapshot = false;
-  const serverSnapshotRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  const serverSnapshotRetryTimer = ref<ReturnType<typeof setTimeout> | null>(null);
 
   const getHeaders = (): Record<string, string> => {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -58,6 +58,7 @@ export const useCacheStore = defineStore("cache", () => {
         systemConfig: data.systemConfig,
         username: authMode === "single" ? "admin" : data.username || auth.username,
         version: data.version,
+        navVersion: data.navVersion ?? data.version,
         timestamp: Date.now(),
       };
       localStorage.setItem(CACHE_KEY, JSON.stringify(cacheData));
@@ -70,6 +71,7 @@ export const useCacheStore = defineStore("cache", () => {
     rssFeedsRef: ReturnType<typeof ref<RssFeed[]>>,
     rssCategoriesRef: ReturnType<typeof ref<RssCategory[]>>,
     dataVersionRef: ReturnType<typeof ref<number>>,
+    navVersionRef?: ReturnType<typeof ref<number>>,
   ): boolean => {
     try {
       const json = localStorage.getItem(CACHE_KEY);
@@ -107,6 +109,13 @@ export const useCacheStore = defineStore("cache", () => {
       if (cache.systemConfig) configStore.systemConfig = cache.systemConfig;
       if (typeof cache.version !== "undefined") {
         dataVersionRef.value = normalizeVersion(cache.version);
+      }
+      if (navVersionRef) {
+        if (typeof cache.navVersion !== "undefined") {
+          navVersionRef.value = normalizeVersion(cache.navVersion);
+        } else if (typeof cache.version !== "undefined") {
+          navVersionRef.value = normalizeVersion(cache.version);
+        }
       }
       return true;
     } catch (e) {
@@ -151,12 +160,12 @@ export const useCacheStore = defineStore("cache", () => {
     if (isLoadingSnapshot) return;
     isLoadingSnapshot = true;
     try {
-      const res = await fetchWithTimeout("/api/data", { headers: getHeaders() });
+      const res = await fetchWithTimeout("/api/data", { headers: getHeaders(), cache: "no-store" });
       if (res.status === 304) {
-        if (!isClientReady.value) {
+        if (!hasServerSnapshot.value) {
           const reloadRes = await fetchWithTimeout("/api/data", {
             headers: getHeaders(),
-            cache: "reload",
+            cache: "no-store",
           });
           if (!reloadRes.ok) throw new Error(`Init reload failed with status ${reloadRes.status}`);
           const reloadData = await reloadRes.json();

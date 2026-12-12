@@ -2,6 +2,8 @@
 import { ref, computed } from "vue";
 import { useMainStore } from "../stores/main";
 import { onClickOutside } from "@vueuse/core";
+import { FREE_CANVAS_GROUP_ID } from "@/utils/gridLayout";
+import { isFreeCanvasGroup } from "@/utils/canvasMigration";
 
 const props = defineProps<{
   modelValue: string;
@@ -18,7 +20,15 @@ onClickOutside(containerRef, () => {
   isOpen.value = false;
 });
 
+const selectableGroups = computed(() => {
+  const named = store.groups
+    .filter((g) => !isFreeCanvasGroup(g))
+    .map((g) => ({ id: g.id, title: g.title }));
+  return [{ id: FREE_CANVAS_GROUP_ID, title: "自由画布 (未分组)" }, ...named];
+});
+
 const currentGroup = computed(() =>
+  selectableGroups.value.find((g) => g.id === props.modelValue) ||
   store.groups.find((g) => g.id === props.modelValue)
 );
 
@@ -75,7 +85,7 @@ const toggle = () => {
       >
         <div class="max-h-[320px] overflow-y-auto custom-scrollbar py-1.5">
           <button
-            v-for="group in store.groups"
+            v-for="group in selectableGroups"
             :key="group.id"
             @click="selectGroup(group.id)"
             class="w-full text-left px-4 py-2 text-xs hover:bg-gray-50 transition-colors flex items-center justify-between group"

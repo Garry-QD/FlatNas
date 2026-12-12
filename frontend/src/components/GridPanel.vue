@@ -12,17 +12,31 @@ import {
   type AsyncComponentLoader,
 } from "vue";
 import { VueDraggable } from "vue-draggable-plus";
-import { GridLayout, GridItem } from "grid-layout-plus";
 import { useStorage, useWindowSize, useIntervalFn } from "@vueuse/core";
 import { useMainStore } from "../stores/main";
 import { useWallpaperRotation } from "../composables/useWallpaperRotation";
 import { useDevice } from "../composables/useDevice";
 import { useIconPreloader } from "../composables/useIconPreloader";
-import { generateLayout, type GridLayoutItem } from "../utils/gridLayout";
+import { useResumeRefresh } from "../composables/useResumeRefresh";
+import {
+  FREE_CANVAS_GROUP_ID,
+  calcGridDropCoords,
+  getDefaultCardGridSize,
+  type CanvasGridItem,
+} from "../utils/gridLayout";
+import {
+  GRID_WIDGET_TYPE_SET,
+  createCanvasWidgetConfig,
+  getWidgetDefaultSize,
+  isMultiOpenWidgetType,
+} from "@/utils/widgetRegistry";
+import { isFreeCanvasGroup, migrateDivCardsToCanvas } from "../utils/canvasMigration";
 import type { NavItem, WidgetConfig, NavGroup } from "@/types";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 import { isInternalNetwork, getNetworkConfig, computeEffectiveNetworkMode } from "@/utils/network";
 import DOMPurify from "dompurify";
+import CanvasSection from "./CanvasSection.vue";
+import AddCanvasItemModal from "./AddCanvasItemModal.vue";
 const CHUNK_RELOAD_KEY = "flatnas:chunk-reload-at";
 const loadAsync = <T extends Component>(loader: AsyncComponentLoader<T>) =>
   defineAsyncComponent({
@@ -57,58 +71,15 @@ const SettingsModal = loadAsync(() => import("./SettingsModal.vue"));
 const GroupSettingsModal = loadAsync(() => import("./GroupSettingsModal.vue"));
 /** 同步导入，避免生产/Docker 下动态 chunk 请求失败导致登录框无法弹出；LoginModal 内已做 store/authMode 防御 */
 import LoginModal from "./LoginModal.vue";
-const BookmarkWidget = loadAsync(() => import("./BookmarkWidget.vue"));
-const MemoWidget = loadAsync(() => import("./MemoWidget.vue"));
-const TodoWidget = loadAsync(() => import("./TodoWidget.vue"));
-const CalculatorWidget = loadAsync(() => import("./CalculatorWidget.vue"));
-const MusicWidget = loadAsync(() => import("./MusicWidget.vue"));
 const MiniPlayer = loadAsync(() => import("./MiniPlayer.vue"));
-const HotWidget = loadAsync(() => import("./HotWidget.vue"));
-const ClockWeatherWidget = loadAsync(() => import("./ClockWeatherWidget.vue"));
-const RssWidget = loadAsync(() => import("./RssWidget.vue"));
-const IconShape = loadAsync(() => import("./IconShape.vue"));
-const IframeWidget = loadAsync(() => import("./IframeWidget.vue"));
-const SimpleWeatherWidget = loadAsync(() => import("./SimpleWeatherWidget.vue"));
-const CalendarWidget = loadAsync(() => import("./CalendarWidget.vue"));
-const ClockWidget = loadAsync(() => import("./ClockWidget.vue"));
 const AppSidebar = loadAsync(() => import("./AppSidebar.vue"));
-const CountdownWidget = loadAsync(() => import("./CountdownWidget.vue"));
-const CountUpWidget = loadAsync(() => import("./CountUpWidget.vue"));
-const DockerWidget = loadAsync(() => import("./DockerWidget.vue"));
-const SystemStatusWidget = loadAsync(() => import("./SystemStatusWidget.vue"));
-const CustomCssWidget = loadAsync(() => import("./CustomCssWidget.vue"));
-const AmapWeatherWidget = loadAsync(() => import("./AmapWeatherWidget.vue"));
-const FileTransferWidget = loadAsync(() => import("./FileTransferWidget.vue"));
-const SizeSelector = loadAsync(() => import("./SizeSelector.vue"));
 
 const store = useMainStore();
 const { apiUpdateError, resetError } = useWallpaperRotation();
 const { deviceKey, isMobile } = useDevice(toRef(store.appConfig, "deviceMode"));
 const { width, height } = useWindowSize();
 const isHeaderRowLayout = computed(() => width.value >= 1280);
-const gridWidgetTypes = new Set([
-  "clock",
-  "weather",
-  "calendar",
-  "memo",
-  "todo",
-  "music",
-  "calculator",
-  "ip",
-  "div-card",
-  "countdown",
-  "countup",
-  "iframe",
-  "bookmarks",
-  "hot",
-  "clockweather",
-  "amap-weather",
-  "rss",
-  "docker",
-  "system-status",
-  "custom-css",
-  "file-transfer",
-]);
+const gridWidgetTypes = GRID_WIDGET_TYPE_SET;
 
 const currentHour = ref(new Date().getHours());
 let daylightTimer: ReturnType<typeof setInterval> | null = null;
@@ -387,6 +358,8 @@ const showLoginModal = ref(false);
 const isEditMode = ref(false);
 /** 切换编辑模式；进入编辑时设 layoutEditInProgress，退出时 await 保存后再清空，避免外网竞态导致布局被覆盖 */
 const toggleEditMode = async () => {
+  activeResizeKey.value = null;
+  resetCrossDragState();
   if (isEditMode.value) {
     isEditMode.value = false;
     try {
@@ -399,7 +372,9 @@ const toggleEditMode = async () => {
     isEditMode.value = true;
   }
 };
-const activeResizeWidgetId = ref<string | null>(null);
+const activeResizeKey = ref<string | null>(null);
+const showAddCanvasModal = ref(false);
+const addCanvasTargetSectionId = ref<string>(FREE_CANVAS_GROUP_ID);
 const currentEditItem = ref<NavItem | null>(null);
 const currentGroupId = ref<string>("");
 const activePaginationGroupId = computed<string>({
@@ -411,17 +386,16 @@ const activePaginationGroupId = computed<string>({
 const isWebPaginationMode = computed(() => store.appConfig.webGroupPagination && !isMobile.value);
 const mainContainerRef = ref<HTMLElement | null>(null);
 
-const isGridAlive = ref(true);
-
 watch(
   [() => store.groups, isWebPaginationMode],
   ([groups, mode]) => {
-    if (mode && groups.length > 0) {
+    const named = groups.filter((g) => !isFreeCanvasGroup(g));
+    if (mode && named.length > 0) {
       if (
         !activePaginationGroupId.value ||
-        !groups.find((g) => g.id === activePaginationGroupId.value)
+        !named.find((g) => g.id === activePaginationGroupId.value)
       ) {
-        const first = groups[0];
+        const first = named[0];
         if (first) {
           activePaginationGroupId.value = first.id;
         }
@@ -442,9 +416,10 @@ watch(showGroupSettingsModal, (val) => {
   }
 });
 const isLanMode = ref(false);
-const latency = ref(0);
+const latency = ref(-1);
+const lastLatencyCheckedAt = ref(0);
+const LATENCY_STALE_MS = 30_000;
 const isChecking = ref(false);
-const networkScope = typeof window !== "undefined" ? window.location.hostname : "default";
 const networkConfig = computed(() => getNetworkConfig(store.appConfig, store.forceNetworkMode));
 const forceMode = computed({
   get: () => store.forceNetworkMode,
@@ -455,30 +430,36 @@ const forceMode = computed({
 const latencyThresholdMs = computed(() => networkConfig.value.latencyThresholdMs);
 const lastKnownClientIp = ref("");
 const lastKnownClientIpSource = ref("");
+const lastKnownViaCdn = ref(false);
 
-const effectiveIsLan = computed(() => {
-  if (!store.isLanModeInited) return false;
+const evaluateNetworkMode = (measuredLatency: number = latency.value) => {
   const cfg = networkConfig.value;
-  const result = computeEffectiveNetworkMode(
+  return computeEffectiveNetworkMode(
     window.location.hostname,
     lastKnownClientIp.value,
     lastKnownClientIpSource.value,
-    latency.value,
+    measuredLatency,
     {
       internalDomains: cfg.internalDomains,
       networkRules: cfg.networkRules,
+      whitelistLatencyMode: cfg.whitelistLatencyMode,
       forceNetworkMode: cfg.forceNetworkMode,
       latencyThresholdMs: cfg.latencyThresholdMs,
+      viaCdn: lastKnownViaCdn.value,
     },
   );
-  return result.isLan;
+};
+
+const effectiveIsLan = computed(() => {
+  if (!store.isLanModeInited) return false;
+  return evaluateNetworkMode(latency.value).isLan;
 });
 
 watch(
   [isLanMode, latency, effectiveIsLan],
   ([lan, nextLatency, effective]) => {
     store.isLanMode = lan;
-    store.networkLatency = nextLatency;
+    store.networkLatency = nextLatency >= 0 ? nextLatency : 0;
     store.effectiveIsLan = effective;
   },
   { immediate: true },
@@ -682,15 +663,16 @@ const draggableWidgets = computed({
 });
 */
 
-const layoutData = ref<GridLayoutItem[]>([]);
-let skipNextLayoutSave = false;
-let isInternalUpdate = false;
 const isHandheld = computed(() => deviceKey.value === "mobile" || deviceKey.value === "tablet");
+const nonPublicGroupIds = computed(
+  () => new Set(store.groups.filter((g) => !isFreeCanvasGroup(g) && !g.isPublic).map((g) => g.id)),
+);
 const checkVisible = (obj?: WidgetConfig | NavItem) => {
   if (!obj) return false;
   if ("enable" in obj && !obj.enable) return false;
   if ("hideOnMobile" in obj && obj.hideOnMobile && isMobile.value) return false;
   if (store.isLogged) return true;
+  if ("groupId" in obj && obj.groupId && nonPublicGroupIds.value.has(obj.groupId)) return false;
   return !!obj.isPublic;
 };
 const isGridWidget = (widget: WidgetConfig) => gridWidgetTypes.has(widget.type);
@@ -701,6 +683,11 @@ const desktopWidgetAreaCols = computed(() => {
   const clamped = Math.min(16, Math.max(0.5, n));
   if (store.isExpandedMode) return Math.min(16, Math.max(8, clamped));
   return clamped;
+});
+const desktopWidgetAreaRows = computed(() => {
+  const raw = store.appConfig.widgetAreaRows ?? store.appConfig.widgetAreaSize;
+  const n = typeof raw === "number" && Number.isFinite(raw) ? raw : 4;
+  return Math.min(16, Math.max(0.5, n));
 });
 const isWideLayout = computed(
   () => deviceKey.value === "desktop" && desktopWidgetAreaCols.value > 4,
@@ -725,268 +712,99 @@ const widgetColNum = computed(() => {
   if (deviceKey.value === "tablet") return isTabletPortrait.value ? 2 : 4;
   return desktopWidgetAreaCols.value;
 });
-const lastDeviceKey = ref(deviceKey.value);
-const lastWidgetColNum = ref(widgetColNum.value);
 const rowHeight = computed(() =>
   deviceKey.value === "mobile" ? 120 : deviceKey.value === "tablet" ? 130 : 140,
 );
 const gridScale = 2;
 const gridMargin = computed<[number, number]>(() => (isMobile.value ? [12, 12] : [24, 24]));
-const scaledRowHeight = computed(() =>
-  Math.max(1, (rowHeight.value - gridMargin.value[1]) / gridScale),
-);
-const scaleGridValue = (value: number) => Math.round(value * gridScale);
-const unscaleGridValue = (value: number) => Math.round(value) / gridScale;
-const scaledLayoutData = computed<GridLayoutItem[]>({
-  get: () =>
-    layoutData.value.map((item) => ({
-      ...item,
-      x: scaleGridValue(item.x),
-      y: scaleGridValue(item.y),
-      w: scaleGridValue(item.w),
-      h: scaleGridValue(item.h),
-    })),
-  set: (next) => {
-    const current = new Map(layoutData.value.map((item) => [item.i, item]));
-    layoutData.value = next.map((item) => {
-      const base = current.get(item.i);
-      const x = unscaleGridValue(item.x);
-      const y = unscaleGridValue(item.y);
-      const w = unscaleGridValue(item.w);
-      const h = unscaleGridValue(item.h);
-      if (base) {
-        return { ...base, x, y, w, h, colSpan: w, rowSpan: h };
-      }
-      return { ...item, x, y, w, h };
-    });
+
+const boardMinHeightPx = computed(() => {
+  if (deviceKey.value !== "desktop") return undefined;
+  return Math.round(desktopWidgetAreaRows.value * rowHeight.value);
+});
+
+const namedStoreGroups = computed({
+  get: () => store.groups.filter((g) => !isFreeCanvasGroup(g)),
+  set: (newNamed: NavGroup[]) => {
+    const canvasGroups = store.groups.filter((g) => isFreeCanvasGroup(g));
+    store.groups.splice(0, store.groups.length, ...canvasGroups, ...newNamed);
   },
 });
 
-const compactVertical = (layout: GridLayoutItem[]) => {
-  const step = 1 / gridScale;
-  const collides = (a: GridLayoutItem, b: GridLayoutItem) =>
-    a.i !== b.i && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-
-  const canPlace = (item: GridLayoutItem, placed: GridLayoutItem[]) =>
-    !placed.some((p) => collides(item, p));
-
-  const sorted = [...layout].sort((a, b) => (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0));
-  const placed: GridLayoutItem[] = [];
-  const compacted: GridLayoutItem[] = [];
-
-  for (const item of sorted) {
-    const originalY = Math.max(0, item.y || 0);
-    let next = { ...item, y: originalY };
-
-    // 1. Try to move UP to fill gaps (vertical compaction)
-    let found = false;
-    // 使用 step 步进检查，确保能填充 0.5 高度的空隙
-    for (let y = 0; y < originalY; y += step) {
-      const candidate = { ...next, y };
-      if (canPlace(candidate, placed)) {
-        next = candidate;
-        found = true;
-        break;
-      }
-    }
-
-    // 2. If not moved up, check if originalY is valid. If not, push DOWN.
-    if (!found) {
-      let y = originalY;
-      while (true) {
-        const candidate = { ...next, y };
-        if (canPlace(candidate, placed)) {
-          next = candidate;
-          break;
-        }
-        y += step;
-        if (y > 10000) break; // Safety break
-      }
-    }
-
-    placed.push(next);
-    compacted.push(next);
-  }
-
-  const byId = new Map(compacted.map((it) => [it.i, it] as const));
-  return layout.map((it) => byId.get(it.i) || it);
+const matchesSearch = (title?: string, url?: string) => {
+  const q = searchText.value.trim().toLowerCase();
+  if (!q) return true;
+  return (
+    (title || "").toLowerCase().includes(q) ||
+    (url || "").toLowerCase().includes(q)
+  );
 };
 
-watch(
-  () => [store.mergedWidgets, widgetColNum.value, deviceKey.value],
-  () => {
-    const nextDeviceKey = deviceKey.value;
-    const nextColNum = widgetColNum.value;
-    const shouldRemount =
-      nextDeviceKey !== lastDeviceKey.value || nextColNum !== lastWidgetColNum.value;
-    lastDeviceKey.value = nextDeviceKey;
-    lastWidgetColNum.value = nextColNum;
-
-    if (isInternalUpdate) return;
-
-    // 防止编辑时因服务端推送导致的布局回弹 (Rebound)
-    // 处于编辑模式(活跃)时，忽略外部更新，以本地拖拽状态为准
-    if (isEditMode.value) return;
-
-    const visibleWidgets = store.mergedWidgets
-      .filter(
-        (w) =>
-          checkVisible(w) &&
-          isGridWidget(w) &&
-          !(deviceKey.value === "mobile" && w.hideOnMobile),
-      )
-      .sort((a, b) => {
-        // Sort by visual position (Row-major) to ensure correct reflow order
-        const ay = a.y ?? 0;
-        const by = b.y ?? 0;
-        if (ay !== by) return ay - by;
-        return (a.x ?? 0) - (b.x ?? 0);
-      });
-
-    const colNum = widgetColNum.value;
-
-    const widgetsToLayout = visibleWidgets.map((w) => {
-      const newW: WidgetConfig = { ...w };
-      const layouts = newW.layouts;
-      const key = deviceKey.value as "desktop" | "tablet" | "mobile";
-      const spec = layouts ? layouts[key] : undefined;
-      if (spec) {
-        newW.x = spec.x;
-        newW.y = spec.y;
-        newW.w = spec.w;
-        newW.h = spec.h;
-        newW.colSpan = spec.w;
-        newW.rowSpan = spec.h;
-      } else if (deviceKey.value === "mobile") {
-        // If no mobile layout exists, reset position to force auto-layout in reading order
-        newW.x = undefined;
-        newW.y = undefined;
-      }
-
-      // Safety: Ensure widget width does not exceed total columns
-      // This is critical when switching from wider to narrower layouts (e.g. desktop -> tablet)
-      if ((newW.w || 1) > colNum) newW.w = colNum;
-
-      if (deviceKey.value === "mobile") {
-        if (
-          [
-            "clockweather",
-            "calendar",
-            "rss",
-            "iframe",
-            "todo",
-            "memo",
-            "bookmarks",
-            "hot",
-          ].includes(newW.type)
-        ) {
-          newW.w = colNum;
-        }
-      }
-      return newW;
-    });
-
-    // 标记为程序化布局更新，避免触发保存循环
-    skipNextLayoutSave = true;
-    layoutData.value = compactVertical(generateLayout(widgetsToLayout, colNum));
-    
-    // 如果 deviceKey 发生变化，强制重新挂载 GridLayout 组件
-    // 这可以解决从窄屏切换回宽屏时布局错乱的问题，同时避免 :key 导致的死循环
-    if (shouldRemount && !isInternalUpdate && !isEditMode.value) {
-      isGridAlive.value = false;
-      nextTick(() => {
-        isGridAlive.value = true;
-      });
-    }
-  },
-  { deep: true, immediate: true },
+const visibleGridWidgets = computed(() =>
+  store.mergedWidgets.filter(
+    (w) =>
+      w.type !== "div-card" &&
+      checkVisible(w) &&
+      isGridWidget(w) &&
+      !(deviceKey.value === "mobile" && w.hideOnMobile) &&
+      matchesSearch((w.data?.title as string | undefined) || w.type, w.data?.url as string | undefined),
+  ),
 );
 
-const handleLayoutUpdated = (newLayout: GridLayoutItem[]) => {
-  // 如果是程序化更新导致的事件，跳过保存
-  if (skipNextLayoutSave) {
-    skipNextLayoutSave = false;
-    return;
-  }
+const namedGroupIds = computed(
+  () => new Set(store.groups.filter((g) => !isFreeCanvasGroup(g)).map((g) => g.id)),
+);
 
-  const key = deviceKey.value as "desktop" | "tablet" | "mobile";
+const freeCanvasGroup = computed(() =>
+  store.groups.find((g) => isFreeCanvasGroup(g)),
+);
 
-  // 如果布局与当前 store.widgets 相同，跳过保存
-  let changed = false;
-  for (const l of newLayout) {
-    const w = store.widgets.find((sw) => sw.id === l.i);
-    const spec = w?.layouts?.[key];
-    const curX = spec?.x ?? w?.x;
-    const curY = spec?.y ?? w?.y;
-    const curW = spec?.w ?? w?.w ?? w?.colSpan ?? 1;
-    const curH = spec?.h ?? w?.h ?? w?.rowSpan ?? 1;
-    
-    // 增强检查：在 desktop 模式下，必须确保顶层属性也一致
-    const isDesktop = key === "desktop";
-    const specMismatch = !w || curX !== l.x || curY !== l.y || curW !== l.w || curH !== l.h;
-    const topLevelMismatch = isDesktop && w && (w.x !== l.x || w.y !== l.y || w.w !== l.w || w.h !== l.h);
+const freeCanvasCards = computed(() => {
+  const group = freeCanvasGroup.value;
+  if (!group) return [];
+  return group.items.filter(
+    (item) => checkVisible(item) && matchesSearch(item.title, item.url),
+  );
+});
 
-    if (specMismatch || topLevelMismatch) {
-      changed = true;
-      break;
-    }
-  }
-  if (!changed) return;
+const freeCanvasWidgets = computed(() =>
+  visibleGridWidgets.value.filter(
+    (w) => !w.groupId || w.groupId === FREE_CANVAS_GROUP_ID || !namedGroupIds.value.has(w.groupId),
+  ),
+);
 
-  isInternalUpdate = true;
-
-  newLayout.forEach((l) => {
-    const w = store.widgets.find((sw) => sw.id === l.i);
-    if (w) {
-      const layouts = w.layouts || {};
-      const spec: { x: number; y: number; w: number; h: number } = {
-        x: l.x,
-        y: l.y,
-        w: l.w,
-        h: l.h,
-      };
-      layouts[key] = spec;
-      w.layouts = layouts;
-
-      if (key === "desktop") {
-        w.x = l.x;
-        w.y = l.y;
-        w.w = l.w;
-        w.h = l.h;
-        w.colSpan = l.w;
-        w.rowSpan = l.h;
-      }
-    }
-  });
-  store.markDirty();
-  nextTick(() => {
-    isInternalUpdate = false;
-  });
-};
+const showFreeCanvasSection = computed(
+  () =>
+    isEditMode.value ||
+    freeCanvasCards.value.length > 0 ||
+    freeCanvasWidgets.value.length > 0,
+);
 
 const displayGroups = computed(() => {
-  // ✨ 性能优化：在编辑模式且无搜索时，直接返回 store.groups 引用
-  // 这样 VueDraggable 就能直接操作 store 中的数组，确保拖拽状态实时同步
-  if (isEditMode.value && !searchText.value) {
-    return store.groups;
-  }
-
   return store.groups
-    .map((g) => ({
-      ...g,
-      items: g.items.filter((item) => {
-        const isMatch =
-          !searchText.value ||
-          item.title.toLowerCase().includes(searchText.value.toLowerCase()) ||
-          item.url.toLowerCase().includes(searchText.value.toLowerCase());
-        const isVisible = checkVisible(item);
-        return isMatch && isVisible;
-      }),
-    }))
-    .filter((g) => {
-      if (store.isLogged) return true;
-      return g.items.length > 0 || !!g.preset;
+    .filter((g) => !isFreeCanvasGroup(g))
+    .map((g) => {
+      const visibleCards = g.items.filter(
+        (item) => checkVisible(item) && matchesSearch(item.title, item.url),
+      );
+      const sectionWidgets = visibleGridWidgets.value.filter((w) => w.groupId === g.id);
+      return {
+        group: g,
+        cards: visibleCards,
+        widgets: sectionWidgets,
+      };
+    })
+    .filter((entry) => {
+      if (store.isLogged && !searchText.value.trim()) return true;
+      if (!store.isLogged && !entry.group.isPublic) return false;
+      return entry.cards.length > 0 || entry.widgets.length > 0 || (!!entry.group.preset && !searchText.value.trim());
     });
+});
+
+const freeCanvasMinHeightPx = computed(() => {
+  if (deviceKey.value !== "desktop") return undefined;
+  if (isEditMode.value || displayGroups.value.length === 0) return boardMinHeightPx.value;
+  return undefined;
 });
 
 const paginationWheelLockUntil = ref(0);
@@ -999,7 +817,7 @@ const getScrollElement = () => {
 const movePaginationGroup = (step: number) => {
   const groups = displayGroups.value;
   if (groups.length === 0) return;
-  const ids = groups.map((g) => g.id);
+  const ids = groups.map((entry) => entry.group.id);
   let idx = ids.indexOf(activePaginationGroupId.value);
   if (idx < 0) idx = 0;
   const nextId = ids[(idx + step + ids.length) % ids.length];
@@ -1012,7 +830,8 @@ const handleWebPaginationWheel = (e: WheelEvent) => {
     showEditModal.value ||
     showSettingsModal.value ||
     showGroupSettingsModal.value ||
-    showLoginModal.value
+    showLoginModal.value ||
+    showAddCanvasModal.value
   )
     return;
   if (e.ctrlKey || e.metaKey || e.shiftKey) return;
@@ -1062,121 +881,298 @@ onUnmounted(() => {
   mainContainerRef.value?.removeEventListener("wheel", handleWebPaginationWheel);
 });
 
-const cycleWidgetSize = (widget: WidgetConfig) => {
-  // 统一为所有组件启用 4x4 尺寸选择器
-  activeResizeWidgetId.value = activeResizeWidgetId.value === widget.id ? null : widget.id;
+// --- Unified Canvas Section & Cross-Section Drag Handlers ---
+const sectionGridElMap = new Map<string, HTMLElement>();
+const registerSectionGridEl = (sectionId: string, el: HTMLElement | null) => {
+  if (el) sectionGridElMap.set(sectionId, el);
+  else sectionGridElMap.delete(sectionId);
 };
 
-let widgetHandlePointerId: number | null = null;
-let widgetHandleStartX = 0;
-let widgetHandleStartY = 0;
-const suppressNextWidgetHandleClick = ref(false);
-
-const onWidgetHandlePointerDown = (e: PointerEvent) => {
-  if (!isHandheld.value) return;
-  widgetHandlePointerId = e.pointerId;
-  widgetHandleStartX = e.clientX;
-  widgetHandleStartY = e.clientY;
-  suppressNextWidgetHandleClick.value = false;
+const getSectionTitleById = (sectionId: string) => {
+  if (sectionId === FREE_CANVAS_GROUP_ID) return "自由画布";
+  return store.groups.find((g) => g.id === sectionId)?.title || "目标分组";
 };
 
-const onWidgetHandlePointerMove = (e: PointerEvent) => {
-  if (!isHandheld.value) return;
-  if (widgetHandlePointerId === null || e.pointerId !== widgetHandlePointerId) return;
-  const dx = e.clientX - widgetHandleStartX;
-  const dy = e.clientY - widgetHandleStartY;
-  if (dx * dx + dy * dy > 64) suppressNextWidgetHandleClick.value = true;
+const crossDragState = ref<{
+  active: boolean;
+  moved: boolean;
+  itemKey: string;
+  kind: "widget" | "card";
+  entityId: string;
+  title: string;
+  w: number;
+  h: number;
+  sourceSectionId: string;
+  hoveredTargetSectionId: string | null;
+  pointerX: number;
+  pointerY: number;
+  startX: number;
+  startY: number;
+}>({
+  active: false,
+  moved: false,
+  itemKey: "",
+  kind: "card",
+  entityId: "",
+  title: "",
+  w: 1,
+  h: 1,
+  sourceSectionId: FREE_CANVAS_GROUP_ID,
+  hoveredTargetSectionId: null,
+  pointerX: 0,
+  pointerY: 0,
+  startX: 0,
+  startY: 0,
+});
+
+const resetCrossDragState = () => {
+  crossDragState.value = {
+    active: false,
+    moved: false,
+    itemKey: "",
+    kind: "card",
+    entityId: "",
+    title: "",
+    w: 1,
+    h: 1,
+    sourceSectionId: FREE_CANVAS_GROUP_ID,
+    hoveredTargetSectionId: null,
+    pointerX: 0,
+    pointerY: 0,
+    startX: 0,
+    startY: 0,
+  };
 };
 
-const onWidgetHandlePointerUp = (e: PointerEvent) => {
-  if (!isHandheld.value) return;
-  if (widgetHandlePointerId === null || e.pointerId !== widgetHandlePointerId) return;
-  widgetHandlePointerId = null;
+const hitTestSectionId = (clientX: number, clientY: number): string | null => {
+  const sections = document.querySelectorAll<HTMLElement>("[data-canvas-section-id]");
+  for (const el of sections) {
+    const rect = el.getBoundingClientRect();
+    if (
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    ) {
+      return el.dataset.canvasSectionId || null;
+    }
+  }
+  return null;
 };
 
-const onWidgetHandleClick = (widget: WidgetConfig) => {
-  if (isHandheld.value && suppressNextWidgetHandleClick.value) {
-    suppressNextWidgetHandleClick.value = false;
+const onItemDragPointerDown = (e: PointerEvent, item: CanvasGridItem) => {
+  if (!isEditMode.value) return;
+  const label =
+    item.kind === "card"
+      ? item.card?.title || "卡片"
+      : (item.widget?.data?.title as string | undefined) || item.widget?.type || "组件";
+  crossDragState.value = {
+    active: true,
+    moved: false,
+    itemKey: item.i,
+    kind: item.kind,
+    entityId: item.entityId,
+    title: label,
+    w: item.w,
+    h: item.h,
+    sourceSectionId: item.sectionId,
+    hoveredTargetSectionId: null,
+    pointerX: e.clientX,
+    pointerY: e.clientY,
+    startX: e.clientX,
+    startY: e.clientY,
+  };
+};
+
+const onGlobalCanvasPointerMove = (e: PointerEvent) => {
+  const st = crossDragState.value;
+  if (!st.active) return;
+  st.pointerX = e.clientX;
+  st.pointerY = e.clientY;
+  if (!st.moved) {
+    const dx = e.clientX - st.startX;
+    const dy = e.clientY - st.startY;
+    if (dx * dx + dy * dy <= 36) return;
+    st.moved = true;
+  }
+  const hitId = hitTestSectionId(e.clientX, e.clientY);
+  st.hoveredTargetSectionId = hitId && hitId !== st.sourceSectionId ? hitId : null;
+};
+
+const onGlobalCanvasPointerUp = () => {
+  const st = crossDragState.value;
+  if (!st.active) return;
+  const targetId = st.moved ? st.hoveredTargetSectionId : null;
+  if (targetId && targetId !== st.sourceSectionId) {
+    const targetGroup = store.groups.find((g) => g.id === targetId);
+    let dropX = 0;
+    let dropY = 0;
+    if (targetGroup?.collapsed) {
+      store.updateGroup(targetId, { collapsed: false });
+      dropX = 0;
+      dropY = 9999;
+    } else {
+      const targetGridEl = sectionGridElMap.get(targetId);
+      if (targetGridEl) {
+        const rect = targetGridEl.getBoundingClientRect();
+        const coords = calcGridDropCoords(
+          st.pointerX,
+          st.pointerY,
+          rect,
+          widgetColNum.value,
+          rowHeight.value,
+          gridMargin.value,
+          st.w,
+          gridScale,
+        );
+        dropX = coords.x;
+        dropY = coords.y;
+      }
+    }
+
+    if (st.kind === "card") {
+      store.moveItemToGroup(st.entityId, targetId, {
+        x: dropX,
+        y: dropY,
+        w: st.w,
+        h: st.h,
+        deviceKey: deviceKey.value as "desktop" | "tablet" | "mobile",
+      });
+    } else {
+      store.moveWidgetToGroup(st.entityId, targetId, {
+        x: dropX,
+        y: dropY,
+        w: st.w,
+        h: st.h,
+        deviceKey: deviceKey.value as "desktop" | "tablet" | "mobile",
+      });
+    }
+    store.markDirty();
+  }
+  resetCrossDragState();
+};
+
+const toggleSectionCollapse = (sectionId: string) => {
+  const group = store.groups.find((g) => g.id === sectionId);
+  if (!group) return;
+  store.updateGroup(sectionId, { collapsed: !group.collapsed });
+  store.markDirty();
+};
+
+const openAddCanvasModal = (sectionId: string = FREE_CANVAS_GROUP_ID) => {
+  addCanvasTargetSectionId.value = sectionId;
+  showAddCanvasModal.value = true;
+};
+
+const handleAddCardFromModal = (sectionId: string) => {
+  openAddModal(sectionId);
+};
+
+const handleAddWidgetFromModal = (payload: {
+  catalog: {
+    type: string;
+    multi?: boolean;
+    defaultW: number;
+    defaultH: number;
+    defaultData?: Record<string, unknown>;
+  };
+  sectionId: string;
+}) => {
+  const { catalog, sectionId } = payload;
+  const normalizedGroupId = sectionId === FREE_CANVAS_GROUP_ID ? undefined : sectionId;
+  const fallbackSize = getWidgetDefaultSize(catalog.type);
+  const w = Math.min(widgetColNum.value, catalog.defaultW || fallbackSize.w);
+  const h = catalog.defaultH || fallbackSize.h;
+
+  if (!isMultiOpenWidgetType(catalog.type)) {
+    const existing = store.widgets.find((item) => item.type === catalog.type);
+    if (existing) {
+      existing.enable = true;
+      existing.groupId = normalizedGroupId;
+      existing.x = undefined;
+      existing.y = undefined;
+      existing.layouts = undefined;
+      if (!existing.w) existing.w = existing.colSpan || w;
+      if (!existing.h) existing.h = existing.rowSpan || h;
+      if (!existing.colSpan) existing.colSpan = existing.w;
+      if (!existing.rowSpan) existing.rowSpan = existing.h;
+      store.markDirty();
+      return;
+    }
+  }
+
+  const targetGroup = normalizedGroupId
+    ? store.groups.find((g) => g.id === normalizedGroupId)
+    : store.groups.find((g) => isFreeCanvasGroup(g));
+  const newWidget = createCanvasWidgetConfig({
+    type: catalog.type,
+    sectionId,
+    existingWidgets: store.widgets,
+    existingCards: targetGroup?.items || [],
+    group: targetGroup,
+    appConfig: store.appConfig,
+    colNum: widgetColNum.value,
+    deviceKey: deviceKey.value,
+  });
+  store.widgets = [...store.widgets, newWidget];
+  store.markDirty();
+};
+
+const handleMoveWidgetHere = (payload: { widgetId: string; sectionId: string }) => {
+  store.moveWidgetToGroup(payload.widgetId, payload.sectionId);
+  store.markDirty();
+};
+
+const handleRemoveWidgetFromCanvas = (widget: WidgetConfig) => {
+  if (isMultiOpenWidgetType(widget.type)) {
+    deleteType.value = "widget";
+    widgetToDelete.value = widget.id;
+    showDeleteConfirm.value = true;
     return;
   }
-  cycleWidgetSize(widget);
-};
-
-const handleSizeSelect = (widget: GridLayoutItem, size: { colSpan: number; rowSpan: number }) => {
-  const maxCols = deviceKey.value === "mobile" ? 2 : Math.min(4, widgetColNum.value);
-  const maxRows = 4;
-  const min = 0.5;
-  const normalize = (value: number) => Math.round(value * 2) / 2;
-  const nextW = Math.min(Math.max(normalize(size.colSpan), min), maxCols);
-  const nextH = Math.min(Math.max(normalize(size.rowSpan), min), maxRows);
-
-  widget.w = nextW;
-  widget.h = nextH;
-  widget.colSpan = nextW;
-  widget.rowSpan = nextH;
-
-  // Manually trigger layout compaction to resolve collisions
-  const newLayout = compactVertical(layoutData.value);
-  layoutData.value = newLayout;
-
-  // Sync back to store (all widgets, not just the resized one)
-  handleLayoutUpdated(newLayout);
-
-  activeResizeWidgetId.value = null;
-};
-
-const handleScaledLayoutUpdated = (newLayout: GridLayoutItem[]) => {
-  const unscaled = newLayout.map((item) => ({
-    ...item,
-    x: unscaleGridValue(item.x),
-    y: unscaleGridValue(item.y),
-    w: unscaleGridValue(item.w),
-    h: unscaleGridValue(item.h),
-  }));
-
-  // Enforce custom compaction logic (0.5 unit support)
-  // This ensures the layout is consistent with what will be loaded after refresh
-  const compacted = compactVertical(unscaled);
-
-  // Check if layout actually changed to avoid recursive updates
-  const isChanged =
-    layoutData.value.length !== compacted.length ||
-    layoutData.value.some((item) => {
-      const match = compacted.find((c) => c.i === item.i);
-      if (!match) return true;
-      return (
-        match.x !== item.x ||
-        match.y !== item.y ||
-        match.w !== item.w ||
-        match.h !== item.h
-      );
-    });
-
-  // Update local layout data only when different to avoid redundant writes
-  if (isChanged) {
-    layoutData.value = compacted;
+  const target = store.widgets.find((w) => w.id === widget.id);
+  if (target) {
+    target.enable = false;
+    store.markDirty();
   }
-  // Always sync to store so drag result is persisted (setter may have updated layoutData already, so isChanged can be false)
-  handleLayoutUpdated(compacted);
-};
-
-const isEmpireCloudWidget = (type: string) => {
-  return ["bookmarks", "countdown", "rss", "todo", "calendar", "hot"].includes(type);
 };
 
 const devtoolsClickCount = ref(0);
 const devtoolsClickTimer = ref<number | null>(null);
 
 const closeResizeSelector = () => {
-  activeResizeWidgetId.value = null;
+  activeResizeKey.value = null;
+};
+
+const onDocResizePointerDownCapture = (e: PointerEvent) => {
+  if (!activeResizeKey.value) return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest?.("[data-size-selector-popover], .widget-drag-handle")) return;
+  closeResizeSelector();
+};
+
+const onDocKeyDown = (e: KeyboardEvent) => {
+  if (e.key === "Escape" && activeResizeKey.value) {
+    closeResizeSelector();
+  }
 };
 
 onMounted(() => {
-  document.addEventListener("click", closeResizeSelector);
+  document.addEventListener("pointerdown", onDocResizePointerDownCapture, true);
+  document.addEventListener("keydown", onDocKeyDown);
+  window.addEventListener("scroll", closeResizeSelector, true);
+  window.addEventListener("pointermove", onGlobalCanvasPointerMove);
+  window.addEventListener("pointerup", onGlobalCanvasPointerUp);
+  window.addEventListener("pointercancel", onGlobalCanvasPointerUp);
 });
 
 onUnmounted(() => {
-  document.removeEventListener("click", closeResizeSelector);
+  document.removeEventListener("pointerdown", onDocResizePointerDownCapture, true);
+  document.removeEventListener("keydown", onDocKeyDown);
+  window.removeEventListener("scroll", closeResizeSelector, true);
+  window.removeEventListener("pointermove", onGlobalCanvasPointerMove);
+  window.removeEventListener("pointerup", onGlobalCanvasPointerUp);
+  window.removeEventListener("pointercancel", onGlobalCanvasPointerUp);
 });
 
 const toggleDevTools = () => {
@@ -1240,10 +1236,15 @@ const checkLatency = async () => {
         const res = await fetchWithTimeout(
           `/api/rtt?ts=${Date.now()}`,
           { method: "GET", cache: "no-store" },
-          500,
+          1500,
         );
-        await res.json().catch(() => null);
-        samples.push(Math.round(performance.now() - start));
+        const rttData = await res.json().catch(() => null);
+        if (rttData && typeof rttData.viaCdn === "boolean") {
+          lastKnownViaCdn.value = rttData.viaCdn;
+        }
+        if (res.ok) {
+          samples.push(Math.max(0, Math.round(performance.now() - start)));
+        }
       } catch {
         if (forceMode.value === "latency") {
           forceMode.value = "auto";
@@ -1253,23 +1254,13 @@ const checkLatency = async () => {
         await new Promise((resolve) => setTimeout(resolve, 60));
       }
     }
-    latency.value = samples.length > 0 ? Math.min(...samples) : 0;
+    latency.value = samples.length > 0 ? Math.min(...samples) : -1;
+    if (latency.value >= 0) {
+      lastLatencyCheckedAt.value = Date.now();
+    }
 
-    if (latency.value > 0) {
-      const cfg = networkConfig.value;
-      const result = computeEffectiveNetworkMode(
-        window.location.hostname,
-        lastKnownClientIp.value,
-        lastKnownClientIpSource.value,
-        latency.value,
-        {
-          internalDomains: cfg.internalDomains,
-          networkRules: cfg.networkRules,
-          forceNetworkMode: cfg.forceNetworkMode,
-          latencyThresholdMs: cfg.latencyThresholdMs,
-        },
-      );
-      isLanMode.value = result.isLan;
+    if (latency.value >= 0 || store.isLanModeInited) {
+      isLanMode.value = evaluateNetworkMode(latency.value).isLan;
     }
   } finally {
     isChecking.value = false;
@@ -1278,64 +1269,50 @@ const checkLatency = async () => {
 
 watch(forceMode, (val) => {
   if (val === "latency") {
-    checkLatency();
+    void checkLatency();
   }
   if (store.isLanModeInited) {
-    const cfg = networkConfig.value;
-    const result = computeEffectiveNetworkMode(
-      window.location.hostname,
-      lastKnownClientIp.value,
-      lastKnownClientIpSource.value,
-      latency.value,
-      {
-        internalDomains: cfg.internalDomains,
-        networkRules: cfg.networkRules,
-        forceNetworkMode: cfg.forceNetworkMode,
-        latencyThresholdMs: cfg.latencyThresholdMs,
-      },
-    );
-    isLanMode.value = result.isLan;
+    isLanMode.value = evaluateNetworkMode(latency.value).isLan;
   }
 });
-watch(latencyThresholdMs, () => {
-  if (forceMode.value === "latency") {
-    checkLatency();
-  } else if (store.isLanModeInited) {
-    const cfg = networkConfig.value;
-    const result = computeEffectiveNetworkMode(
-      window.location.hostname,
-      lastKnownClientIp.value,
-      lastKnownClientIpSource.value,
-      latency.value,
-      {
-        internalDomains: cfg.internalDomains,
-        networkRules: cfg.networkRules,
-        forceNetworkMode: cfg.forceNetworkMode,
-        latencyThresholdMs: cfg.latencyThresholdMs,
-      },
-    );
-    isLanMode.value = result.isLan;
-  }
+watch(
+  [
+    latencyThresholdMs,
+    () => store.appConfig.whitelistLatencyMode,
+    () => store.appConfig.internalDomains,
+    () => store.appConfig.networkRules,
+  ],
+  () => {
+    const isLatencyMissingOrStale =
+      latency.value < 0 || Date.now() - lastLatencyCheckedAt.value > LATENCY_STALE_MS;
+    if (
+      forceMode.value === "latency" ||
+      (forceMode.value === "auto" && (store.appConfig.whitelistLatencyMode === true || isLatencyMissingOrStale))
+    ) {
+      void checkLatency();
+    }
+    if (store.isLanModeInited) {
+      isLanMode.value = evaluateNetworkMode(latency.value).isLan;
+    }
+  },
+);
+
+useResumeRefresh({
+  onVisible: () => {
+    void fetchIp(false);
+    void checkLatency();
+  },
+  onOnline: () => {
+    void fetchIp(false);
+    void checkLatency();
+  },
 });
 
 onMounted(() => {
-  const cfg = networkConfig.value;
-  const initialResult = computeEffectiveNetworkMode(
-    window.location.hostname,
-    "",
-    "",
-    0,
-    {
-      internalDomains: cfg.internalDomains,
-      networkRules: cfg.networkRules,
-      forceNetworkMode: cfg.forceNetworkMode,
-      latencyThresholdMs: cfg.latencyThresholdMs,
-    },
-  );
-  isLanMode.value = initialResult.isLan;
-  setTimeout(() => checkLatency(), 2000);
-  fetchIp(true);
-  ipInterval = window.setInterval(() => fetchIp(), 3600000);
+  isLanMode.value = evaluateNetworkMode(-1).isLan;
+  void checkLatency();
+  void fetchIp(true);
+  ipInterval = window.setInterval(() => void fetchIp(true), 3600000);
   const ensureSearchFocus = () => {
     nextTick(() => {
       if (searchInputRef.value) {
@@ -1354,40 +1331,36 @@ watch(
   (ready) => {
     if (!ready || gridPostInitReady) return;
     gridPostInitReady = true;
+    migrateDivCardsToCanvas(store.widgets, store.groups);
     store.cleanInvalidGroups();
-    normalizeDivCardWidgets();
   },
   { immediate: true },
 );
 
-// --- 图标预加载：首次数据加载完成后，缓存远程图标到本地 ---
-const iconPreloader = useIconPreloader();
-let iconPreloadDone = false;
+onMounted(() => {
+  // Also run migration immediately on mount in case initial widgets contain legacy div-cards
+  migrateDivCardsToCanvas(store.widgets, store.groups);
+});
+
+// --- 图标预加载：仅登录态且非编辑弹窗期间缓存远程图标到本地，支持后续新增/导入补缓存 ---
+const iconPreloader = useIconPreloader({
+  getHeaders: () => store.getHeaders(),
+  isLogged: () => store.isLogged,
+});
+const pendingRemoteIconSignature = computed(() => {
+  if (!store.isClientReady || !store.isLogged) return "";
+  return iconPreloader.collectRemoteIcons(store.items, store.widgets).sort().join("|");
+});
 watch(
-  () => [store.isClientReady, store.items, store.widgets] as const,
-  ([ready, items, widgets]) => {
-    if (!ready || iconPreloadDone) return;
-    const allItems = [
-      ...items,
-      // 也收集 widgets 中的数据（如 bookmarks 子项）
-      ...widgets.flatMap((w) => {
-        if (!w.data || !Array.isArray(w.data)) return [];
-        return w.data.flatMap((entry: unknown) => {
-          if (entry && typeof entry === "object" && Array.isArray((entry as Record<string, unknown>).children)) {
-            return ((entry as Record<string, unknown>).children as NavItem[]) || [];
-          }
-          return [];
-        });
-      }),
-    ];
-    if (allItems.length === 0) return;
-    iconPreloadDone = true;
-    // 异步预加载，不阻塞 UI 渲染
+  [pendingRemoteIconSignature, () => showEditModal.value, () => store.layoutEditInProgress] as const,
+  ([sig, editingItem, editingLayout]) => {
+    if (!sig || editingItem || editingLayout) return;
+    const items = store.items;
+    const widgets = store.widgets;
     iconPreloader.preloadIcons(items, widgets).then(() => {
-      // 将已缓存的图标路径回写到 items
-      const replaced = iconPreloader.applyCachedIcons(items);
+      if (showEditModal.value || store.layoutEditInProgress) return;
+      const replaced = iconPreloader.applyCachedIcons(items, widgets);
       if (replaced > 0) {
-        // 响应式更新：强制 Vue 重新渲染
         store.markDirty();
       }
     });
@@ -1400,7 +1373,7 @@ const doSearch = () => {
   const eng = engines.value.find((e) => e.key === effectiveEngine.value);
   const template = eng?.urlTemplate || "https://www.google.com/search?q={q}";
   const url = template.replace("{q}", encodeURIComponent(searchText.value));
-  window.open(url, "_blank");
+  window.open(url, "_blank", "noopener,noreferrer");
   searchText.value = "";
 };
 
@@ -1417,144 +1390,40 @@ const openEditModal = (item: NavItem, groupId?: string) => {
   showEditModal.value = true;
 };
 const handleSave = async (payload: { item: NavItem; groupId?: string }) => {
-  // Check if it's a div-card widget update
-  const widget = store.widgets.find((w) => w.id === payload.item.id && w.type === "div-card");
-  if (widget) {
-    // Merge all properties from the edited item back into widget.data
-    // This ensures icon, url, background, etc. are saved
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { id: _id, ...dataProps } = payload.item;
-    widget.data = {
-      ...widget.data,
-      ...dataProps,
-    };
-    store.markDirty();
-  } else {
-    if (payload.item.id) {
-      // Check for group move
-      const targetGroupId = payload.groupId;
-      let moved = false;
-      
-      if (targetGroupId) {
-        const currentGroup = store.groups.find(g => g.items.some(i => i.id === payload.item.id));
-        if (currentGroup && currentGroup.id !== targetGroupId) {
-          // Move item: remove from old group, add to new group
-          store.deleteItem(payload.item.id);
-          store.addItem(payload.item, targetGroupId);
-          moved = true;
-        }
-      }
-      
-      if (!moved) {
-        store.updateItem(payload.item);
-      }
-    } else if (payload.groupId) {
-      store.addItem({ ...payload.item, id: Date.now().toString() }, payload.groupId);
+  if (payload.item.id) {
+    const targetGroupId = payload.groupId || FREE_CANVAS_GROUP_ID;
+    const currentGroup = store.groups.find((g) => g.items.some((i) => i.id === payload.item.id));
+    if (currentGroup && currentGroup.id !== targetGroupId) {
+      store.updateItem(payload.item);
+      store.moveItemToGroup(payload.item.id, targetGroupId);
+    } else {
+      store.updateItem(payload.item);
     }
+  } else {
+    const targetGroupId = payload.groupId || FREE_CANVAS_GROUP_ID;
+    const targetGroup = store.groups.find((g) => g.id === targetGroupId);
+    const defaults = getDefaultCardGridSize(
+      targetGroup,
+      store.appConfig,
+      widgetColNum.value,
+      deviceKey.value as "desktop" | "tablet" | "mobile",
+    );
+    store.addItem(
+      {
+        ...payload.item,
+        id: Date.now().toString(),
+        w: payload.item.w ?? defaults.w,
+        h: payload.item.h ?? defaults.h,
+      },
+      targetGroupId,
+    );
   }
 
+  store.markDirty();
   const result = await store.saveData(true);
   if (result === "conflict" || result === "unauthorized") {
     throw new Error(`保存失败：${result === "conflict" ? "发生版本冲突" : "未授权或登录已过期"}`);
   }
-};
-const normalizeGridSpan = (value: number) => Math.round(value * 2) / 2;
-const getDivCardDefaultSize = () => {
-  const maxCols = widgetColNum.value;
-  const w = Math.max(0.5, Math.min(maxCols, normalizeGridSpan(0.5)));
-  return { w, h: 1 };
-};
-const normalizeDivCardWidgets = () => {
-  let changed = false;
-  const { w: defaultW, h: defaultH } = getDivCardDefaultSize();
-  store.widgets.forEach((widget) => {
-    if (widget.type !== "div-card") return;
-    const nextW = widget.w ?? widget.colSpan ?? defaultW;
-    const nextH = widget.h ?? widget.rowSpan ?? defaultH;
-    const finalW = nextW > 0 ? nextW : defaultW;
-    const finalH = nextH > 0 ? nextH : defaultH;
-    if (
-      widget.w !== finalW ||
-      widget.h !== finalH ||
-      widget.colSpan !== finalW ||
-      widget.rowSpan !== finalH
-    ) {
-      widget.w = finalW;
-      widget.h = finalH;
-      widget.colSpan = finalW;
-      widget.rowSpan = finalH;
-      changed = true;
-    }
-  });
-  if (changed) store.markDirty();
-};
-const addDivCardWidget = () => {
-  const newId = `div-card-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const { w, h } = getDivCardDefaultSize();
-  const newWidget: WidgetConfig = {
-    id: newId,
-    type: "div-card",
-    enable: true,
-    isPublic: true,
-    w,
-    h,
-    colSpan: w,
-    rowSpan: h,
-    data: {
-      title: "div 卡片",
-      iconSize: 180,
-    },
-  };
-  
-  store.widgets.push(newWidget);
-
-  // Manually update layoutData because the watcher is disabled in edit mode
-  const currentLayout = [...layoutData.value];
-  const newLayoutItem = { 
-    ...newWidget, 
-    i: newWidget.id, 
-    x: 0, // Initial X (will be fixed by layout logic)
-    y: Infinity, // Put at bottom initially
-    w, 
-    h 
-  };
-  
-  // Use generateLayout + compactVertical to find the correct position
-  const updatedLayout = compactVertical(generateLayout([...currentLayout, newLayoutItem], widgetColNum.value));
-  
-  layoutData.value = updatedLayout;
-  
-  // Sync the calculated position back to the widget in store
-  handleLayoutUpdated(updatedLayout);
-  
-  store.markDirty();
-};
-const handleDivCardClick = (widget: WidgetConfig) => {
-  if (isEditMode.value) {
-    // Edit mode: Disable click to avoid conflict with drag
-    // User can use right-click context menu to edit/add
-    return;
-  }
-
-  // View mode: Open URL if available
-  if (widget.data) {
-    const item: NavItem = {
-      id: widget.id,
-      title: widget.data.title || "div 卡片",
-      url: widget.data.url || "",
-      ...widget.data,
-    };
-    handleCardClick(item);
-  }
-};
-const deleteDivCardWidget = (id: string) => {
-  store.widgets = store.widgets.filter((w) => w.id !== id);
-  layoutData.value = layoutData.value.filter((w) => w.i !== id && w.id !== id);
-  if (activeResizeWidgetId.value === id) activeResizeWidgetId.value = null;
-  const newLayout = compactVertical(layoutData.value);
-  layoutData.value = newLayout;
-  handleLayoutUpdated(newLayout);
-  store.markDirty();
 };
 
 // --- Heartbeat / Polling Mechanism for Layout ---
@@ -1568,7 +1437,8 @@ const { pause: pausePolling, resume: resumePolling } = useIntervalFn(
       !showSettingsModal.value &&
       !showGroupSettingsModal.value &&
       !showEditModal.value &&
-      !showLoginModal.value
+      !showLoginModal.value &&
+      !showAddCanvasModal.value
     ) {
       await store.fetchData();
     }
@@ -1583,7 +1453,8 @@ const shouldPausePolling = computed(
     showSettingsModal.value ||
     showGroupSettingsModal.value ||
     showEditModal.value ||
-    showLoginModal.value,
+    showLoginModal.value ||
+    showAddCanvasModal.value,
 );
 
 watch(
@@ -1653,11 +1524,15 @@ const handleCardClick = (item: NavItem) => {
     }
   }
 
-  window.open(targetUrl, "_blank");
+  window.open(targetUrl, "_blank", "noopener,noreferrer");
 };
 
 const handleDockerAction = async (item: NavItem, action: string) => {
-  if (!store.systemConfig.enableDocker) {
+  const dockerWidget = store.widgets.find((w) => w.type === "docker" || w.id === "docker");
+  const isMockMode = Boolean(dockerWidget?.data?.useMock) || Boolean(item.containerId?.startsWith("mock-"));
+
+  if (!store.systemConfig.enableDocker && !isMockMode) {
+    alert("Docker 服务未启用，请在设置 -> Docker 中开启。");
     return;
   }
 
@@ -1673,28 +1548,59 @@ const handleDockerAction = async (item: NavItem, action: string) => {
 
   if (!containerId) return;
 
+  if (isMockMode) {
+    const current = containerStatuses.value[containerId];
+    if (current) {
+      const nextState =
+        action === "stop"
+          ? "exited"
+          : action === "pause"
+            ? "paused"
+            : "running";
+      containerStatuses.value = {
+        ...containerStatuses.value,
+        [containerId]: {
+          ...current,
+          state: nextState,
+          hasUpdate: action === "update" ? false : current.hasUpdate,
+        },
+      };
+    }
+    return;
+  }
+
   if (action === "update") {
+    const confirmed = window.confirm(
+      `确定拉取最新镜像并重建更新容器 "${item.containerName || item.title}"？`,
+    );
+    if (!confirmed) return;
     isUpdating.value.add(containerId);
   }
 
   try {
     const headers = store.getHeaders();
-    await fetch(`/api/docker/container/${containerId}/${action}`, {
+    const res = await fetch(`/api/docker/container/${encodeURIComponent(containerId)}/${action}`, {
       method: "POST",
       headers,
     });
-    // Optimistic update or wait for poll? For now just wait for poll or refresh if needed.
-    // Ideally we should refresh status here, but status is on the card?
-    // We need to fetch container status to update the card UI if we display it.
-    // Let's implement status fetching for cards.
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false) {
+      alert(`容器操作失败: ${data?.error || `HTTP ${res.status}`}`);
+      return;
+    }
+    if (action === "update" && typeof data?.newId === "string" && data.newId) {
+      item.containerId = data.newId;
+      store.markDirty();
+      void store.saveData(true);
+    }
     fetchContainerStatuses();
   } catch (e) {
     console.error(`Failed to ${action} container`, e);
+    alert(`容器操作请求异常: ${e instanceof Error ? e.message : String(e)}`);
   } finally {
     if (action === "update") {
       isUpdating.value.delete(containerId);
-      // Force refresh status after update (single delayed refresh)
-      setTimeout(fetchContainerStatuses, 15000);
+      setTimeout(fetchContainerStatuses, 3000);
     }
   }
 };
@@ -2151,7 +2057,7 @@ const onGroupItemsChange = (groupId: string, newItems: NavItem[]) => {
 const openBackupUrl = (url: string | { url: string }) => {
   const target = typeof url === "string" ? url : url.url;
   if (!target) return;
-  window.open(target, "_blank");
+  window.open(target, "_blank", "noopener,noreferrer");
 };
 
 // --- Context Menu Logic ---
@@ -2288,28 +2194,6 @@ const onCardPointerUp = () => {
   clearCardLongPress();
 };
 
-const handleDivCardContextMenu = (e: MouseEvent, widget: WidgetConfig) => {
-  if (!store.isLogged) return;
-  e.preventDefault();
-
-  const proxyItem: NavItem = {
-    id: widget.id,
-    title: widget.data?.title || "div 卡片",
-    url: widget.data?.url || "", // Ensure it has a URL field so it's treated as a link item
-    ...widget.data,
-  };
-
-  contextMenuItem.value = proxyItem;
-  contextMenuGroupId.value = undefined;
-  openContextMenu(e, proxyItem, undefined);
-};
-
-const handleDivCardContextMenuPointerDown = (e: MouseEvent, widget: WidgetConfig) => {
-  if (!store.isLogged) return;
-  ignoreNextNativeContextMenu = true;
-  handleDivCardContextMenu(e, widget);
-};
-
 const handleContextMenu = (e: MouseEvent, item: NavItem, groupId?: string) => {
   if (!store.isLogged) return;
   if (ignoreNextNativeContextMenu && e.type === "contextmenu") {
@@ -2350,21 +2234,21 @@ const handleMenuLanOpen = () => {
     return;
   }
 
-  window.open(item.lanUrl, "_blank");
+  window.open(item.lanUrl, "_blank", "noopener,noreferrer");
 };
 
 const handleMenuWanOpen = () => {
   const item = contextMenuItem.value;
   closeContextMenu();
   if (!item || !item.url) return;
-  window.open(item.url, "_blank");
+  window.open(item.url, "_blank", "noopener,noreferrer");
 };
 
 const handleMenuOpen = (url: string | { url: string }) => {
   closeContextMenu();
   const target = typeof url === "string" ? url : url.url;
   if (!target) return;
-  window.open(target, "_blank");
+  window.open(target, "_blank", "noopener,noreferrer");
 };
 
 const handleMenuEdit = () => {
@@ -2384,9 +2268,10 @@ const handleMenuDelete = () => {
 
 // --- Delete Confirmation Logic ---
 const showDeleteConfirm = ref(false);
-const deleteType = ref<"item" | "group">("item");
+const deleteType = ref<"item" | "group" | "widget">("item");
 const itemToDelete = ref<string | null>(null);
 const groupToDelete = ref<string | null>(null);
+const widgetToDelete = ref<string | null>(null);
 
 const openDeleteConfirm = (id: string) => {
   deleteType.value = "item";
@@ -2402,18 +2287,17 @@ const openGroupDeleteConfirm = (id: string) => {
 
 const confirmDelete = async () => {
   if (deleteType.value === "item" && itemToDelete.value) {
-    const isDivCard = store.widgets.some((w) => w.id === itemToDelete.value && w.type === "div-card");
-    if (isDivCard) {
-      deleteDivCardWidget(itemToDelete.value);
-    } else {
-      store.deleteItem(itemToDelete.value);
-    }
+    store.deleteItem(itemToDelete.value);
+  } else if (deleteType.value === "widget" && widgetToDelete.value) {
+    store.widgets = store.widgets.filter((w) => w.id !== widgetToDelete.value);
+    store.markDirty();
   } else if (deleteType.value === "group" && groupToDelete.value) {
     store.deleteGroup(groupToDelete.value, true);
   }
   showDeleteConfirm.value = false;
   itemToDelete.value = null;
   groupToDelete.value = null;
+  widgetToDelete.value = null;
   try {
     const result = await store.saveData(true);
     if (result === "conflict" || result === "unauthorized") {
@@ -2446,6 +2330,34 @@ const toggleGroupSettings = (id: string) => {
   showGroupSettingsModal.value = true;
 };
 
+const toggleGroupPublic = (groupId: string) => {
+  const g = store.groups.find((group) => group.id === groupId);
+  if (!g || isFreeCanvasGroup(g)) return;
+  store.updateGroup(groupId, { isPublic: !g.isPublic });
+  store.markDirty();
+  void store.saveData();
+};
+
+const toggleCardPublic = (cardId: string) => {
+  for (const group of store.groups) {
+    const found = group.items.find((item) => item.id === cardId);
+    if (found) {
+      store.updateItem({ ...found, isPublic: !found.isPublic });
+      store.markDirty();
+      void store.saveData();
+      return;
+    }
+  }
+};
+
+const toggleWidgetPublic = (widgetId: string) => {
+  const w = store.widgets.find((widget) => widget.id === widgetId);
+  if (!w) return;
+  w.isPublic = !w.isPublic;
+  store.markDirty();
+  void store.saveData();
+};
+
 const checkMove = () => {
   return true;
 };
@@ -2454,64 +2366,9 @@ const onGroupDragEnd = (evt: any) => {
   const oldIndex = evt.oldIndex as number;
   const newIndex = evt.newIndex as number;
   if (oldIndex !== newIndex) {
-    store.reorderGroups(oldIndex, newIndex);
+    store.reorderNamedGroups(oldIndex, newIndex);
     store.markDirty();
   }
-};
-
-const getLayoutConfig = (group: NavGroup) => {
-  const showBg = group.showCardBackground ?? store.appConfig.showCardBackground;
-  const layout = group.cardLayout || store.appConfig.cardLayout;
-  const isHorizontal = layout === "horizontal";
-  const isNoBg = showBg === false;
-
-  const baseGap = group.gridGap || store.appConfig.gridGap;
-  const gap = isNoBg ? Math.max(4, Math.round(baseGap * 0.6)) : baseGap;
-
-  const baseSize = group.cardSize || store.appConfig.cardSize || 120;
-  const ratio = baseSize / 120;
-
-  const modeScale = isNoBg ? 0.6 : 1.0;
-  const finalScale = ratio * modeScale;
-
-  // Icon Size Logic
-  const customIconSize = group.iconSize || store.appConfig.iconSize;
-  let v_icon, h_icon;
-
-  if (customIconSize) {
-    // If explicit icon size is set, use it as base
-    // Optimization: In vertical mode without card background, use the custom size directly
-    if (isNoBg && !isHorizontal) {
-      v_icon = customIconSize;
-    } else {
-      v_icon = customIconSize * modeScale;
-    }
-    h_icon = customIconSize * (40 / 48) * modeScale;
-  } else {
-    // Legacy behavior: scale with card size
-    v_icon = 48 * finalScale;
-    h_icon = 40 * finalScale;
-  }
-
-  let v_w = 120 * finalScale;
-  let v_h = 128 * finalScale;
-
-  // Optimization: Ensure container fits the icon in vertical no-bg mode
-  if (isNoBg && !isHorizontal) {
-    if (v_icon > v_w) v_w = v_icon + 8;
-    const minH = v_icon + 32; // Icon + Text space
-    if (minH > v_h) v_h = minH;
-  }
-
-  const h_w = 220 * finalScale;
-  const h_h = 80 * finalScale;
-
-  return {
-    minWidth: isHorizontal ? h_w : v_w,
-    height: isHorizontal ? h_h : v_h,
-    iconSize: isHorizontal ? h_icon : v_icon,
-    gap,
-  };
 };
 
 // Close settings when clicking outside
@@ -2652,56 +2509,23 @@ const formattedLocation = computed(() => {
 });
 
 const fetchIp = async (force = false) => {
-  const CACHE_KEY = `flatnas_ip_cache:${networkScope}`;
-  const CACHE_DURATION = 60 * 60 * 1000; // 1 hour in ms
   const initialIsLanMode = isLanMode.value;
+  const isFirstFetch = !store.isLanModeInited;
   store.ipFetchStatus = "loading";
-  store.isLanModeInited = false;
 
-  if (!force) {
-    try {
-      const cached = localStorage.getItem(CACHE_KEY);
-      if (cached) {
-        const { timestamp, data } = JSON.parse(cached);
-        if (Date.now() - timestamp < CACHE_DURATION) {
-          ipInfo.value = data;
-          lastKnownClientIp.value = data?.clientIp || "";
-          lastKnownClientIpSource.value = data?.clientIpSource || "";
-          const cfg = networkConfig.value;
-          const result = computeEffectiveNetworkMode(
-            window.location.hostname,
-            lastKnownClientIp.value,
-            lastKnownClientIpSource.value,
-            latency.value,
-            {
-              internalDomains: cfg.internalDomains,
-              networkRules: cfg.networkRules,
-              forceNetworkMode: cfg.forceNetworkMode,
-              latencyThresholdMs: cfg.latencyThresholdMs,
-            },
-          );
-          isLanMode.value = result.isLan;
-          store.ipFetchStatus = "success";
-          store.isLanModeInited = true;
-          return;
-        }
-      }
-    } catch (e) {
-      console.warn("Failed to read IP cache", e);
-    }
+  if (isFirstFetch) {
+    ipInfo.value = {
+      wanIp: "",
+      lanIp: "",
+      location: "",
+      clientIp: "",
+      clientIpSource: "",
+      baiduLatency: "...",
+    };
   }
 
-  ipInfo.value = {
-    wanIp: "",
-    lanIp: "",
-    location: "",
-    clientIp: "",
-    clientIpSource: "",
-    baiduLatency: "...",
-  };
-
   // 检测 223.5.5.5 延迟 (通过后端 /api/ping)
-  fetch("/api/ping?target=223.5.5.5")
+  fetch("/api/ping?target=223.5.5.5", { cache: "no-store" })
     .then((res) => res.json())
     .then((data) => {
       if (data.success) {
@@ -2709,76 +2533,47 @@ const fetchIp = async (force = false) => {
       } else {
         ipInfo.value.baiduLatency = "Timeout";
       }
-      updateCache();
     })
     .catch(() => {
       ipInfo.value.baiduLatency = "Error";
-      updateCache();
     });
 
   try {
     const refreshParam = force ? "&refresh=1" : "";
     const res = await fetchWithTimeout(
       `/api/ip?ts=${Date.now()}${refreshParam}`,
-      { method: "GET" },
+      { method: "GET", cache: "no-store" },
       30000,
     );
     const data = await res.json();
 
-    if (data.success) {
-      ipInfo.value.wanIp = data.ip || "";
-      ipInfo.value.lanIp = data.clientIp || "";
-      ipInfo.value.location = data.location || "未知位置";
-      ipInfo.value.clientIp = data.clientIp || "";
-      ipInfo.value.clientIpSource = data.clientIpSource || "";
-      lastKnownClientIp.value = ipInfo.value.clientIp;
-      lastKnownClientIpSource.value = ipInfo.value.clientIpSource;
+    ipInfo.value.wanIp = data.ip || "";
+    ipInfo.value.lanIp = data.clientIp || "";
+    ipInfo.value.clientIp = data.clientIp || "";
+    ipInfo.value.clientIpSource = data.clientIpSource || "";
+    lastKnownClientIp.value = ipInfo.value.clientIp;
+    lastKnownClientIpSource.value = ipInfo.value.clientIpSource;
+    lastKnownViaCdn.value = Boolean(data.viaCdn);
 
-      const cfg = networkConfig.value;
-      const result = computeEffectiveNetworkMode(
-        window.location.hostname,
-        lastKnownClientIp.value,
-        lastKnownClientIpSource.value,
-        latency.value,
-        {
-          internalDomains: cfg.internalDomains,
-          networkRules: cfg.networkRules,
-          forceNetworkMode: cfg.forceNetworkMode,
-          latencyThresholdMs: cfg.latencyThresholdMs,
-        },
-      );
-      isLanMode.value = result.isLan;
+    if (data.success) {
+      ipInfo.value.location = data.location || "未知位置";
+      isLanMode.value = evaluateNetworkMode(latency.value).isLan;
       store.ipFetchStatus = "success";
     } else {
-      ipInfo.value.wanIp = data.ip || "";
-      ipInfo.value.lanIp = data.clientIp || "";
       ipInfo.value.location = "未知位置";
-      ipInfo.value.clientIp = data.clientIp || "";
-      ipInfo.value.clientIpSource = data.clientIpSource || "";
-      isLanMode.value = initialIsLanMode;
+      isLanMode.value = evaluateNetworkMode(latency.value).isLan ?? initialIsLanMode;
       store.ipFetchStatus = "error";
     }
     store.isLanModeInited = true;
-    updateCache();
   } catch (e) {
     console.error("IP Fetch Error", e);
     ipInfo.value.wanIp = "";
+    lastKnownClientIp.value = "";
+    lastKnownClientIpSource.value = "";
+    lastKnownViaCdn.value = false;
     isLanMode.value = initialIsLanMode;
     store.ipFetchStatus = "error";
     store.isLanModeInited = true;
-    updateCache();
-  }
-};
-
-const updateCache = () => {
-  if (ipInfo.value.baiduLatency !== "...") {
-    localStorage.setItem(
-      `flatnas_ip_cache:${networkScope}`,
-      JSON.stringify({
-        timestamp: Date.now(),
-        data: ipInfo.value,
-      }),
-    );
   }
 };
 
@@ -3072,6 +2867,13 @@ onUnmounted(() => {
                 {{ isEditMode ? "完成" : "编辑" }}
               </button>
               <button
+                v-if="store.isLogged && isEditMode"
+                @click="openAddCanvasModal(FREE_CANVAS_GROUP_ID)"
+                class="xl:hidden px-2.5 h-6 rounded-full text-[10px] font-bold bg-blue-500 text-white hover:bg-blue-600 transition-all"
+              >
+                + 添加
+              </button>
+              <button
                 @click="toggleForceMode"
                 class="px-3 h-6 rounded-full text-[10px] font-bold transition-all"
                 :class="{
@@ -3108,7 +2910,9 @@ onUnmounted(() => {
                   <span :class="effectiveIsLan ? 'text-green-700' : 'text-blue-700'">{{
                     effectiveIsLan ? "内网" : "外网"
                   }}</span
-                  ><span class="text-gray-400 border-l pl-2 ml-1">{{ latency }}ms</span></template
+                  ><span class="text-gray-400 border-l pl-2 ml-1">{{
+                    latency >= 0 ? `${latency}ms` : "--"
+                  }}</span></template
                 >
               </div>
               <button
@@ -3214,32 +3018,17 @@ onUnmounted(() => {
             </button>
             <button
               v-if="store.isLogged && isEditMode"
-              @click="store.saveData(true)"
-              :disabled="store.isSaving"
-              class="hidden xl:flex pointer-events-auto rounded-lg text-sm font-medium transition-all items-center gap-1.5 px-4 py-2"
-              :class="
-                store.hasUnsavedChanges
-                  ? 'bg-amber-500 text-white shadow-sm hover:bg-amber-600'
-                  : 'bg-white/20 text-white/70 hover:bg-white/30'
-              "
-              title="保存配置到服务端"
+              @click="openAddCanvasModal(FREE_CANVAS_GROUP_ID)"
+              class="hidden xl:flex pointer-events-auto rounded-lg text-sm font-medium transition-all bg-blue-500 text-white px-4 py-2 shadow-sm hover:bg-blue-600 items-center gap-1"
             >
-              <span v-if="store.isSaving" class="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
-              {{ store.isSaving ? "保存中…" : "保存" }}
-            </button>
-            <button
-              v-if="store.isLogged && isEditMode"
-              @click="addDivCardWidget"
-              class="hidden xl:flex pointer-events-auto rounded-lg text-sm font-medium transition-all bg-blue-500 text-white px-4 py-2 shadow-sm hover:bg-blue-600"
-            >
-              新建卡片
+              <span>➕</span> 添加组件/卡片
             </button>
           </div>
         </div>
 
         <VueDraggable
           v-if="isWebPaginationMode"
-          v-model="store.groups"
+          v-model="namedStoreGroups"
           class="mb-3 flex items-center gap-2 overflow-x-auto scrollbar-hide py-1"
           :group="{ name: 'pagination-groups', pull: false, put: false }"
           :sort="isEditMode && !searchText"
@@ -3247,808 +3036,178 @@ onUnmounted(() => {
           @end="() => store.markDirty()"
         >
           <button
-            v-for="group in displayGroups"
-            :key="group.id"
+            v-for="entry in displayGroups"
+            :key="entry.group.id"
             type="button"
-            @click="activePaginationGroupId = group.id"
+            @click="activePaginationGroupId = entry.group.id"
             class="shrink-0 h-9 px-3.5 rounded-xl text-sm font-medium backdrop-blur-md transition-colors border shadow-sm bg-white/10 text-white/75 hover:bg-white/15 hover:text-white/90 active:bg-white/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/35 focus-visible:ring-offset-2 focus-visible:ring-offset-black/30"
             :class="
-              activePaginationGroupId === group.id
+              activePaginationGroupId === entry.group.id
                 ? 'bg-white/22 border-white/35 text-white shadow-[0_6px_18px_rgba(0,0,0,0.18)] ring-1 ring-white/35'
                 : 'border-white/12'
             "
           >
-            {{ group.title }}
+            {{ entry.group.title }}
           </button>
         </VueDraggable>
 
+        <!-- Unified Homarr-style Sectioned Free Canvas -->
         <div
-          v-if="layoutData.length > 0"
-          class="group-container transition-all"
-          :style="{ marginBottom: (store.appConfig.groupGap ?? 30) + 'px' }"
+          class="flex flex-col transition-all"
+          :style="{
+            minHeight: boardMinHeightPx ? boardMinHeightPx + 'px' : undefined,
+          }"
         >
-          <GridLayout
-            v-if="isGridAlive"
-            v-model:layout="scaledLayoutData"
-            :col-num="widgetColNum * gridScale"
-            :row-height="scaledRowHeight"
-            :is-draggable="isEditMode && !activeResizeWidgetId"
-            :is-resizable="false"
-            :vertical-compact="true"
-            :use-css-transforms="true"
-            :margin="gridMargin"
-            @layout-updated="handleScaledLayoutUpdated"
-            :class="[
-              'text-white select-none transition-all duration-300',
-              activeResizeWidgetId ? 'smooth-size' : '',
-            ]"
-          >
-          <GridItem
-            v-for="widget in layoutData"
-            :key="widget.i"
-            :x="scaleGridValue(widget.x)"
-            :y="scaleGridValue(widget.y)"
-            :w="scaleGridValue(widget.w)"
-            :h="scaleGridValue(widget.h)"
-            :i="widget.i"
-            :drag-allow-from="isHandheld && isEditMode ? '.widget-drag-handle' : undefined"
-            :drag-ignore-from="
-              isEditMode
-                ? isHandheld
-                  ? 'a'
-                  : undefined
-                : undefined
-            "
-            class="transition-all duration-300 relative"
-            :class="[
-              isEditMode
-                ? 'ring-2 ring-blue-400/50 rounded-2xl cursor-move hover:ring-blue-500'
-                : '',
-              widget.hideOnMobile ? 'hidden md:block' : '',
-              activeResizeWidgetId === widget.id ? '!z-[1000]' : '',
-              store.appConfig.empireMode && isEmpireCloudWidget(widget.type)
-                ? 'empire-cloud-widget'
-                : '',
-            ]"
-          >
-            <button
-              v-if="isEditMode && widget.type === 'div-card'"
-              @click.stop="deleteDivCardWidget(widget.id)"
-              class="absolute -top-2 -right-2 w-6 h-6 bg-red-500 text-white rounded-full flex items-center justify-center shadow-lg z-50 hover:bg-red-600 hover:scale-110 transition-all"
-            >
-              ✕
-            </button>
-            <button
-              v-if="isEditMode"
-              @click.stop="onWidgetHandleClick(widget)"
-              @pointerdown="onWidgetHandlePointerDown"
-              @pointermove="onWidgetHandlePointerMove"
-              @pointerup="onWidgetHandlePointerUp"
-              @pointercancel="onWidgetHandlePointerUp"
-              class="widget-drag-handle absolute bottom-2 right-2 w-8 h-8 bg-blue-500 text-white rounded-full flex items-center justify-center shadow-lg z-50 hover:bg-blue-600 hover:scale-110 transition-all touch-none"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"
-                ></path>
-              </svg>
-            </button>
+          <!-- Top Free Canvas Section (Ungrouped Cards & Widgets) -->
+          <CanvasSection
+            v-if="showFreeCanvasSection"
+            :section-id="FREE_CANVAS_GROUP_ID"
+            title="自由画布"
+            :group="freeCanvasGroup"
+            is-free-canvas
+            :widgets="freeCanvasWidgets"
+            :cards="freeCanvasCards"
+            :col-num="widgetColNum"
+            :row-height="rowHeight"
+            :grid-margin="gridMargin"
+            :grid-scale="gridScale"
+            :device-key="deviceKey"
+            :is-edit-mode="isEditMode"
+            :is-handheld="isHandheld"
+            :effective-is-lan="effectiveIsLan"
+            :search-text="searchText"
+            :min-height-px="freeCanvasMinHeightPx"
+            :active-resize-key="activeResizeKey"
+            :is-drop-target="crossDragState.moved && crossDragState.hoveredTargetSectionId === FREE_CANVAS_GROUP_ID"
+            :dragged-item-key="crossDragState.moved ? crossDragState.itemKey : null"
+            :is-cross-dragging-out="crossDragState.moved && !!crossDragState.hoveredTargetSectionId && crossDragState.sourceSectionId === FREE_CANVAS_GROUP_ID"
+            :get-container-status="getContainerStatus"
+            :is-item-updating="isItemUpdating"
+            :process-icon="processIcon"
+            :format-bytes="formatBytes"
+            :ip-info="ipInfo"
+            :formatted-location="formattedLocation"
+            :has-wan-ip="hasWanIp"
+            :has-lan-ip="hasLanIp"
+            :display-ip="displayIp"
+            :copied-toast="copiedToast"
+            :copy-to-clipboard="copyToClipboard"
+            :fetch-ip="fetchIp"
+            :style="{ marginBottom: (store.appConfig.groupGap ?? 30) + 'px' }"
+            @open-add="openAddCanvasModal"
+            @open-resize="(key) => (activeResizeKey = key)"
+            @close-resize="closeResizeSelector"
+            @toggle-card-public="toggleCardPublic"
+            @toggle-widget-public="toggleWidgetPublic"
+            @delete-card="openDeleteConfirm"
+            @remove-widget="handleRemoveWidgetFromCanvas"
+            @card-click="handleCardClick"
+            @card-contextmenu="handleContextMenu"
+            @card-contextmenu-pointerdown="handleContextMenuPointerDown"
+            @card-pointerdown="onCardPointerDown"
+            @card-pointermove="onCardPointerMove"
+            @card-pointerup="onCardPointerUp"
+            @card-touchstart="onCardTouchStart"
+            @card-touchmove="onCardTouchMove"
+            @card-touchend="onCardTouchEnd"
+            @open-backup="openBackupUrl"
+            @item-drag-pointerdown="onItemDragPointerDown"
+            @register-grid-el="registerSectionGridEl"
+          />
 
-            <SizeSelector
-              v-if="isEditMode && activeResizeWidgetId === widget.id"
-              :current-col="widget.w || widget.colSpan || 1"
-              :current-row="widget.h || widget.rowSpan || (widget.type === 'bookmarks' ? 2 : 1)"
-              @select="(size: { colSpan: number; rowSpan: number }) => handleSizeSelect(widget, size)"
-            />
-            <ClockWidget v-if="widget.type === 'clock'" :widget="widget" />
-            <SimpleWeatherWidget v-else-if="widget.type === 'weather'" :widget="widget" />
-            <CalendarWidget v-else-if="widget.type === 'calendar'" :widget="widget" />
-            <MemoWidget v-else-if="widget.type === 'memo'" :widget="widget" />
-            <TodoWidget v-else-if="widget.type === 'todo'" :widget="widget" />
-            <MusicWidget v-else-if="widget.type === 'music'" :widget="widget" />
-            <CalculatorWidget v-else-if="widget.type === 'calculator'" />
-            <div
-              v-else-if="widget.type === 'div-card'"
-              @click.stop="handleDivCardClick(widget)"
-              @mousedown.right.prevent.stop="handleDivCardContextMenuPointerDown($event, widget)"
-              @contextmenu.prevent.stop="handleDivCardContextMenu($event, widget)"
-              class="div-card-click-target w-full h-full p-3 rounded-2xl border text-white flex flex-col justify-center items-center text-center relative overflow-hidden group transition-all duration-300"
-              :class="[
-                widget.data?.backgroundImage
-                  ? 'border-white/20 bg-white/10 backdrop-blur'
-                  : 'border-transparent bg-transparent',
-                store.appConfig.mouseHoverEffect === 'lift'
-                  ? 'hover:-translate-y-1 hover:shadow-lg'
-                  : store.appConfig.mouseHoverEffect === 'glow'
-                    ? 'hover:shadow-[0_0_15px_rgba(168,85,247,0.5)]'
-                    : ''
-              ]"
-            >
-              <!-- ✨ 背景图层 (高斯模糊 + 遮罩) -->
-              <div
-                v-if="widget.data?.backgroundImage"
-                class="absolute inset-0 z-0 pointer-events-none overflow-hidden rounded-[inherit]"
+          <Transition name="fade">
+            <div v-if="store.isLogged && isEditMode" class="flex justify-center mb-4 gap-3 flex-wrap">
+              <button
+                data-testid="add-group-btn"
+                @click="store.addGroup()"
+                class="bg-white/10 hover:bg-white/20 text-white backdrop-blur border border-white/20 px-6 py-2 rounded-full font-bold transition-all flex items-center gap-2 shadow-lg"
               >
-                <div
-                  class="absolute inset-0 bg-cover bg-center transition-all duration-300"
-                  :style="{
-                    backgroundImage: `url('${store.getAssetUrl(widget.data.backgroundImage)}')`,
-                    filter: `blur(${widget.data.backgroundBlur ?? 6}px)`,
-                    transform: 'scale(1.1)',
-                  }"
-                ></div>
-                <div
-                  class="absolute inset-0"
-                  :style="{
-                    backgroundColor: `rgba(0,0,0,${widget.data.backgroundMask ?? 0.3})`,
-                  }"
-                ></div>
-              </div>
-
-              <!-- Icon -->
-              <div
-                v-if="widget.data?.icon"
-                class="relative flex items-center justify-center flex-shrink-0 transition-all duration-300 z-10 mb-2"
-                :style="{
-                  width: ((store.appConfig.iconSize || 48) * ((widget.data.iconSize || 100) / 100)) + 'px',
-                  height: ((store.appConfig.iconSize || 48) * ((widget.data.iconSize || 100) / 100)) + 'px',
-                }"
+                <span>➕</span> 新建分组
+              </button>
+              <button
+                type="button"
+                @click="openAddCanvasModal(FREE_CANVAS_GROUP_ID)"
+                class="bg-blue-500/80 hover:bg-blue-500 text-white backdrop-blur border border-blue-400/40 px-6 py-2 rounded-full font-bold transition-all flex items-center gap-2 shadow-lg"
               >
-                <IconShape
-                  :shape="store.appConfig.iconShape || 'circle'"
-                  :size="((store.appConfig.iconSize || 48) * ((widget.data.iconSize || 100) / 100))"
-                  :imgScale="100"
-                  :bgClass="
-                    widget.data.color &&
-                    !widget.data.color.includes('sky') &&
-                    widget.data.color !== '#000000' &&
-                    widget.data.color !== 'bg-black'
-                      ? widget.data.color
-                      : 'bg-white'
-                  "
-                  :icon="processIcon(widget.data.icon)"
-                  class="w-full h-full"
-                  :class="widget.data.backgroundImage ? 'drop-shadow-lg' : ''"
-                />
-              </div>
-
-              <div
-                class="text-sm font-semibold tracking-wide relative z-10 truncate w-full px-2"
-                :style="{
-                  color: widget.data?.titleColor || '#ffffff',
-                  textShadow: widget.data?.backgroundImage ? '0 2px 4px rgba(0,0,0,0.8)' : 'none',
-                }"
-              >
-                {{ widget.data?.title || "div 卡片" }}
-              </div>
-
-              <div
-                v-if="!widget.data?.url && !widget.data?.lanUrl && !widget.data?.icon"
-                class="text-[10px] opacity-70 mt-1 relative z-10"
-              >
-                请在编辑模式下右键添加项目
-              </div>
+                <span>🧩</span> 添加卡片 / 组件
+              </button>
             </div>
-            <div
-              v-else-if="widget.type === 'ip'"
-              class="w-full h-full p-3 rounded-2xl backdrop-blur border border-white/10 flex flex-col items-center transition-colors text-center text-white"
-              :style="{
-                backgroundColor: `rgba(0,0,0,${Math.min(0.85, Math.max(0.15, widget.opacity ?? 0.35))})`,
-                color: '#fff',
-              }"
-            >
-              <div
-                v-if="ipInfo.location && ipInfo.location !== '未知位置'"
-                class="text-[19px] font-medium sm:font-bold w-full truncate flex-1 flex items-center justify-center -mt-px"
-                :title="ipInfo.location"
-              >
-                {{ formattedLocation }}
-              </div>
-              <div v-if="hasWanIp" class="flex items-center justify-center gap-2 w-full flex-1">
-                <span class="text-[12px] opacity-70 uppercase">外网</span>
-                <button
-                  class="max-w-full font-mono font-medium sm:font-bold leading-tight text-center select-text break-all hover:opacity-90 transition-opacity text-xl"
-                  type="button"
-                  title="点击复制外网 IP"
-                  @click.stop="copyToClipboard(ipInfo.wanIp)"
-                >
-                  {{ ipInfo.wanIp }}
-                </button>
-              </div>
-              <div v-if="hasLanIp" class="flex items-center justify-center gap-2 w-full flex-1">
-                <span class="text-[10px] opacity-50 uppercase">内网</span>
-                <button
-                  class="max-w-full font-mono font-medium leading-tight text-center select-text break-all opacity-70 hover:opacity-90 transition-opacity text-sm"
-                  type="button"
-                  title="点击复制内网 IP"
-                  @click.stop="copyToClipboard(ipInfo.lanIp)"
-                >
-                  {{ ipInfo.lanIp }}
-                </button>
-              </div>
-              <div v-if="!hasWanIp && !hasLanIp" class="flex items-center justify-center gap-2 w-full flex-1">
-                <span class="text-2xl font-mono opacity-60">{{ displayIp }}</span>
-              </div>
+          </Transition>
 
-              <div class="flex items-center justify-center gap-2 w-full flex-1">
-                <span class="text-[12px] opacity-70 uppercase">PING测试</span>
-                <div
-                  class="text-base font-mono font-medium text-white/90 bg-white/20 backdrop-blur-sm border border-white/20 px-2 py-0.5 rounded"
-                >
-                  {{ ipInfo.baiduLatency }}
-                </div>
-                <button
-                  @click="fetchIp(true)"
-                  class="text-[12px] text-white/80 bg-white/20 px-2.5 py-0.5 rounded hover:bg-white/30 transition-colors"
-                >
-                  刷新
-                </button>
-              </div>
-
-              <div v-if="copiedToast" class="text-[11px] opacity-80 -mt-1">
-                {{ copiedToast }}
-              </div>
-            </div>
-            <CountdownWidget v-else-if="widget.type === 'countdown'" :widget="widget" />
-            <CountUpWidget v-else-if="widget.type === 'countup'" :widget="widget" />
-            <IframeWidget
-              v-else-if="widget.type === 'iframe'"
-              :widget="widget"
-              :is-lan-mode="effectiveIsLan"
+          <!-- Named Group Sections (Each Section is a Free Mixed Grid) -->
+          <VueDraggable
+            :model-value="namedStoreGroups"
+            handle=".group-handle"
+            filter="button, input, [data-group-sliders], .vgl-layout, .vgl-item"
+            :prevent-on-filter="false"
+            :move="checkMove"
+            :animation="300"
+            :forceFallback="true"
+            :disabled="!isEditMode || isWebPaginationMode"
+            @end="onGroupDragEnd"
+            class="pb-20 flex flex-col transition-all"
+            :style="{ gap: (store.appConfig.groupGap ?? 30) + 'px' }"
+          >
+            <CanvasSection
+              v-for="entry in displayGroups"
+              :key="entry.group.id"
+              v-show="!isWebPaginationMode || entry.group.id === activePaginationGroupId"
+              :section-id="entry.group.id"
+              :title="entry.group.title"
+              :group="entry.group"
+              :widgets="entry.widgets"
+              :cards="entry.cards"
+              :col-num="widgetColNum"
+              :row-height="rowHeight"
+              :grid-margin="gridMargin"
+              :grid-scale="gridScale"
+              :device-key="deviceKey"
               :is-edit-mode="isEditMode"
+              :is-handheld="isHandheld"
+              :effective-is-lan="effectiveIsLan"
+              :search-text="searchText"
+              :active-resize-key="activeResizeKey"
+              :is-drop-target="crossDragState.moved && crossDragState.hoveredTargetSectionId === entry.group.id"
+              :dragged-item-key="crossDragState.moved ? crossDragState.itemKey : null"
+              :is-cross-dragging-out="crossDragState.moved && !!crossDragState.hoveredTargetSectionId && crossDragState.sourceSectionId === entry.group.id"
+              :get-container-status="getContainerStatus"
+              :is-item-updating="isItemUpdating"
+              :process-icon="processIcon"
+              :format-bytes="formatBytes"
+              :ip-info="ipInfo"
+              :formatted-location="formattedLocation"
+              :has-wan-ip="hasWanIp"
+              :has-lan-ip="hasLanIp"
+              :display-ip="displayIp"
+              :copied-toast="copiedToast"
+              :copy-to-clipboard="copyToClipboard"
+              :fetch-ip="fetchIp"
+              @toggle-collapse="toggleSectionCollapse"
+              @open-add="openAddCanvasModal"
+              @open-group-settings="toggleGroupSettings"
+              @toggle-group-public="toggleGroupPublic"
+              @toggle-card-public="toggleCardPublic"
+              @toggle-widget-public="toggleWidgetPublic"
+              @delete-group="openGroupDeleteConfirm"
+              @open-resize="(key) => (activeResizeKey = key)"
+              @close-resize="closeResizeSelector"
+              @delete-card="openDeleteConfirm"
+              @remove-widget="handleRemoveWidgetFromCanvas"
+              @card-click="handleCardClick"
+              @card-contextmenu="handleContextMenu"
+              @card-contextmenu-pointerdown="handleContextMenuPointerDown"
+              @card-pointerdown="onCardPointerDown"
+              @card-pointermove="onCardPointerMove"
+              @card-pointerup="onCardPointerUp"
+              @card-touchstart="onCardTouchStart"
+              @card-touchmove="onCardTouchMove"
+              @card-touchend="onCardTouchEnd"
+              @open-backup="openBackupUrl"
+              @item-drag-pointerdown="onItemDragPointerDown"
+              @register-grid-el="registerSectionGridEl"
             />
-            <BookmarkWidget v-else-if="widget.type === 'bookmarks'" :widget="widget" />
-            <HotWidget v-else-if="widget.type === 'hot'" :widget="widget" :is-edit-mode="isEditMode" />
-            <ClockWeatherWidget v-else-if="widget.type === 'clockweather'" :widget="widget" />
-            <AmapWeatherWidget v-else-if="widget.type === 'amap-weather'" :widget="widget" />
-            <RssWidget v-else-if="widget.type === 'rss'" :widget="widget" />
-            <DockerWidget v-else-if="widget.type === 'docker'" :widget="widget" />
-            <SystemStatusWidget v-else-if="widget.type === 'system-status'" :widget="widget" />
-            <CustomCssWidget v-else-if="widget.type === 'custom-css'" :widget="widget" />
-            <FileTransferWidget v-else-if="widget.type === 'file-transfer'" :widget="widget" />
-          </GridItem>
-        </GridLayout>
+          </VueDraggable>
         </div>
-
-        <Transition name="fade">
-          <div v-if="store.isLogged && isEditMode" class="flex justify-center mb-4 gap-4">
-            <button
-              data-testid="add-group-btn"
-              @click="store.addGroup"
-              class="bg-white/10 hover:bg-white/20 text-white backdrop-blur border border-white/20 px-6 py-2 rounded-full font-bold transition-all flex items-center gap-2 shadow-lg"
-            >
-              <span>➕</span> 新建分组
-            </button>
-          </div>
-        </Transition>
-
-        <VueDraggable
-          :model-value="store.groups"
-          handle=".group-handle"
-          :move="checkMove"
-          :animation="300"
-          :forceFallback="true"
-          :disabled="!isEditMode || isWebPaginationMode"
-          @end="onGroupDragEnd"
-          class="pb-20 flex flex-col transition-all"
-          :style="{ gap: (store.appConfig.groupGap ?? 30) + 'px' }"
-        >
-          <div
-            v-for="group in displayGroups"
-            :key="group.id"
-            class="group-container"
-            :id="'group-' + group.id"
-            v-show="!isWebPaginationMode || group.id === activePaginationGroupId"
-          >
-            <div
-              class="flex items-center gap-3 mb-2 group-header relative transition-opacity duration-200"
-              :class="{ 'opacity-0 hover:opacity-100': group.autoHideTitle }"
-            >
-              <div
-                v-if="isEditMode"
-                class="group-handle cursor-move text-white/50 hover:text-white p-1 select-none text-xl"
-              >
-                ⋮⋮
-              </div>
-              <h2
-                class="text-xl font-bold shadow-text px-2 rounded transition-colors outline-none"
-                :style="{
-                  color:
-                    group.titleColor ||
-                    store.appConfig.groupTitleColor ||
-                    'var(--group-title-color)',
-                }"
-              >
-                {{ group.title }}
-              </h2>
-
-              <div class="flex items-center gap-2">
-                <button
-                  v-if="store.isLogged"
-                  @click="openAddModal(group.id)"
-                  class="w-7 h-7 rounded-full bg-white/10 hover:bg-white/30 text-white flex items-center justify-center transition-all shadow-sm border border-white/10"
-                  title="添加卡片"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    class="h-4 w-4"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M12 4v16m8-8H4"
-                    />
-                  </svg>
-                </button>
-
-                <button
-                  v-if="store.isLogged"
-                  @click.stop="toggleGroupSettings(group.id)"
-                  class="w-7 h-7 rounded-full bg-white/10 hover:bg-white/30 text-white flex items-center justify-center transition-all shadow-sm border border-white/10"
-                  title="分组设置"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    class="h-4 w-4"
-                    fill="none"
-                    viewBox="0 0 24 24"
-                    stroke="currentColor"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-                    />
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                    />
-                  </svg>
-                </button>
-
-                <button
-                  v-if="store.isLogged && isEditMode"
-                  @click="openGroupDeleteConfirm(group.id)"
-                  class="w-7 h-7 rounded-full bg-white/10 hover:bg-red-500 hover:text-white text-white/50 flex items-center justify-center transition-all shadow-sm border border-white/10"
-                  title="删除分组"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    class="h-3.5 w-3.5"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                  >
-                    <path
-                      fill-rule="evenodd"
-                      d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z"
-                      clip-rule="evenodd"
-                    />
-                  </svg>
-                </button>
-              </div>
-
-              <span
-                v-if="group.preset"
-                class="text-[10px] bg-yellow-100 text-yellow-700 px-2 py-0.5 rounded border border-yellow-200"
-              >
-                预设
-              </span>
-            </div>
-
-            <VueDraggable
-              :model-value="group.items"
-              @update:model-value="(newItems: NavItem[]) => onGroupItemsChange(group.id, newItems)"
-              @end="() => store.markDirty()"
-              group="apps"
-              :animation="200"
-              :forceFallback="true"
-              :disabled="!isEditMode || !!searchText"
-              class="grid transition-all duration-300 min-h-[100px] rounded-xl"
-              :class="
-                isEditMode ? 'bg-white/5 border-2 border-dashed border-white/20 p-2 md:p-4' : ''
-              "
-              :style="{
-                gap: getLayoutConfig(group).gap + 'px',
-                gridTemplateColumns: `repeat(auto-fill, minmax(${getLayoutConfig(group).minWidth}px, 1fr))`,
-              }"
-              ghostClass="ghost"
-            >
-              <div
-                v-for="item in group.items"
-                :key="item.id"
-                @click="handleCardClick(item)"
-                @mousedown.right.prevent.stop="handleContextMenuPointerDown($event, item, group.id)"
-                @contextmenu.prevent.stop="handleContextMenu($event, item, group.id)"
-                @pointerdown="(e) => onCardPointerDown(e, item, group.id)"
-                @pointermove="onCardPointerMove"
-                @pointerup="onCardPointerUp"
-                @pointercancel="onCardPointerUp"
-                @touchstart="(e) => onCardTouchStart(e, item, group.id)"
-                @touchmove="onCardTouchMove"
-                @touchend="onCardTouchEnd"
-                @touchcancel="onCardTouchEnd"
-                class="card-item flex items-center justify-center cursor-pointer transition-all select-none relative group hover:z-[999]"
-                :class="[
-                  item.containerId && isUpdating.has(item.containerId)
-                    ? 'opacity-50 pointer-events-none !cursor-not-allowed animate-pulse ring-2 ring-yellow-400'
-                    : '',
-                  isEditMode ? 'animate-pulse cursor-move ring-2 ring-blue-400' : '',
-                  (group.cardLayout || store.appConfig.cardLayout) === 'horizontal'
-                    ? 'flex-row px-4 py-3 gap-3 justify-start'
-                    : 'flex-col justify-center',
-                  (group.iconShape || store.appConfig.iconShape) === 'circle'
-                    ? 'rounded-2xl'
-                    : (group.iconShape || store.appConfig.iconShape) === 'rounded'
-                      ? 'rounded-2xl'
-                      : (group.iconShape || store.appConfig.iconShape) === 'leaf'
-                        ? 'rounded-tl-3xl rounded-br-3xl rounded-tr-md rounded-bl-md'
-                        : 'rounded-lg',
-                  (group.showCardBackground ?? store.appConfig.showCardBackground) === false
-                    ? ''
-                    : 'border backdrop-blur-sm',
-                  store.appConfig.mouseHoverEffect === 'lift'
-                    ? 'hover:-translate-y-1 hover:shadow-lg'
-                    : store.appConfig.mouseHoverEffect === 'glow'
-                      ? 'hover:shadow-[0_0_15px_rgba(168,85,247,0.5)]'
-                      : store.appConfig.mouseHoverEffect === 'none'
-                        ? ''
-                        : 'hover:scale-105 active:scale-95',
-                ]"
-                :style="{
-                  height: getLayoutConfig(group).height + 'px',
-                  backgroundColor:
-                    (group.showCardBackground ?? store.appConfig.showCardBackground) === false
-                      ? 'transparent'
-                      : group.cardBgColor || store.appConfig.cardBgColor || 'var(--card-bg-color)',
-                  borderColor:
-                    (group.showCardBackground ?? store.appConfig.showCardBackground) === false
-                      ? 'transparent'
-                      : 'var(--card-border-color)',
-                }"
-              >
-                <!-- ✨ 背景图层 (高斯模糊 + 遮罩) -->
-                <div
-                  v-if="item.backgroundImage || group.backgroundImage"
-                  class="absolute inset-0 z-0 pointer-events-none overflow-hidden rounded-[inherit]"
-                >
-                  <div
-                    class="absolute inset-0 bg-cover bg-center transition-all duration-300"
-                    :style="{
-                      backgroundImage: `url('${store.getAssetUrl(item.backgroundImage || group.backgroundImage)}')`,
-                      filter: `blur(${item.backgroundImage ? (item.backgroundBlur ?? 6) : (group.backgroundBlur ?? 6)}px)`,
-                      transform: 'scale(1.1)',
-                    }"
-                  ></div>
-                  <div
-                    class="absolute inset-0"
-                    :style="{
-                      backgroundColor: `rgba(0,0,0,${item.backgroundImage ? (item.backgroundMask ?? 0.3) : (group.backgroundMask ?? 0.3)})`,
-                    }"
-                  ></div>
-                </div>
-
-                <!-- Docker Stats Background Bars -->
-                <div
-                  v-if="getContainerStatus(item)"
-                  class="absolute inset-0 z-0 pointer-events-none overflow-hidden rounded-[inherit]"
-                >
-                  <!-- Update Dot (Top Left) -->
-                  <div
-                    v-if="
-                      getContainerStatus(item)?.hasUpdate &&
-                      (!item.containerId || !isUpdating.has(item.containerId))
-                    "
-                    class="absolute top-1.5 left-1.5 w-2.5 h-2.5 rounded-full bg-red-500 z-50 shadow-[0_0_4px_rgba(239,68,68,0.8)] border border-white/40 animate-pulse"
-                    title="Container Image Update Available"
-                  ></div>
-
-                  <!-- Updating Indicator -->
-                  <div
-                    v-if="item.containerId && isUpdating.has(item.containerId)"
-                    class="absolute inset-0 z-[60] flex items-center justify-center bg-black/10 backdrop-blur-[1px]"
-                  >
-                    <div
-                      class="animate-spin w-8 h-8 border-4 border-yellow-400 border-t-transparent rounded-full"
-                    ></div>
-                  </div>
-
-                  <!-- CPU Bar (Top, Right to Left) -->
-                  <div class="absolute top-0 right-0 w-full h-1/2 bg-transparent opacity-20">
-                    <div
-                      class="absolute top-0 right-0 h-full bg-blue-500 transition-all duration-1000 ease-out"
-                      :style="{
-                        width:
-                          Math.min(
-                            100,
-                            Math.max(0, getContainerStatus(item)?.stats?.cpuPercent || 0),
-                          ) + '%',
-                      }"
-                    ></div>
-                  </div>
-                  <!-- CPU Label -->
-                  <div class="absolute top-1 right-4 opacity-40 select-none z-10">
-                    <svg
-                      class="w-8 h-8"
-                      viewBox="0 0 1024 1024"
-                      version="1.1"
-                      xmlns="http://www.w3.org/2000/svg"
-                      p-id="8931"
-                    >
-                      <path
-                        d="M719.768116 237.449275H304.231884a59.362319 59.362319 0 0 0-59.362319 59.362319v415.536232a59.362319 59.362319 0 0 0 59.362319 59.362319h415.536232a59.362319 59.362319 0 0 0 59.362319-59.362319V296.811594a59.362319 59.362319 0 0 0-59.362319-59.362319z m0 474.898551H304.231884V296.811594h415.536232v415.536232z m267.130435-237.449275a29.681159 29.681159 0 0 0 0-59.362319h-103.884058v-89.043478h103.884058a29.681159 29.681159 0 0 0 0-59.362319h-103.884058v-50.265044A78.313739 78.313739 0 0 0 801.391304 133.565217H764.289855V29.681159a29.681159 29.681159 0 0 0-59.362319 0v103.884058h-89.043478V29.681159a29.681159 29.681159 0 0 0-59.362319 0v103.884058h-89.043478V29.681159a29.681159 29.681159 0 0 0-59.362319 0v103.884058h-37.101449C173.516058 133.565217 126.144928 167.698551 126.144928 216.865391V267.130435H37.101449a29.681159 29.681159 0 0 0 0 59.362319h89.043479v89.043478H37.101449a29.681159 29.681159 0 0 0 0 59.362319h89.043479v89.043478H37.101449a29.681159 29.681159 0 0 0 0 59.362319h89.043479v89.043478H37.101449a29.681159 29.681159 0 0 0 0 59.362319h89.043479v23.937855A100.826899 100.826899 0 0 0 222.608696 890.434783H259.710145v103.884058a29.681159 29.681159 0 0 0 59.362319 0v-103.884058h89.043478v103.884058a29.681159 29.681159 0 0 0 59.362319 0v-103.884058h89.043478v103.884058a29.681159 29.681159 0 0 0 59.362319 0v-103.884058h37.101449c49.092638 0 81.623188-45.694145 81.623189-94.786783V771.710145h103.884058a29.681159 29.681159 0 0 0 0-59.362319h-103.884058v-89.043478h103.884058a29.681159 29.681159 0 0 0 0-59.362319h-103.884058v-89.043478h103.884058zM823.652174 801.391304a29.681159 29.681159 0 0 1-29.68116 29.68116H215.188406a29.681159 29.681159 0 0 1-29.68116-29.68116V222.608696a29.681159 29.681159 0 0 1 29.68116-29.68116h578.782608a29.681159 29.681159 0 0 1 29.68116 29.68116v578.782608z"
-                        fill="#465975"
-                        p-id="8932"
-                      ></path>
-                    </svg>
-                  </div>
-
-                  <!-- Memory Bar (Bottom, Left to Right) -->
-                  <div class="absolute bottom-0 left-0 w-full h-1/2 bg-transparent opacity-20">
-                    <div
-                      class="absolute top-0 left-0 h-full bg-green-500 transition-all duration-1000 ease-out"
-                      :style="{
-                        width:
-                          Math.min(
-                            100,
-                            Math.max(0, getContainerStatus(item)?.stats?.memPercent || 0),
-                          ) + '%',
-                      }"
-                    ></div>
-                  </div>
-                  <!-- MEM Label -->
-                  <div
-                    class="absolute bottom-1 left-1/2 -translate-x-1/2 opacity-40 select-none z-10"
-                  >
-                    <svg
-                      class="w-8 h-8"
-                      viewBox="0 0 1024 1024"
-                      version="1.1"
-                      xmlns="http://www.w3.org/2000/svg"
-                      p-id="4800"
-                    >
-                      <path
-                        d="M85.333333 213.333333a42.666667 42.666667 0 0 0-42.666666 42.666667v384a42.666667 42.666667 0 0 0 42.666666 42.666667v85.333333a42.666667 42.666667 0 0 0 42.666667 42.666667h316.330667l42.666666-42.666667h50.005334l42.666666 42.666667H896a42.666667 42.666667 0 0 0 42.666667-42.666667v-85.333333a42.666667 42.666667 0 0 0 42.666666-42.666667V256a42.666667 42.666667 0 0 0-42.666666-42.666667H85.333333z m768 469.333334v42.666666h-238.336l-42.666666-42.666666H853.333333z m-401.664 0l-42.666666 42.666666H170.666667v-42.666666h281.002666zM128 597.333333V298.666667h768v298.666666H128z m85.333333-213.333333h85.333334v128H213.333333V384z m256 0H384v128h85.333333V384z m85.333334 0h85.333333v128h-85.333333V384z m256 0h-85.333334v128h85.333334V384z"
-                        fill="#465975"
-                        p-id="4801"
-                      ></path>
-                    </svg>
-                  </div>
-                </div>
-
-                <div
-                  v-if="isEditMode && item.isPublic"
-                  class="absolute bottom-1 right-1 text-[10px] bg-green-100 text-green-700 px-1.5 py-0.5 rounded border border-green-200 z-20"
-                >
-                  公开
-                </div>
-
-                <div
-                  class="relative flex items-center justify-center flex-shrink-0 transition-all duration-300 relative z-10"
-                  v-if="(group.iconShape || store.appConfig.iconShape) !== 'hidden'"
-                  :style="{
-                    width: getLayoutConfig(group).iconSize + 'px',
-                    height: getLayoutConfig(group).iconSize + 'px',
-                  }"
-                >
-                  <div
-                    class="absolute inset-0 overflow-hidden flex items-center justify-center rounded-[inherit]"
-                  >
-                    <IconShape
-                      :shape="group.iconShape || store.appConfig.iconShape"
-                      :size="getLayoutConfig(group).iconSize"
-                      :imgScale="item.iconSize"
-                      :bgClass="
-                        item.color &&
-                        !item.color.includes('sky') &&
-                        item.color !== '#000000' &&
-                        item.color !== 'bg-black'
-                          ? item.color
-                          : 'bg-white'
-                      "
-                      :icon="processIcon(item.icon || '')"
-                      class="transition-all duration-300 relative z-10 w-full h-full"
-                      :class="item.backgroundImage || group.backgroundImage ? 'drop-shadow-lg' : ''"
-                    />
-                  </div>
-
-                  <!-- Container Status Indicator -->
-                  <div
-                    v-if="getContainerStatus(item)"
-                    class="absolute -bottom-1 -right-1 w-3 h-3 rounded-full border-2 border-white z-20"
-                    :class="
-                      getContainerStatus(item)?.state === 'running' ? 'bg-green-500' : 'bg-gray-400'
-                    "
-                    :title="getContainerStatus(item)?.state"
-                  ></div>
-
-                  <!-- Backup Url Badges -->
-                  <!-- 外网备用地址 (左上角, 蓝色) -->
-                  <div
-                    v-if="item.backupUrls && item.backupUrls.length > 0"
-                    class="absolute -top-1 -left-4 z-20 flex flex-col gap-0.5 pointer-events-auto"
-                  >
-                    <div
-                      v-for="(url, idx) in item.backupUrls"
-                      :key="'wan-' + idx"
-                      @click.stop="openBackupUrl(url)"
-                      class="flex items-center justify-center rounded-full bg-blue-600 text-white font-sans font-bold cursor-pointer hover:scale-110 hover:bg-blue-500 transition-all shadow-sm border border-white/50"
-                      :style="{
-                        width: Math.max(16, getLayoutConfig(group).iconSize * 0.22) + 'px',
-                        height: Math.max(16, getLayoutConfig(group).iconSize * 0.22) + 'px',
-                        fontSize: Math.max(10, getLayoutConfig(group).iconSize * 0.14) + 'px',
-                        lineHeight: 1,
-                      }"
-                      :title="
-                        typeof url === 'string' ? '外网: ' + url : url.name || '外网: ' + url.url
-                      "
-                    >
-                      {{ idx + 1 }}
-                    </div>
-                  </div>
-
-                  <!-- 内网备用地址 (右上角, 绿色) -->
-                  <div
-                    v-if="item.backupLanUrls && item.backupLanUrls.length > 0"
-                    class="absolute -top-1 -right-4 z-20 flex flex-col gap-0.5 pointer-events-auto"
-                  >
-                    <div
-                      v-for="(url, idx) in item.backupLanUrls"
-                      :key="'lan-' + idx"
-                      @click.stop="openBackupUrl(url)"
-                      class="flex items-center justify-center rounded-full bg-green-600 text-white font-sans font-bold cursor-pointer hover:scale-110 hover:bg-green-500 transition-all shadow-sm border border-white/50"
-                      :style="{
-                        width: Math.max(16, getLayoutConfig(group).iconSize * 0.22) + 'px',
-                        height: Math.max(16, getLayoutConfig(group).iconSize * 0.22) + 'px',
-                        fontSize: Math.max(10, getLayoutConfig(group).iconSize * 0.14) + 'px',
-                        lineHeight: 1,
-                      }"
-                      :title="
-                        typeof url === 'string' ? '内网: ' + url : url.name || '内网: ' + url.url
-                      "
-                    >
-                      {{ idx + 1 }}
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Horizontal Mode: 3-Line Custom Text -->
-                <div
-                  v-if="(group.cardLayout || store.appConfig.cardLayout) === 'horizontal'"
-                  class="flex-1 flex flex-col h-full justify-center gap-0.5 overflow-hidden relative z-10"
-                >
-                  <!-- Line 1 (Top) -->
-                  <div
-                    :class="[
-                      !item.description1 && !item.description2 && !item.description3
-                        ? 'text-left'
-                        : 'text-xs',
-                      'truncate font-medium leading-tight flex justify-between items-center',
-                    ]"
-                    :style="{
-                      color:
-                        item.titleColor ||
-                        (item.backgroundImage || group.backgroundImage
-                          ? '#ffffff'
-                          : group.cardTitleColor || store.appConfig.cardTitleColor || '#111827'),
-                      fontSize: group.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
-                      textShadow:
-                        item.backgroundImage || group.backgroundImage
-                          ? '0 1px 2px rgba(0,0,0,0.8)'
-                          : 'none',
-                      opacity:
-                        item.description1 || (!item.description2 && !item.description3) ? 1 : 0.5,
-                    }"
-                  >
-                    <span class="truncate flex-1">{{ item.description1 || item.title }}</span>
-                  </div>
-
-                  <!-- Docker Stats Info -->
-                  <div
-                    v-if="getContainerStatus(item)"
-                    class="flex flex-col gap-0.5 text-[10px] mt-0.5 w-full opacity-90 leading-none font-mono"
-                    :style="{
-                      color:
-                        item.titleColor ||
-                        (item.backgroundImage || group.backgroundImage
-                          ? '#ffffff'
-                          : group.cardTitleColor || store.appConfig.cardTitleColor || '#374151'),
-                      textShadow:
-                        item.backgroundImage || group.backgroundImage
-                          ? '0 1px 2px rgba(0,0,0,0.8)'
-                          : 'none',
-                    }"
-                  >
-                    <div class="flex justify-between items-center" title="Network I/O (RX/TX)">
-                      <span class="font-bold opacity-70">NET</span>
-                      <span class="font-mono truncate ml-1">
-                        <template v-if="getContainerStatus(item)?.stats">
-                          ↓{{ formatBytes(getContainerStatus(item)?.stats?.netIO?.rx || 0, 0) }}/s
-                        </template>
-                        <template v-else>--</template>
-                      </span>
-                    </div>
-                    <div class="flex justify-between items-center" title="Block I/O (Read/Write)">
-                      <span class="font-bold opacity-70">IO</span>
-                      <span class="font-mono truncate ml-1">
-                        <template v-if="getContainerStatus(item)?.stats">
-                          R{{
-                            formatBytes(getContainerStatus(item)?.stats?.blockIO?.read || 0, 0)
-                          }}/s
-                        </template>
-                        <template v-else>--</template>
-                      </span>
-                    </div>
-                  </div>
-
-                  <!-- Line 2 (Middle) -->
-                  <div
-                    class="text-[10px] truncate leading-tight opacity-80"
-                    :style="{
-                      color:
-                        item.backgroundImage || group.backgroundImage
-                          ? '#e5e7eb'
-                          : group.cardTitleColor || store.appConfig.cardTitleColor || '#4b5563',
-                      textShadow:
-                        item.backgroundImage || group.backgroundImage
-                          ? '0 1px 2px rgba(0,0,0,0.8)'
-                          : 'none',
-                    }"
-                  >
-                    {{ item.description2 || "" }}
-                  </div>
-
-                  <!-- Line 3 (Bottom) -->
-                  <div
-                    class="text-[10px] truncate leading-tight opacity-70"
-                    :style="{
-                      color:
-                        item.backgroundImage || group.backgroundImage
-                          ? '#d1d5db'
-                          : group.cardTitleColor || store.appConfig.cardTitleColor || '#6b7280',
-                      textShadow:
-                        item.backgroundImage || group.backgroundImage
-                          ? '0 1px 2px rgba(0,0,0,0.8)'
-                          : 'none',
-                    }"
-                  >
-                    {{ item.description3 || "" }}
-                  </div>
-                </div>
-
-                <!-- Vertical Mode: Standard Title -->
-                <span
-                  v-else
-                  class="font-medium truncate relative z-10"
-                  :class="'text-center px-2 w-full'"
-                  :style="{
-                    color:
-                      item.titleColor ||
-                      (item.backgroundImage || group.backgroundImage
-                        ? '#ffffff'
-                        : group.cardTitleColor || store.appConfig.cardTitleColor || '#111827'),
-                    fontSize: group.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
-                    textShadow:
-                      item.backgroundImage || group.backgroundImage
-                        ? '0 2px 4px rgba(0,0,0,0.8)'
-                        : 'none',
-                  }"
-                >
-                  {{ item.title }}
-                </span>
-              </div>
-            </VueDraggable>
-          </div>
-        </VueDraggable>
       </div>
     </div>
 
@@ -4177,6 +3336,27 @@ onUnmounted(() => {
     />
     <SettingsModal v-if="showSettingsModal" v-model:show="showSettingsModal" />
     <LoginModal v-if="showLoginModal" v-model:show="showLoginModal" />
+    <AddCanvasItemModal
+      v-if="showAddCanvasModal"
+      v-model:show="showAddCanvasModal"
+      :initial-section-id="addCanvasTargetSectionId"
+      @add-card="handleAddCardFromModal"
+      @add-widget="handleAddWidgetFromModal"
+      @move-widget-here="handleMoveWidgetHere"
+      @add-section="() => store.addGroup()"
+    />
+
+    <!-- Floating Cross-Section Drag Indicator -->
+    <div
+      v-if="crossDragState.moved && crossDragState.hoveredTargetSectionId"
+      class="fixed z-[150] pointer-events-none px-3 py-1.5 rounded-full bg-blue-600/95 text-white text-xs font-bold shadow-xl backdrop-blur-md border border-white/25"
+      :style="{
+        left: crossDragState.pointerX + 14 + 'px',
+        top: crossDragState.pointerY + 14 + 'px',
+      }"
+    >
+      移动到「{{ getSectionTitleById(crossDragState.hoveredTargetSectionId) }}」
+    </div>
 
     <!-- Context Menu -->
     <OverlayMotion
@@ -4265,7 +3445,7 @@ onUnmounted(() => {
         </div>
 
         <div
-          v-if="getContainerStatus(contextMenuItem)?.state === 'running'"
+          v-if="getContainerStatus(contextMenuItem)?.state === 'running' && contextMenuItem.allowStop !== false"
           @click="
             handleDockerAction(contextMenuItem, 'stop');
             closeContextMenu();
@@ -4280,9 +3460,9 @@ onUnmounted(() => {
           <span class="text-[14px] truncate">停止容器</span>
         </div>
         <div
-          v-else
+          v-else-if="getContainerStatus(contextMenuItem)?.state !== 'running'"
           @click="
-            handleDockerAction(contextMenuItem, 'start');
+            handleDockerAction(contextMenuItem, getContainerStatus(contextMenuItem)?.state === 'paused' ? 'unpause' : 'start');
             closeContextMenu();
           "
           class="px-4 py-2 hover:bg-green-50 text-green-600 cursor-pointer flex items-center gap-3 text-sm transition-colors border-b border-gray-100 truncate"
@@ -4292,10 +3472,11 @@ onUnmounted(() => {
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
           </svg>
-          <span class="text-[14px] truncate">启动容器</span>
+          <span class="text-[14px] truncate">{{ getContainerStatus(contextMenuItem)?.state === 'paused' ? '恢复容器' : '启动容器' }}</span>
         </div>
 
         <div
+          v-if="contextMenuItem.allowRestart !== false"
           @click="
             handleDockerAction(contextMenuItem, 'restart');
             closeContextMenu();
@@ -4349,7 +3530,9 @@ onUnmounted(() => {
           <span class="text-red-500 text-xl">⚠️</span> 删除确认
         </h3>
         <p class="text-gray-600 mb-6">
-          确定要删除这个{{ deleteType === "group" ? "分组" : "卡片" }}吗？此操作无法撤销。
+          确定要删除这个{{
+            deleteType === "group" ? "分组" : deleteType === "widget" ? "组件" : "卡片"
+          }}吗？此操作无法撤销。
         </p>
         <div class="flex justify-end gap-3">
           <button

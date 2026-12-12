@@ -16,9 +16,8 @@ const props = defineProps<{ widget: WidgetConfig }>();
 const store = useMainStore();
 const newItem = ref("");
 const saveStatus = ref<"saved" | "saving" | "unsaved">("saved");
-// LAN 判定只是一种"偏好"。在隧道/反代场景下 socket 可能实际断开，
-// 此时仍需要保留 HTTP 轮询兜底，避免 Todo 永久不同步。
-const shouldUseSocket = computed(() => store.isLanModeInited && store.effectiveIsLan && store.isConnected);
+// 只要 WebSocket 长连接已建立（包括反代/隧道/P2P/外网环境）即启用实时推送，断开时自动降级 HTTP 轮询兜底。
+const shouldUseSocket = computed(() => Boolean(store.isConnected));
 const TODO_POLL_INTERVAL_MS = 10000;
 const TODO_POLL_TIMEOUT_MS = 8000;
 const TODO_LOCAL_CHANGE_GRACE_MS = 8000;

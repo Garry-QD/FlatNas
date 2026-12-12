@@ -3,248 +3,250 @@
 [![GitHub](https://img.shields.io/badge/GitHub-FlatNas-181717?style=flat&logo=github&logoColor=white)](https://github.com/Garry-QD/FlatNas)
 [![Gitee](https://img.shields.io/badge/Gitee-FlatNas-C71D23?style=flat&logo=gitee&logoColor=white)](https://gitee.com/gjx0808/FlatNas)
 [![Docker Image](https://img.shields.io/badge/Docker-qdnas%2Fflatnas-2496ED?style=flat&logo=docker&logoColor=white)](https://hub.docker.com/r/qdnas/flatnas)
+[![License](https://img.shields.io/badge/License-AGPLv3-blue?style=flat)](LICENSE)
 
-FlatNas 是一个轻量级、高度可定制的个人导航页与仪表盘系统。它基于 Vue 3 与 Go(Gin) 构建，旨在为 NAS 用户、极客和开发者提供一个优雅的浏览器起始页。
-交流QQ群:613835409
-![debian/1.png](public/1.png)
-![debian/7.png](public/7.png)
-![debian/9.png](public/9.png)
+FlatNas 是一个轻量级、高度可定制的**个人导航页与仪表盘系统**。前端基于 Vue 3 + Vite + Tailwind CSS，后端基于 Go + Gin 单二进制，配置与数据全部落在本地目录。
 
-### ✨ 功能概览
+面向 NAS 用户、极客与开发者：把常用网站、内网服务、容器与系统状态聚合到同一个浏览器起始页。
 
-- **多端统一入口**: 把常用网站、内网服务和工具聚合在同一仪表盘。
-- **文件与媒体能力**: 内置文件传输助手、音乐播放器和壁纸管理。
-- **内外网智能切换**: 自动识别网络环境并路由到最佳地址。
-- **本地数据可控**: 配置与数据存储在本地目录，迁移与备份更方便。
-- **可视化组件生态**: 内置多种组件，支持自定义 CSS/JS 深度扩展。
-- **资源内存占用极低**: NAS端占用100MB内存，访问端真实内存占用不到80兆。
-- **支持docker管理**: 内置docker管理组件，支持查看、启动、停止、重启docker容器、升级镜像等。
+> 交流 QQ 群：613835409
 
-### 🖥️ 仪表盘与布局
+![FlatNas 主界面](public/hero.png)
 
-- **网格布局**: 自由拖拽布局，支持不同尺寸的组件。
-- **分组管理**: 支持创建多个分组，分类管理应用和书签。
-- **响应式设计**: 完美适配桌面端和移动端访问。
-- **编辑模式**: 直观的所见即所得编辑体验，轻松添加、删除和重新排列组件。
+---
 
-### 🧩 丰富的小组件
+## 目录
 
-FlatNas 内置了多种实用的小组件，满足日常需求：
-![tools.png](public/tools.png)
+- [功能概览](#-功能概览)
+- [界面预览](#-界面预览)
+- [仪表盘与布局](#-仪表盘与布局)
+- [小组件](#-小组件)
+- [个性化定制](#-个性化定制)
+- [Docker 管理](#-docker-管理)
+- [内外网智能判定](#-内外网智能判定)
+- [端口扫描与开放中心](#-端口扫描与开放中心)
+- [账户与多用户](#-账户与多用户)
+- [文件传输助手](#-文件传输助手)
+- [自定义 CSS / JS](#-自定义-css--js)
+- [配置版本与备份](#-配置版本与备份)
+- [代理配置](#-代理配置)
+- [安装与部署](#-安装与部署)
+- [环境变量](#-环境变量)
+- [目录结构](#-目录结构)
+- [常见问题](#-常见问题)
+- [开源协议](#-开源协议)
 
-- **文件传输助手**: 强大的跨设备传输工具。支持发送文本、文件与图片；支持断点续传、大文件上传；提供专属**图片**视图，自动归类并预览所有图片文件。
-- **书签组件**: 快速访问常用网站，支持自定义图标。首次启动时会自动填充常用的 10 个网站（如 GitHub, Bilibili 等）。
-- **时钟与天气**: 实时显示当前时间、日期及当地天气情况。
-- **高德地图组件**: 支持添加高德地图组件，显示当前位置及地图导航。
-- **待办事项 (Todo)**: 简单的任务管理，随时记录灵感和待办。
-- **RSS 订阅**: 内置 RSS 阅读器，实时获取订阅源的最新内容。
-- **热搜榜单**: 集成微博热搜、新闻热榜等，不错过即时热点。
-- **计算器**: 随时可用的简易计算器。
-- **音乐播放器**: 内置 MiniPlayer，支持播放服务器端的本地音乐文件。
-- **Docker管理**: 内置docker管理组件，支持查看、启动、停止、重启docker容器、升级镜像等。
-- **系统监控**: 内置系统监控组件，支持查看CPU、内存、磁盘、网络等系统信息。
-- **iframe组件**: 支持嵌入外部网页，如视频、地图等。
-- **自定义组件**: 支持添加自定义 HTML 组件，实现更多功能。
-- **道理鱼组件**: 支持添加道理鱼音乐组件。
-  ![高德天气.png](public/高德天气.png)
+---
 
-### 🎨 个性化定制
+## ✨ 功能概览
 
-FlatNas 提供了丰富的自定义选项，并自建了60000个图标的图标库，满足不同用户的需求：
-![icon.png](public/icon.png)
+| 能力 | 说明 |
+| --- | --- |
+| **多端统一入口** | 常用网站、内网服务、工具聚合在同一仪表盘 |
+| **自由网格布局** | 组件区与书签区均支持拖拽、缩放、独立布局 |
+| **内外网智能切换** | 结合客户端 IP、访问域名、网络延迟自动选择内网/外网地址 |
+| **20 种内置小组件** | 时钟、天气、日历、待办、热榜、RSS、Docker、系统状态、文件互传等 |
+| **Docker 管理** | 容器查看/启停/重启、日志、镜像升级与清理 |
+| **深度个性化** | 壁纸库、卡片背景图、图标形状、模糊/遮罩、悬停动效、日夜间模式 |
+| **自定义 CSS / JS** | 全局样式与沙箱脚本注入，支持响应式与主题标签 |
+| **本地数据可控** | 所有配置与数据存放在本地目录，可随时备份迁移 |
+| **多用户与访客模式** | 单用户/多用户切换，支持公开分组与访客只读视图 |
+| **极低资源占用** | 后端单二进制，NAS 端约 100MB 内存，浏览器端真实占用不到 80MB |
 
-- **自定义组件**: 支持添加自定义 HTML 组件，实现更多功能。
-- **自定义CSS**: 支持添加自定义 CSS 样式，实现更多定制化效果。
-- **自定义JS**: 支持添加自定义 JS 脚本，实现更多功能。
-- **自定义HTML**: 支持添加自定义 HTML 代码，实现更多定制化效果。
-- **天气组件**: 支持添加天气组件，显示当前天气情况。
-- **图标管理**: 内置图标库，支持上传自定义图片，并全面支持 **Hex 颜色代码** (如 `#ffffff`) 自定义图标背景色。
-- **背景设置**: 支持自定义壁纸。
-- **分组卡片背景**: 支持在分组设置中统一配置该组所有卡片的背景（图片、模糊、遮罩），实现风格统一的视觉效果。
-- **访客统计**: 底部页脚显示网站总访问量、今日访问量及当前在线时长（需在设置中开启）。
-- **数据安全**:
-  - 本地存储配置 (`server/data/data.json`)，数据完全掌握在自己手中。
-  - 简单的密码访问保护（默认密码：`admin`），保护隐私配置。
-- **更新提醒**: 内置版本检测功能，自动检查 GitHub 最新 Release 版本，并在设置面板提示 Docker 更新。
-  ![自定义脚本.png](public/自定义脚本.png)
+---
 
-## 🌐 代理配置
+## 🖼️ 界面预览
 
-FlatNas 支持通过后端代理转发请求，以解决内网服务无法直接访问外网资源的问题，或实现简单的隐私保护。
+完整仪表盘（组件区 + 四个书签分组）：
 
-### 启用方法
+![完整仪表盘](public/dashboard.jpg)
 
-1. **设置环境变量**
-   在 `docker-compose.yml` 或启动命令中添加 `PROXY_URL` 环境变量。
+| 组件区 | 书签分组 |
+| --- | --- |
+| ![组件区](public/widgets.png) | ![书签分组](public/groups.png) |
 
-   ```yaml
-   environment:
-     - PROXY_URL=http://127.0.0.1:7890
-     # 支持协议：http, https, socks5, socks5h
-     # 格式：protocol://[user:pass@]host:port
-   ```
+| 移动端 | 访客（未登录）视图 |
+| --- | --- |
+| ![移动端](public/mobile.png) | ![访客视图](public/guest.png) |
 
-2. **前端开启**
-   当环境变量配置正确后，在卡片编辑或万能窗口配置中，会显示“代理”开关。开启后，该组件的所有请求将通过 FlatNas 后端服务器代为转发。
+---
 
-### 调试与排查
+## 🧱 仪表盘与布局
 
-- **开关不显示**：请检查后端日志，确认 `PROXY_URL` 格式正确且已生效。访问 `/api/config/proxy-status` 可查看当前代理可用状态。
-- **请求失败**：
-  - 检查 `PROXY_URL` 指向的代理服务器是否可达。
-  - 检查目标 URL 是否触发了 SSRF 防护规则（如禁止访问 localhost）。
-  - 查看后端日志 `[Proxy Error]` 获取详细错误信息。
+- **双区结构**：上方「组件区」放置小组件，下方「书签区」放置分组卡片。
+- **自由画布**：组件区支持 `x / y / w / h` 自由网格坐标，可拖拽移动、拖拽缩放。
+- **组件区尺寸可调**：设置 → 外观布局 → 组件区大小，支持自定义 **列数 × 行数**（默认 4×4，最大 16）。
+- **分组管理**：支持创建多个分组，按分类管理应用与书签；支持「按分组分页」与「单列模式」。
+- **卡片布局**：每组可选 **垂直 / 水平** 卡片布局；水平模式支持三行描述文字。
+- **独立布局覆盖**：每个分组可单独覆盖间距、卡片大小、图标大小，不影响全局。
+- **响应式**：桌面、平板、手机三套布局自动适配，移动端单列显示。
+- **编辑模式**：所见即所得，点击右上角「编辑」进入；支持「添加组件/卡片」「新建分组」。
 
-## 🌐 智能网络环境检测
+![编辑模式](public/edit-mode.png)
 
-FlatNas 后端集成了智能网络环境识别功能，能够根据用户的访问来源自动切换内外网访问策略，完美解决混合网络环境下的访问难题。
+### 分组级样式
 
-- **多维度识别**: 结合 **客户端 IP**、**访问域名** 和 **网络延迟** 三个维度，精准判断用户当前所处的网络环境（局域网/互联网）。
-- **自动路由**: 当检测到用户处于局域网（LAN）时，系统会自动优先使用配置的 **内网地址 (LanUrl)**，实现高速直连；在公网环境则自动切换至 **外网地址**。
-- **无感切换**: 用户无需手动干预，无论是在家（内网）还是外出（外网），点击同一个图标即可自动跳转至最佳地址。
+在分组标题右侧点击 ⚙ 打开分组设置：
 
-### 复杂网络环境部署
+- 分组标题、标题颜色、**自动隐藏标题**（悬停时才显示组名与操作按钮）
+- **卡片背景图**：为整组卡片统一设置背景图片，配合 **模糊半径** 与 **遮罩浓度** 实现毛玻璃效果
+- 图标形状：圆角矩形 / 方形 / 圆形 / 叶形 / 菱形 / 五边形 / 六边形 / 八边形 / 无形状 / 不使用图标
+- 卡片背景色、标题颜色、标题字号
+- 布局覆盖：卡片间距、卡片大小、图标大小
 
-如果你的环境包含：
+![分组设置](public/group-settings.png)
 
-- DDNS / 公网直连
-- Nginx / 宝塔反代
-- Cloudflare 代理或 Cloudflare Tunnel
-- FRP / 其他内网穿透
-- 子路径部署，如 `/flatnas/`
-- 前后端分离部署
+---
 
-请参考专门说明：[`README_NETWORK.md`](README_NETWORK.md)
+## 🧩 小组件
 
-## 📦 安装与部署
+在编辑模式下点击「➕ 添加组件/卡片」即可打开组件管理面板，分为 **单开组件**（全局唯一）与 **多开组件**（可添加多个实例）。
 
-### 1. Debian/Ubuntu，一键部署
+![组件管理](public/add-widget.png)
 
-适用于 Debian/Ubuntu，无需 Docker，脚本会自动下载最新 Release 并完成部署。
+### 单开组件
 
-```bash
-wget -O deploy_debian.sh https://raw.githubusercontent.com/Garry-QD/FlatNas/main/deploy_debian.sh
-chmod +x deploy_debian.sh
-sudo ./deploy_debian.sh
-```
+| 组件 | 说明 |
+| --- | --- |
+| 🕒 **时钟** | 数字时钟与日期显示 |
+| 🌤️ **天气** | 实时天气与预报 |
+| ⛅ **时钟天气** | 时钟与天气二合一 |
+| 📅 **日历** | 公历 / 农历与月历 |
+| 📝 **备忘录** | 富文本 / Markdown 两种模式，内容存服务端、多端同步 |
+| ✅ **待办清单** | 轻量任务打卡列表 |
+| 🔖 **书签夹** | 分类书签导入与整理 |
+| 🔥 **今日热榜** | 微博 / 中新网 / B站 等平台热搜聚合 |
+| 📰 **RSS 订阅** | 多订阅源聚合阅读，支持分类与标签 |
+| 🌐 **IP 探针** | 内外网 IP、归属地与延迟测试 |
+| 🧮 **计算器** | 桌面快捷计算器 |
+| 🐳 **Docker 管理** | 容器状态与快捷操作（最小 1×2） |
+| 📊 **系统状态** | CPU / 内存 / 磁盘 / 网络 / 运行时长 |
+| 📤 **文件互传** | 局域网剪贴板与文件快传 |
 
-#### Debian/Ubuntu 管理面板（管理脚本）
+### 多开组件
 
-部署完成后，使用管理脚本进行常用运维操作（查看状态、修改端口、配置 HTTPS、查看日志、卸载）。
+| 组件 | 说明 |
+| --- | --- |
+| 🖼️ **内嵌网页** | 嵌入任意监控 / WebUI 页面（iframe） |
+| ⏳ **倒计时** | 纪念日或截止日倒数 |
+| ⏱️ **正计时** | 累计天数记录卡片 |
+| 🗺️ **高德天气** | 指定城市的高德天气卡片 |
+| 🎵 **音乐播放器** | 播放服务器端本地音乐文件 |
+| 🧩 **自定义 HTML/CSS** | 自定义 HTML 组件 |
 
-```bash
-wget -O manage.sh https://raw.githubusercontent.com/Garry-QD/FlatNas/main/manage.sh
-chmod +x manage.sh
-sudo ./manage.sh
-```
+此外还有顶栏 **搜索框**（多搜索引擎切换）、**MiniPlayer 播放器**、**侧边栏书签**、**每日一句**、**状态监控** 等。
 
-菜单功能说明：
+![高德天气](public/高德天气.png)
 
-- 查看服务状态：查看前后端端口、HTTPS 状态与服务运行情况
-- 修改端口配置：修改前端端口与后端端口并自动重启服务
-- 配置 HTTPS：写入证书并更新 Nginx 配置
-- 查看实时日志：跟随服务日志
-- 重启所有服务：重启 Nginx 与 FlatNas 服务
-- 卸载服务：彻底卸载 FlatNas、配置与日志
+---
 
-#### Debian/Ubuntu 卸载（命令行）
+## 🎨 个性化定制
 
-如果需要卸载，也可以直接运行部署脚本并选择卸载模式，或运行管理脚本并选择"卸载服务"。
+![外观布局设置](public/settings-style.png)
 
-```bash
-sudo ./deploy_debian.sh uninstall
-# 或
-sudo ./manage.sh
-```
+- **壁纸**：支持 PC 与移动端**独立壁纸**；可上传本地图片，也可配置壁纸 API；支持**壁纸库**管理与定时轮播（随机 / 顺序，可设间隔）。
+- **背景效果**：模糊半径、遮罩浓度、不透明度、纯色背景。
+- **卡片样式**：背景色、边框色、标题色、卡片大小、网格间距、分组间距。
+- **图标形状**：全局默认形状 + 分组级覆盖。
+- **悬停动效**：缩放 / 上浮 / 发光 / 无。
+- **日夜间模式**：按时间自动切换，可设夜间遮罩浓度。
+- **天气动效**：根据实时天气叠加背景效果。
+- **页脚**：访客统计、自定义 HTML、页脚高度 / 宽度 / 字号 / 下边距。
+- **标题**：站点标题、标题颜色、字号、对齐方式。
+- **图标管理**：内置聚合图标库（聚合 nasicon / icon-manager 等多个图标源，合并后数千个图标），支持关键词搜索、上传自定义图片、**Hex 颜色代码**自定义图标背景色、缩放比例。
 
-### 2. 本地安装（Release 包）
+![图标设置](public/icon.png)
 
-适用于已能访问服务器的场景，上传 Release 包内容后直接运行。
+---
 
-1. 从 GitHub Releases 下载对应架构的 `flatnas-amd64.zip` 或 `flatnas-arm64.zip`
-2. 上传到服务器并解压到任意目录（例如 `/opt/flatnas`）
-3. 进入解压目录并启动服务
+## 🐳 Docker 管理
 
-```bash
-cd /opt/flatnas
-chmod +x flatnas-server
-./flatnas-server
-```
+![Docker 管理](public/settings-docker.png)
 
-访问地址：`http://<服务器IP>:3000`
+- **容器操作**：查看列表、启动、停止、重启、查看日志、查看详情。
+- **镜像管理**：列出镜像、删除镜像、批量清理（prune）。
+- **网络**：查看 Docker 网络列表。
+- **日志导出**：一键导出 Docker 相关日志用于排障。
+- **连接方式**：自动探测 / Linux Socket（`unix:///var/run/docker.sock`）/ Windows Pipe（`npipe:////./pipe/docker_engine`），也可通过 `DOCKER_HOST` 指定。
+- **总开关**：「Docker 服务」是系统级开关，关闭后不再访问 Docker Engine。
+- **自动升级镜像**（设置 → Docker 管理）：
+  - 关闭时后台不进行任何镜像拉取或版本对比。
+  - 开启时每 2 小时对运行中的容器执行「拉取并对比镜像 ID」，发现新版本自动重建容器。
+  - 升级后自动清理旧镜像，默认每个镜像名保留 2 个版本（可配置 1–20）。
+  - 当 Docker 所在磁盘可用空间低于阈值时跳过本轮升级，默认 5GB（可配置）。
+  - 监控指标：镜像数量、磁盘使用率、自动升级日志中的 `pulls / updates / pruned / error` 计数。
 
-### 3. Docker CLI 部署
+> 容器需要映射 `/var/run/docker.sock` 才能使用 Docker 管理能力。
 
-```bash
-docker run -d \
-  -p 23000:3000 \
-  -v $(pwd)/data:/app/server/data \
-  -v $(pwd)/doc:/app/server/doc \
-  -v $(pwd)/music:/app/server/music \
-  -v $(pwd)/PC:/app/server/PC \
-  -v $(pwd)/APP:/app/server/APP \
-  -v /var/run/docker.sock:/var/run/docker.sock \
-  --name flatnas \
-  qdnas/flatnas:latest
-```
+---
 
-### 4. Docker Compose 部署
+## 🌐 内外网智能判定
 
-```bash
-version: '3.8'
+![网络判定设置](public/settings-network.png)
 
-services:
-  flatnas:
-    image: qdnas/flatnas:latest
-    container_name: flatnas
-    restart: unless-stopped
-    ports:
-      - '23000:3000'
-    environment:
-      - HOST=0.0.0.0
-      - PORT=3000
-      # 如需让后端自己识别子路径，可启用：
-      # - BASE_PATH=/flatnas
-    volumes:
-      - ./data:/app/server/data
-      - ./doc:/app/server/doc
-      - ./music:/app/server/music
-      - ./PC:/app/server/PC
-      - ./APP:/app/server/APP
-      - /var/run/docker.sock:/var/run/docker.sock
-```
+后端结合 **客户端 IP**、**访问域名**、**网络延迟** 三个维度判断当前网络环境，自动在书签的「内网地址 (LanUrl)」与「外网地址」之间切换。
 
-## ⚙️ 配置说明
+- **自动路由**：局域网环境优先使用内网地址，实现高速直连；公网环境自动切到外网地址。
+- **无感切换**：在家（内网）与外出（外网）点击同一个图标，自动跳到最佳地址。
+- **白名单 + 延迟判定**：输入域名白名单（每行一个）。访问白名单域名时按延迟判定——延迟低 = 内网，延迟高 = 外网；不在白名单中的域名直接判定为外网。
+- **延迟阈值**：可调范围 20–30000 ms，默认 200 ms。
+- **预设规则**：内置 Cloudflare Tunnel、FRP、ngrok、Tailscale、ZeroTier 等常见内网穿透场景的规则预设。
+- **强制网络模式**：可手动强制指定内网 / 外网。
 
-- **默认密码**: 系统初始密码为 `admin`，请登录后在设置中及时修改。
-- **数据文件**: 所有配置（布局、组件、书签等）均存储在 `server/data/data.json` 中。
-- **音乐文件**: 将 MP3 文件放入 `server/music` 目录，刷新页面后即可在播放器中看到。
-- **Docker 自动升级镜像**:
-  - 入口：设置 → Docker 管理 → 自动升级镜像(每2小时)。
-  - 关闭时：后台不会进行任何镜像拉取或版本对比。
-  - 开启时：每 2 小时对运行中的容器执行“拉取并对比镜像 ID”，发现新版本则自动重建容器。
-  - 镜像清理：升级完成后自动清理旧镜像，默认每个镜像名保留 2 个版本（可配置 1–20）。
-  - 磁盘保护：当 Docker 所在磁盘可用空间低于阈值时跳过本轮升级，默认阈值 5GB（可配置）。
-  - 监控指标：镜像数量、磁盘使用率、自动升级日志中的 pulls/updates/pruned/error 计数。
-  - 升级后验证：开启开关等待一个周期（或手动触发一次更新检测），确认日志中 pulls/updates 变化且镜像数量不持续增长。
-  - 灰度验证（建议）：准备 2 个环境分别开启/关闭该开关，各运行 24 小时，对比以下数据以确认“开关状态=后台行为”且无镜像堆积：
-    - 服务器日志：筛选 `[AutoUpdate]` 与 `[UpdateChecker]` 关键字，统计 pulls/updates/pruned/error 次数与频率。
-    - Docker 镜像数量：对比 24 小时前后 `docker images -q | wc -l`（Linux）或 `docker images -q | Measure-Object -Line`（PowerShell）。
-    - Docker 根目录磁盘：对比 24 小时前后磁盘可用空间（或使用 `docker info` + 系统磁盘监控）。
+> **复杂网络环境**（DDNS、Nginx / 宝塔反代、Cloudflare 代理或 Tunnel、FRP 内网穿透、子路径部署、前后端分离）下，判定失效最常见的原因是**真实客户端 IP 没有透传到后端**。请优先确认这一点，再参考本文 [安装与部署](#-安装与部署) 中的「反向代理 / 子路径部署」一节。
 
-### 🎨 全局自定义 CSS
+---
 
-在 **设置** -> **自定义 CSS** 中，您可以编写全局生效的 CSS 样式。
+## 🔍 端口扫描与开放中心
 
-**增强语法：**
-FlatNas 支持以下自定义标签，自动转换为媒体查询，方便响应式适配：
+- **端口扫描**：设置 → 端口扫描，支持对指定主机扫描开放端口，便于排查内网服务。
+- **开放中心（Lucky 导入）**：对接 Lucky 的 WebService 列表，一键把 Lucky 上已配置的服务导入为书签卡片。
 
-- `<mobile>...</mobile>`: 仅在移动端生效 (`max-width: 768px`)
-- `<desktop>...</desktop>`: 仅在桌面端生效 (`min-width: 769px`)
-- `<dark>...</dark>`: 仅在深色模式下生效
-- `<light>...</light>`: 仅在浅色模式下生效
+![端口扫描](public/settings-portscan.png)
 
-**示例:**
+---
+
+## 👤 账户与多用户
+
+![账户管理](public/settings-account.png)
+
+- **单用户模式**：登录界面只需输入密码，默认账户 `admin`，默认密码 `admin`。
+- **多用户模式**：允许注册多个用户，各自数据相互隔离；默认用户名与密码均为 `admin`。
+- **模式切换**：仅管理员可切换，切换后数据按用户拆分存储到 `server/data/users/`。
+- **公开与访客**：分组与卡片可单独标记「公开」，未登录访客只能看到公开内容。
+- **修改密码**：账户管理内修改。
+- **浏览器助手**：可生成 `flatnas-helper` 插件的握手链接，插件点击后自动保存站点与令牌。
+
+![登录](public/login.png)
+
+---
+
+## 📤 文件传输助手
+
+局域网内的跨设备传输工具：
+
+- 发送**文本、文件、图片**；支持拖拽上传与多选。
+- **断点续传**：分块上传（init / chunk / complete / status / cancel），大文件友好。
+- **图片视图**：自动归类并预览所有图片文件，支持缩略图生成与重新生成。
+- **下载令牌**：文件下载走一次性令牌，避免直链泄露。
+- **多选删除**：右键项目进入多选模式。
+
+---
+
+## ⚡ 自定义 CSS / JS
+
+![自定义脚本](public/自定义脚本.png)
+
+### 全局自定义 CSS
+
+设置 → 自定义 CSS 中编写全局生效样式。FlatNas 支持以下自定义标签，会自动转换为媒体查询：
+
+| 标签 | 生效范围 |
+| --- | --- |
+| `<mobile>...</mobile>` | 仅移动端（`max-width: 768px`） |
+| `<desktop>...</desktop>` | 仅桌面端（`min-width: 769px`） |
+| `<dark>...</dark>` | 仅深色模式 |
+| `<light>...</light>` | 仅浅色模式 |
 
 ```css
 /* 全局修改滚动条样式 */
@@ -258,49 +260,362 @@ FlatNas 支持以下自定义标签，自动转换为媒体查询，方便响应
 </mobile>
 ```
 
-### ⚡ 全局自定义 JS
+### 全局自定义 JS
 
-在 **设置** -> **自定义 JS** 中，您可以注入 JavaScript 代码以实现高级交互或逻辑增强。
-_注意：启用此功能需要同意安全免责声明。_
+设置 → 自定义 JS 中注入脚本。代码运行在沙箱环境中，提供 `ctx` 上下文对象；支持直接编写代码或导出生命周期钩子。
 
-**运行环境 (Runtime Context):**
-
-代码将在沙箱环境中运行，并提供 `ctx` 对象用于与系统交互。支持直接编写代码或导出生命周期钩子。
-
-**生命周期钩子 (推荐):**
+> 启用此功能需要先同意安全免责声明。
 
 ```javascript
 // @module
-// 必须使用 export default 导出钩子对象
 export default {
-  /**
-   * 初始化时调用
-   * @param {object} ctx - 上下文对象
-   */
+  /** 初始化时调用 */
   init(ctx) {
     console.log("Custom JS Initialized");
-    // 示例：监听事件
     ctx.on("widget-click", (e) => {
       console.log("Widget clicked:", e.detail);
     });
   },
 
-  /**
-   * 更新时调用 (如配置变更)
-   */
+  /** 配置变更时调用 */
   update(ctx) {
     console.log("Custom JS Updated");
   },
 
-  /**
-   * 销毁时调用 (清理资源)
-   */
+  /** 销毁时调用，用于清理定时器与事件监听 */
   destroy(ctx) {
     console.log("Custom JS Destroyed");
-    // 清理定时器、事件监听等
   },
 };
 ```
+
+---
+
+## 🗂️ 配置版本与备份
+
+- **配置版本**：在账户管理中把当前配置「保存为版本」，可随时回滚或删除；版本文件存放在 `server/data/config_versions/`（多用户模式下仅当前用户可见）。
+- **导出 / 导入配置**：一键导出 JSON 备份，导入即可恢复。
+- **保存为模板 / 设为默认**：把当前配置存为默认模板，用于初始化新用户。
+- **恢复初始化**：一键重置为初始状态。
+
+---
+
+## 🌐 代理配置
+
+FlatNas 支持通过后端代理转发请求，解决内网服务无法直接访问外网资源的问题。
+
+### 启用方法
+
+1. **设置环境变量**：在 `docker-compose.yml` 或启动命令中添加 `PROXY_URL`。
+
+   ```yaml
+   environment:
+     - PROXY_URL=http://127.0.0.1:7890
+     # 支持协议：http, https, socks5, socks5h
+     # 格式：protocol://[user:pass@]host:port
+   ```
+
+   也兼容 `HTTP_PROXY` / `HTTPS_PROXY` / `http_proxy` / `https_proxy`。
+
+2. **前端开启**：环境变量生效后，卡片编辑或万能窗口配置中会显示「代理」开关。开启后该组件的所有请求由 FlatNas 后端代为转发。
+
+### 调试与排查
+
+- **开关不显示**：检查后端日志，确认 `PROXY_URL` 格式正确且已生效；访问 `/api/config/proxy-status` 查看代理可用状态。
+- **请求失败**：
+  - 检查 `PROXY_URL` 指向的代理服务器是否可达。
+  - 检查目标 URL 是否触发 SSRF 防护规则（如禁止访问 localhost）。
+  - 查看后端日志 `[Proxy Error]` 获取详细错误信息。
+
+---
+
+## 📦 安装与部署
+
+FlatNas 后端是**单个二进制文件**，同时提供 API 与前端静态文件，默认监听 `3000` 端口。
+
+| 方式 | 适用场景 | 难度 |
+| --- | --- | --- |
+| [Docker Compose](#1-docker-compose推荐) | NAS / 家庭服务器，推荐 | ⭐ |
+| [Docker CLI](#2-docker-cli) | 快速试用 | ⭐ |
+| [Debian / Ubuntu 一键脚本](#3-debian--ubuntu-一键部署) | 裸机，需要 Nginx + HTTPS | ⭐⭐ |
+| [Release 压缩包](#4-release-压缩包本地运行) | 任意 Linux 发行版 | ⭐⭐ |
+| [Windows](#5-windows) | 本地调试 | ⭐ |
+
+> 默认密码为 `admin`，登录后请第一时间在「账户管理」中修改。
+
+---
+
+### 1. Docker Compose（推荐）
+
+新建 `docker-compose.yml`：
+
+```yaml
+services:
+  flatnas:
+    image: qdnas/flatnas:latest
+    container_name: flatnas
+    restart: unless-stopped
+    # NAS 内外网精准识别建议：
+    # 1. Linux 宿主机推荐改用 network_mode: host（保留真实客户端来源 IP/IPv6，
+    #    避免 Docker bridge SNAT 洗白成 172.17.0.1）
+    # 2. 若必须使用默认 bridge 端口映射并搭配反向代理，
+    #    请在反代配置透传 X-Real-IP / X-Forwarded-For 真实客户端 IP
+    ports:
+      - "23000:3000"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=3000
+      - TZ=Asia/Shanghai
+      # 如需让后端自己识别子路径，可启用：
+      # - BASE_PATH=/flatnas
+      # 如需后端代理转发外网资源：
+      # - PROXY_URL=http://127.0.0.1:7890
+    volumes:
+      - ./data:/app/server/data       # 配置与数据
+      - ./music:/app/server/music     # 音乐播放器目录
+      - ./PC:/app/server/PC           # PC 端壁纸
+      - ./APP:/app/server/APP         # 移动端壁纸
+      - ./doc:/app/server/doc         # 文件传输助手
+      - /var/run/docker.sock:/var/run/docker.sock  # Docker 管理组件
+```
+
+启动：
+
+```bash
+docker compose up -d
+```
+
+访问 `http://<服务器IP>:23000`，默认密码 `admin`。
+
+常用命令：
+
+```bash
+docker compose logs -f        # 查看日志
+docker compose restart        # 重启
+docker compose pull && docker compose up -d   # 升级
+docker compose down           # 停止（数据保留在 ./data 等目录）
+```
+
+> **不想用 Docker 管理组件**可以删掉 `docker.sock` 那一行，FlatNas 会正常启动，只是 Docker 相关功能不可用。
+
+---
+
+### 2. Docker CLI
+
+```bash
+docker run -d \
+  --name flatnas \
+  --restart unless-stopped \
+  -p 23000:3000 \
+  -e TZ=Asia/Shanghai \
+  -v $(pwd)/data:/app/server/data \
+  -v $(pwd)/doc:/app/server/doc \
+  -v $(pwd)/music:/app/server/music \
+  -v $(pwd)/PC:/app/server/PC \
+  -v $(pwd)/APP:/app/server/APP \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  qdnas/flatnas:latest
+```
+
+---
+
+### 3. Debian / Ubuntu 一键部署
+
+适用于 Debian / Ubuntu，无需 Docker。脚本会自动检测架构（amd64 / arm64）、从 GitHub Releases 拉取最新版本、创建系统用户、配置 systemd + Nginx，并可配置 HTTPS。
+
+```bash
+wget -O deploy_debian.sh https://raw.githubusercontent.com/Garry-QD/FlatNas/main/deploy_debian.sh
+chmod +x deploy_debian.sh
+sudo ./deploy_debian.sh
+```
+
+安装过程中会提示输入：
+
+| 提示项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 前端访问端口 | `23000` | Nginx 对外监听端口 |
+| 后端服务端口（内部） | `3000` | FlatNas 进程监听端口 |
+
+脚本会自动安装依赖：`nginx`、`curl`、`iproute2`、`lsof`、`apparmor-utils`、`ufw`。
+
+部署完成后：
+
+```
+前端访问地址: http://<服务器IP>:23000
+后端监听端口: 3000
+服务状态查看: systemctl status flatnas
+```
+
+#### 管理面板
+
+```bash
+wget -O manage.sh https://raw.githubusercontent.com/Garry-QD/FlatNas/main/manage.sh
+chmod +x manage.sh
+sudo ./manage.sh
+```
+
+菜单功能：
+
+| 选项 | 说明 |
+| --- | --- |
+| 1. 查看服务状态 | 查看前后端端口、HTTPS 状态与服务运行情况 |
+| 2. 修改端口配置 | 修改前端 / 后端端口并自动重启服务 |
+| 3. 配置 HTTPS | 写入证书并更新 Nginx 配置 |
+| 4. 查看实时日志 | 跟随服务日志 |
+| 5. 重启所有服务 | 重启 Nginx 与 FlatNas 服务 |
+| 6. 卸载服务 | 彻底卸载 FlatNas、配置与日志 |
+
+#### 卸载与回滚
+
+```bash
+sudo ./deploy_debian.sh uninstall   # 卸载（需二次确认）
+sudo ./deploy_debian.sh rollback    # 回滚到上一版本
+```
+
+> ⚠️ 卸载会删除服务、配置文件、日志**及数据**，请先备份 `server/data`。
+
+#### 安装路径
+
+| 路径 | 用途 |
+| --- | --- |
+| `/opt/flatnas/bin/flatnas` | 二进制 |
+| `/opt/flatnas/server/public` | 前端静态文件 |
+| `/opt/flatnas/server/data` | 配置与数据 |
+| `/etc/flatnas/flatnas.env` | 环境变量配置 |
+| `/etc/systemd/system/flatnas.service` | systemd 服务 |
+| `/etc/nginx/sites-available/flatnas` | Nginx 配置 |
+| `/var/log/flatnas/` | 日志 |
+
+---
+
+### 4. Release 压缩包（本地运行）
+
+适用于任意 Linux 发行版，或已能访问服务器的场景。
+
+1. 从 [GitHub Releases](https://github.com/Garry-QD/FlatNas/releases) 下载对应架构的 `flatnas-amd64.zip` 或 `flatnas-arm64.zip`
+2. 上传到服务器并解压到任意目录（例如 `/opt/flatnas`）
+3. 进入解压目录并启动
+
+```bash
+cd /opt/flatnas
+chmod +x flatnas-server
+./flatnas-server
+```
+
+访问 `http://<服务器IP>:3000`。
+
+常用环境变量：
+
+```bash
+HOST=0.0.0.0 PORT=3000 TZ=Asia/Shanghai ./flatnas-server
+```
+
+---
+
+### 5. Windows
+
+项目提供 Windows 可执行文件（`win/flatnas-server.exe`）：
+
+```powershell
+cd win
+.\flatnas-server.exe
+```
+
+访问 `http://127.0.0.1:3000`。
+
+> Windows 下 Docker 管理组件默认使用 `npipe:////./pipe/docker_engine`，需要本机已启动 Docker Desktop。
+
+---
+
+### 反向代理 / 子路径部署
+
+**Nginx 反向代理**（务必透传真实客户端 IP，否则内外网判定会失效）：
+
+```nginx
+server {
+    listen 80;
+    server_name flatnas.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 20m;
+    }
+}
+```
+
+**子路径部署**（例如 `/flatnas/`）：设置环境变量 `BASE_PATH=/flatnas` 后重启，后端会自动挂载在该前缀下。
+
+---
+
+## ⚙️ 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | `3000` | 后端监听端口 |
+| `HOST` | `0.0.0.0` | 监听地址 |
+| `BASE_DIR` | 自动探测 | 数据根目录（容器内为 `/app`） |
+| `BASE_PATH` | 空 | 子路径部署前缀，如 `/flatnas` |
+| `TZ` | `Asia/Shanghai` | 时区 |
+| `GIN_MODE` | `release` | Gin 运行模式 |
+| `CORS_ALLOW_ORIGINS` | 自动 | 允许跨域的来源列表 |
+| `PROXY_URL` | 空 | 后端代理地址，支持 `http/https/socks5/socks5h` |
+| `DOCKER_HOST` | 自动探测 | Docker Engine 地址 |
+| `WALLPAPER_WHITELIST` | 空 | 壁纸代理允许的域名白名单 |
+| `ICON_CACHE_FORCE_WEBP` | `true` | 图标缓存强制转 WebP |
+| `ICON_CACHE_WEBP_QUALITY` | `82` | WebP 压缩质量 |
+
+---
+
+## 📁 目录结构
+
+```
+flatnas/
+├── flatnas-server          # 后端二进制
+└── server/
+    ├── public/             # 前端静态文件（构建产物）
+    ├── data/
+    │   ├── data.json       # 主配置：布局、组件、书签、设置
+    │   ├── default.json    # 默认模板
+    │   ├── system.json     # 系统配置（认证模式等）
+    │   ├── secret.key      # JWT 密钥
+    │   ├── users/          # 多用户模式下的用户数据
+    │   ├── config_versions/# 配置版本快照
+    │   └── icon-cache/     # 图标缓存
+    ├── music/              # 音乐文件（MP3）
+    ├── PC/                 # PC 端壁纸
+    ├── APP/                # 移动端壁纸
+    └── doc/                # 文件传输助手存储
+```
+
+**数据文件**：`server/data/data.json` 保存所有配置（布局、组件、书签、样式）。**音乐**：把 MP3 放入 `server/music`，刷新页面即可在播放器中看到。
+
+---
+
+## ❓ 常见问题
+
+**Q：忘记密码怎么办？**
+A：停止服务后编辑 `server/data/data.json`，把 `password` 字段整段替换为明文 `admin`（注意是明文，不要保留 `$2a$...` 开头的旧哈希），保存后重启服务即可用 `admin` 登录。登录成功后后端会自动把明文重新加密为 bcrypt 哈希。**多用户模式**请改 `server/data/users/<用户名>.json` 中的同名字段。若配置已损坏，直接删除 `data.json` 让系统按默认模板重新生成（书签与布局会丢失，请先备份）。
+
+**Q：内外网切换不生效？**
+A：① 确认书签同时填写了「外网链接」与「内网链接」；② Docker 部署时确认客户端真实 IP 能透传到后端（推荐 `network_mode: host` 或在反代透传 `X-Real-IP` / `X-Forwarded-For`）；③ 在「网络判定」中检查白名单与延迟阈值。
+
+**Q：Docker 管理组件显示连接失败？**
+A：确认容器已挂载 `/var/run/docker.sock`，且「设置 → Docker 管理 → Docker 服务」开关已启用；可在同一页面点击「测试连接」。
+
+**Q：壁纸上传后不显示？**
+A：确认对应目录已正确挂载（PC 端 `server/PC`，移动端 `server/APP`），且容器对挂载目录有写权限。
+
+**Q：升级后配置会丢失吗？**
+A：不会。配置全部在挂载的数据目录中，升级镜像不会影响；建议升级前在「账户管理 → 配置版本」中保存一个版本快照。
+
+**Q：如何在公网安全访问？**
+A：建议通过 Nginx 反向代理 + HTTPS 暴露，并务必修改默认密码；不要直接暴露 `3000` 端口。
+
+---
 
 ## 📜 开源协议
 

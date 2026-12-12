@@ -1,8 +1,12 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from "vue";
 import { useMainStore } from "@/stores/main";
-import type { WidgetConfig } from "@/types";
+import type { NavItem, WidgetConfig } from "@/types";
 import { useResumeRefresh } from "@/composables/useResumeRefresh";
+import { findBoundCardsForContainer, type DockerContainer as SharedDockerContainer } from "@/composables/useDockerManager";
+import DockerManageModal from "./DockerManageModal.vue";
+
+const showManageModal = ref(false);
 
 type DockerApiState = "disabled" | "unavailable" | "ready";
 
@@ -504,23 +508,41 @@ const checkConnection = (silent = false) => {
 };
 
 const handleAction = async (id: string, action: string) => {
-  if (!isDockerFeatureEnabled.value) {
+  if (!isDockerFeatureEnabled.value && !useMock.value) {
     showToast("Docker 服务已关闭");
     return;
   }
   if (useMock.value) {
     performMockAction(id, action);
+    showToast("操作成功（模拟）");
     return;
   }
   try {
     const headers = store.getHeaders();
-    const res = await fetch(`/api/docker/container/${id}/${action}`, {
+    const res = await fetch(`/api/docker/container/${encodeURIComponent(id)}/${action}`, {
       method: "POST",
       headers,
     });
-    if (res.ok) fetchContainers();
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.success !== false) {
+      if (action === "update" && data?.newId) {
+        const c = containers.value.find((x) => x.Id === id);
+        if (c) {
+          findBoundCardsForContainer(c as SharedDockerContainer, store.groups).forEach(({ item }) => {
+            item.containerId = data.newId;
+          });
+          store.markDirty();
+          void store.saveData(true);
+        }
+      }
+      showToast(action === "update" ? "容器升级成功" : "操作成功");
+      fetchContainers();
+    } else {
+      showToast(`操作失败: ${data?.error || res.status}`, 3500);
+    }
   } catch (e) {
     console.error(e);
+    showToast("网络请求失败");
   }
 };
 
@@ -869,12 +891,12 @@ const toggleAutoUpdateDisabled = (id: string, disabled: boolean) => {
 
 const openContainerUrl = (c: DockerContainer) => {
   const url = getContainerLanUrl(c);
-  if (url) window.open(url, "_blank");
+  if (url) window.open(url, "_blank", "noopener,noreferrer");
 };
 
 const openContainerPublicUrl = (c: DockerContainer) => {
   const url = getContainerPublicUrl(c);
-  if (url) window.open(url, "_blank");
+  if (url) window.open(url, "_blank", "noopener,noreferrer");
 };
 
 const addToHome = (c: DockerContainer) => {
@@ -924,6 +946,12 @@ const addToHome = (c: DockerContainer) => {
 
     const title = normalizeContainerName(c.Names?.[0] || "Container");
 
+    const allBound = findBoundCardsForContainer(c as SharedDockerContainer, store.groups);
+    if (allBound.length > 0) {
+      showToast(`容器 "${title}" 已绑定卡片 (${allBound[0]!.group.title})`);
+      return;
+    }
+
     const exists = dockerGroup.items.some((item) => {
       if (item.containerId && item.containerId === c.Id) return true;
       const n = normalizeContainerName(item.containerName || "");
@@ -935,25 +963,24 @@ const addToHome = (c: DockerContainer) => {
       return;
     }
 
-    const newItem = {
+    const newItem: NavItem = {
       id: Date.now().toString(),
       title: title,
       url: publicUrl,
       lanUrl: lanUrl,
-      icon: "", // We can try to fetch icon later or let user set it
+      icon: "",
       isPublic: false,
-      openInNewTab: true,
       containerId: c.Id,
       containerName: title,
       allowRestart: true,
       allowStop: true,
-      description: "Docker Container", // Optional description
+      description1: c.Image || "Docker Container",
     };
 
     store.addItem(newItem, dockerGroup.id);
     store.markDirty();
     void store.saveData(true);
-    showToast(`已添加 "${title}"`);
+    showToast(`已添加到「${dockerGroup.title}」`);
   };
 
   void addImpl();
@@ -988,90 +1015,179 @@ const cancelPublicHost = () => {
 };
 
 const getStatusColor = (state: string) => {
-  if (state === "running") return "bg-green-500";
+  if (state === "running") return "bg-emerald-500";
   if (state === "exited") return "bg-gray-400";
-  return "bg-yellow-500";
+  return "bg-amber-500";
 };
+
+const statusFilter = ref<"all" | "running" | "stopped" | "updatable">("all");
+const widgetSearch = ref("");
+const showWidgetSearch = ref(false);
+
+const runningCount = computed(() => containers.value.filter((c) => c.State === "running").length);
+const stoppedCount = computed(() => containers.value.filter((c) => c.State !== "running").length);
+const updatableCount = computed(() => containers.value.filter((c) => c.hasUpdate).length);
+
+const filteredContainers = computed(() => {
+  const q = widgetSearch.value.trim().toLowerCase();
+  return containers.value.filter((c) => {
+    if (statusFilter.value === "running" && c.State !== "running") return false;
+    if (statusFilter.value === "stopped" && c.State === "running") return false;
+    if (statusFilter.value === "updatable" && !c.hasUpdate) return false;
+    if (!q) return true;
+    const name = normalizeContainerName(c.Names?.[0] || "").toLowerCase();
+    const img = (c.Image || "").toLowerCase();
+    return name.includes(q) || img.includes(q);
+  });
+});
+
+const getPrimaryPort = (c: DockerContainer): number | null => getPreferredPort(c);
 </script>
 
 <template>
   <div
     :class="[
-      'w-full h-full flex flex-col overflow-hidden',
+      'w-full h-full flex flex-col overflow-hidden select-none',
       props.compact
         ? ''
-        : 'bg-white/80 dark:bg-gray-800/80 backdrop-blur-md rounded-2xl p-4 relative',
+        : 'bg-white/85 dark:bg-slate-900/75 backdrop-blur-md rounded-2xl p-3 relative border border-white/40 dark:border-white/10 shadow-sm',
     ]"
   >
-    <div v-if="!props.compact" class="flex items-center justify-between mb-1 shrink-0">
-      <div class="flex items-center gap-2">
-        <span class="text-xl">🐳</span>
-        <span class="font-bold text-gray-700 dark:text-gray-200">Docker</span>
+    <!-- Toast Notice inside Widget -->
+    <div
+      v-if="toastMessage"
+      class="absolute bottom-2 left-2 right-2 z-20 px-2.5 py-1 rounded-lg bg-gray-900/90 text-white text-[11px] text-center shadow-lg truncate"
+    >
+      {{ toastMessage }}
+    </div>
+
+    <!-- Compact Header (1x2 friendly: never wraps text vertically) -->
+    <div v-if="!props.compact" class="flex items-center justify-between gap-1.5 mb-1.5 shrink-0 min-w-0">
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span class="text-base shrink-0">🐳</span>
+        <span class="font-bold text-xs text-gray-800 dark:text-gray-100 truncate">Docker</span>
+        <span
+          v-if="containers.length"
+          class="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold shrink-0 whitespace-nowrap"
+        >
+          {{ runningCount }}/{{ containers.length }}
+        </span>
       </div>
-      <div class="flex items-center gap-2">
+
+      <div class="flex items-center gap-1 shrink-0">
+        <button
+          @click="showManageModal = true"
+          class="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-semibold transition-colors whitespace-nowrap shrink-0"
+          title="打开完整 Docker 管理控制台"
+        >
+          控制台
+        </button>
+        <button
+          @click="showWidgetSearch = !showWidgetSearch"
+          class="w-6 h-6 rounded-md bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 text-gray-600 dark:text-gray-300 flex items-center justify-center transition-colors shrink-0"
+          title="搜索容器"
+        >
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" class="w-3.5 h-3.5">
+            <path fill-rule="evenodd" d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z" clip-rule="evenodd" />
+          </svg>
+        </button>
         <button
           @click="triggerUpdateCheck"
-          class="text-[10px] bg-gray-50 text-gray-600 px-2 py-1 rounded hover:bg-gray-100 transition-colors flex items-center"
-          :title="
-            updateStatus?.isChecking
-              ? `正在检测: ${updateStatus.checkedCount} / ${updateStatus.totalCount || '?'}`
-              : updateStatus?.lastCheck
-                ? `上次检测: ${new Date(updateStatus.lastCheck).toLocaleString()}${
-                    updateStatus.failures?.length
-                      ? '\n\n检测失败:\n' +
-                        updateStatus.failures.map((f) => `- ${f.name}: ${f.error}`).join('\n')
-                      : ''
-                  }`
-                : autoUpdateEnabled
-                  ? '检测镜像更新'
-                  : '请先开启自动升级镜像'
-          "
           :disabled="updateStatus?.isChecking || !autoUpdateEnabled || !isDockerFeatureEnabled"
+          class="w-6 h-6 rounded-md bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 text-gray-600 dark:text-gray-300 flex items-center justify-center transition-colors disabled:opacity-40 shrink-0 relative"
+          :title="updateStatus?.isChecking ? `检测中 ${updateStatus.checkedCount}/${updateStatus.totalCount || '?'}` : '检测镜像更新'"
         >
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" :class="['w-3.5 h-3.5', updateStatus?.isChecking ? 'animate-spin' : '']">
+            <path fill-rule="evenodd" d="M10 17a.75.75 0 01-.75-.75V5.612L5.29 9.77a.75.75 0 01-1.08-1.04l5.25-5.5a.75.75 0 011.08 0l5.25 5.5a.75.75 0 11-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0110 17z" clip-rule="evenodd" />
+          </svg>
           <span
-            v-if="updateStatus?.isChecking"
-            class="animate-spin inline-block w-3 h-3 border-2 border-gray-500 border-t-transparent rounded-full mr-1"
+            v-if="updatableCount > 0"
+            class="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-red-500"
           ></span>
-          <span v-if="updateStatus?.isChecking" class="mr-1">
-            {{ updateStatus.checkedCount }}/{{ updateStatus.totalCount || "?" }}
-          </span>
-          <span
-            v-else-if="updateStatus?.failures?.length"
-            class="text-yellow-600 flex items-center"
-          >
-            <span class="mr-1">⚠️</span>
-            <span>查更新</span>
-          </span>
-          <span v-else>
-            {{ updateStatus?.isChecking ? "检测中" : "查更新" }}
-          </span>
         </button>
         <button
           @click="() => checkConnection(false)"
           :disabled="dockerState === 'disabled'"
-          class="text-[10px] bg-blue-50 text-blue-500 px-2 py-1 rounded hover:bg-blue-100 transition-colors disabled:opacity-50"
-          title="点击获取 Docker 信息"
+          class="w-6 h-6 rounded-md bg-blue-50 dark:bg-blue-500/20 hover:bg-blue-100 text-blue-600 dark:text-blue-300 flex items-center justify-center transition-colors disabled:opacity-40 shrink-0"
+          title="刷新容器状态"
         >
-          <span
-            v-if="isLoading"
-            class="animate-spin inline-block w-3 h-3 border-2 border-blue-500 border-t-transparent rounded-full mr-1"
-          ></span>
-          {{
-            isLoading ? "加载中" : dockerState === "disabled" ? "已关闭" : dockerState !== "ready" ? "连接" : "刷新"
-          }}
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" :class="['w-3.5 h-3.5', isLoading ? 'animate-spin' : '']">
+            <path fill-rule="evenodd" d="M15.312 11.424a5.5 5.5 0 01-9.201 2.466l-.312-.311h2.433a.75.75 0 000-1.5H3.989a.75.75 0 00-.75.75v4.242a.75.75 0 001.5 0v-2.43l.31.31a7 7 0 0011.712-3.138.75.75 0 00-1.449-.39zm1.23-3.723a.75.75 0 00.219-.53V2.929a.75.75 0 00-1.5 0V5.36l-.31-.31A7 7 0 003.239 8.188a.75.75 0 101.448.389A5.5 5.5 0 0113.89 6.11l.311.31h-2.432a.75.75 0 000 1.5h4.243a.75.75 0 00.53-.219z" clip-rule="evenodd" />
+          </svg>
         </button>
-        <div class="text-xs text-gray-500" v-if="containers.length">
-          {{ containers.filter((c) => c.State === "running").length }} / {{ containers.length }}
-        </div>
       </div>
     </div>
 
-    <!-- 错误提示（如果有数据则只显示在顶部，没数据才全屏显示） -->
+    <!-- Search Input (collapsible in 1x2) -->
+    <div v-if="showWidgetSearch && !props.compact" class="mb-1.5 shrink-0">
+      <input
+        v-model="widgetSearch"
+        type="text"
+        placeholder="过滤容器名称或镜像..."
+        class="w-full px-2 py-1 text-[11px] rounded-lg border border-gray-200 dark:border-white/15 bg-white/90 dark:bg-slate-800/80 text-gray-800 dark:text-slate-100 outline-none focus:border-blue-500"
+      />
+    </div>
+
+    <!-- Quick Status Filter Strip -->
+    <div
+      v-if="containers.length"
+      class="flex items-center gap-1 pb-1.5 mb-1 border-b border-gray-100 dark:border-white/10 shrink-0 overflow-x-auto no-scrollbar"
+    >
+      <button
+        @click="statusFilter = 'all'"
+        :class="[
+          'px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap transition-colors',
+          statusFilter === 'all'
+            ? 'bg-gray-900 text-white dark:bg-blue-600'
+            : 'bg-gray-100/80 dark:bg-slate-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200/70',
+        ]"
+      >
+        全部 {{ containers.length }}
+      </button>
+      <button
+        @click="statusFilter = 'running'"
+        :class="[
+          'px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap flex items-center gap-1 transition-colors',
+          statusFilter === 'running'
+            ? 'bg-emerald-600 text-white'
+            : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20',
+        ]"
+      >
+        <span class="w-1.5 h-1.5 rounded-full bg-current opacity-80"></span>
+        {{ runningCount }}
+      </button>
+      <button
+        @click="statusFilter = 'stopped'"
+        :class="[
+          'px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap flex items-center gap-1 transition-colors',
+          statusFilter === 'stopped'
+            ? 'bg-gray-700 text-white'
+            : 'bg-gray-500/10 text-gray-600 dark:text-gray-300 hover:bg-gray-500/20',
+        ]"
+      >
+        <span class="w-1.5 h-1.5 rounded-full bg-current opacity-60"></span>
+        {{ stoppedCount }}
+      </button>
+      <button
+        v-if="updatableCount > 0"
+        @click="statusFilter = 'updatable'"
+        :class="[
+          'px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap transition-colors',
+          statusFilter === 'updatable'
+            ? 'bg-red-600 text-white'
+            : 'bg-red-500/15 text-red-600 dark:text-red-300 hover:bg-red-500/25',
+        ]"
+      >
+        升级 {{ updatableCount }}
+      </button>
+    </div>
+
+    <!-- Error / Empty States -->
     <div
       v-if="error && !containers.length"
-      class="flex-1 flex flex-col items-center justify-start pt-10 text-red-500 text-xs text-center p-2 gap-2"
+      class="flex-1 flex flex-col items-center justify-center text-red-500 text-xs text-center p-2 gap-2"
     >
-      <span>{{ errorDisplay }}</span>
+      <span class="line-clamp-3">{{ errorDisplay }}</span>
       <button
         @click="() => checkConnection(false)"
         :disabled="dockerState === 'disabled'"
@@ -1083,9 +1199,9 @@ const getStatusColor = (state: string) => {
 
     <div
       v-else-if="!containers.length && !error"
-      class="flex-1 flex flex-col items-center justify-start pt-10 text-gray-400 text-xs text-center p-2 gap-2"
+      class="flex-1 flex flex-col items-center justify-center text-gray-400 text-xs text-center p-2 gap-2"
     >
-      <span>{{ dockerState === "disabled" ? "Docker 服务已关闭" : "点击刷新获取容器列表" }}</span>
+      <span>{{ dockerState === "disabled" ? "Docker 服务已关闭" : "暂无容器或等待连接" }}</span>
       <button
         @click="() => checkConnection(false)"
         :disabled="dockerState === 'disabled'"
@@ -1095,182 +1211,179 @@ const getStatusColor = (state: string) => {
       </button>
     </div>
 
-    <div v-else class="flex flex-col h-full overflow-hidden relative">
-      <!-- 弱网提示 -->
+    <!-- Compact Adaptive Container Cards Feed (1x2 single col -> 2x2 multi-col) -->
+    <div v-else class="flex-1 flex flex-col overflow-hidden relative min-h-0">
       <div
         v-if="error"
-        class="absolute top-0 left-0 right-0 z-10 bg-yellow-50/90 text-yellow-600 text-[10px] px-2 py-0.5 text-center backdrop-blur-sm border-b border-yellow-100"
+        class="mb-1 rounded-md bg-amber-50/90 text-amber-700 text-[10px] px-2 py-0.5 text-center truncate shrink-0"
       >
         {{ errorDisplay }}
       </div>
-      <!-- 容器列表 (滚动区域) -->
-      <div class="flex-1 overflow-y-auto space-y-1 pr-1 custom-scrollbar min-h-0 pt-1">
-        <div
-          class="flex items-center justify-between border-b border-gray-100 dark:border-gray-700 pb-1 mb-1"
-        >
-          <div class="flex gap-2">
-            <span
-              class="px-1.5 py-0.5 bg-green-100 text-green-700 rounded flex items-center gap-1 text-xs"
-              title="Running"
-            >
-              <span class="w-1.5 h-1.5 rounded-full bg-green-500"></span>
-              {{ containers.filter((c) => c.State === "running").length }}
-            </span>
-            <span
-              class="px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded flex items-center gap-1 text-xs"
-              title="Stopped"
-            >
-              <span class="w-1.5 h-1.5 rounded-full bg-gray-400"></span>
-              {{ containers.filter((c) => c.State !== "running").length }}
-            </span>
-            <span
-              v-if="unhealthyCount > 0"
-              class="px-1.5 py-0.5 bg-red-100 text-red-700 rounded flex items-center gap-1 text-xs"
-              title="Unhealthy"
-            >
-              <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span>
-              {{ unhealthyCount }}
-            </span>
-          </div>
-          <div v-if="dockerInfo" class="flex gap-2 text-[10px] text-gray-400 items-center ml-1">
-            <span title="Images">IMG:{{ dockerInfo.Images }}</span>
-          </div>
-        </div>
-        <div
-          v-for="c in containers"
-          :key="c.Id"
-          class="flex flex-col gap-2 p-2.5 bg-white rounded-lg border border-gray-200"
-        >
-          <!-- 主区域：左侧资源监控 + 右侧按钮 -->
-          <div class="flex items-stretch gap-3">
-            <!-- 左侧：资源监控 -->
-            <div class="flex-1 min-w-[200px] flex flex-col gap-1.5 justify-center">
-              <!-- CPU -->
-              <div class="flex flex-col gap-1">
-                <div class="flex justify-between items-center">
-                  <span class="text-xs text-gray-500 font-medium">CPU</span>
-                  <span v-if="c.stats" class="text-xs font-mono text-gray-700">{{ c.stats.cpuPercent.toFixed(1) }}%</span>
-                  <span v-else class="text-xs text-gray-300">--</span>
-                </div>
-                <div class="h-2 bg-gray-100 rounded-full overflow-hidden">
-                  <div
-                    class="h-full bg-blue-500 rounded-full transition-all duration-500"
-                    :style="{ width: c.stats ? Math.min(c.stats.cpuPercent, 100) + '%' : '0%' }"
-                  ></div>
-                </div>
-                <div v-if="c.stats && c.stats.netIO" class="text-[10px] text-gray-400 font-mono truncate" :title="`NET: ↓${formatBytes(c.stats.netIO.rx)}/s ↑${formatBytes(c.stats.netIO.tx)}/s`">
-                  ↓{{ formatBytes(c.stats.netIO.rx) }}/s ↑{{ formatBytes(c.stats.netIO.tx) }}/s
-                </div>
-              </div>
-              <!-- MEM -->
-              <div class="flex flex-col gap-1">
-                <div class="flex justify-between items-center">
-                  <span class="text-xs text-gray-500 font-medium">MEM</span>
-                  <span v-if="c.stats" class="text-xs font-mono text-gray-700"
-                    >{{ (c.stats.memUsage / 1024 / 1024).toFixed(0) }}MB</span
-                  >
-                  <span v-else class="text-xs text-gray-300">--</span>
-                </div>
-                <div class="h-2 bg-gray-100 rounded-full overflow-hidden">
-                  <div
-                    class="h-full bg-purple-500 rounded-full transition-all duration-500"
-                    :style="{ width: c.stats ? Math.min(c.stats.memPercent, 100) + '%' : '0%' }"
-                  ></div>
-                </div>
-                <div v-if="c.stats && c.stats.blockIO" class="text-[10px] text-gray-400 font-mono truncate" :title="`IO: R${formatBytes(c.stats.blockIO.read)} W${formatBytes(c.stats.blockIO.write)}`">
-                  R{{ formatBytes(c.stats.blockIO.read) }} W{{ formatBytes(c.stats.blockIO.write) }}
-                </div>
-              </div>
-            </div>
 
-            <!-- 右侧：容器信息+操作按钮 -->
-            <div class="w-[212px] flex flex-col gap-1 justify-center border-l border-gray-100 pl-3 shrink-0">
-              <!-- 容器名+状态 -->
-              <div class="flex items-center min-w-0 mb-1">
-                <div :class="['w-2 h-2 rounded-full shrink-0', getStatusColor(c.State)]"></div>
-                <span class="font-medium text-xs truncate text-black ml-1" :title="c.Names?.[0] || ''">
+      <div class="flex-1 overflow-y-auto pr-0.5 custom-scrollbar min-h-0">
+        <div
+          v-if="!filteredContainers.length"
+          class="py-6 text-center text-[11px] text-gray-400"
+        >
+          无匹配容器
+        </div>
+
+        <div class="docker-widget-grid gap-1.5">
+          <div
+            v-for="c in filteredContainers"
+            :key="c.Id"
+            class="flex flex-col gap-1.5 p-2 rounded-xl bg-white/85 dark:bg-slate-800/80 border border-gray-200/80 dark:border-white/10 hover:border-blue-300/80 transition-colors min-w-0"
+          >
+            <!-- Line 1: Status + Name + Quick Actions -->
+            <div class="flex items-center justify-between gap-1.5 min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                <span :class="['w-2 h-2 rounded-full shrink-0', getStatusColor(c.State)]" :title="c.Status"></span>
+                <button
+                  v-if="c.State === 'running' && getContainerLanUrl(c)"
+                  type="button"
+                  @click="openContainerUrl(c)"
+                  class="font-semibold text-xs text-gray-900 dark:text-slate-100 hover:text-blue-600 truncate text-left"
+                  :title="`${(c.Names?.[0] || '').replace(/^\//, '')} · 点击打开 ${getContainerLanUrl(c)}`"
+                >
+                  {{ (c.Names?.[0] || "").replace(/^\//, "") }}
+                </button>
+                <span
+                  v-else
+                  class="font-semibold text-xs text-gray-900 dark:text-slate-100 truncate"
+                  :title="(c.Names?.[0] || '').replace(/^\//, '')"
+                >
                   {{ (c.Names?.[0] || "").replace(/^\//, "") }}
                 </span>
                 <span
                   v-if="c.hasUpdate"
-                  class="text-[8px] bg-red-50 text-red-600 px-1 py-0.5 rounded border border-red-200 shrink-0 font-medium ml-1"
+                  class="px-1 py-0.5 rounded bg-red-500/15 text-red-600 dark:text-red-300 text-[9px] font-semibold shrink-0 leading-none"
                 >
-                  可升级
+                  新
                 </span>
               </div>
-              <div
-                v-if="c.State === 'running' && getContainerLanUrl(c)"
-                @click="openContainerUrl(c)"
-                class="px-2 py-1 hover:bg-blue-50 text-blue-600 rounded transition-colors text-xs font-mono flex items-center gap-1.5 cursor-pointer truncate"
-                title="内网地址"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                  class="w-4 h-4 shrink-0"
-                >
-                  <path
-                    fill-rule="evenodd"
-                    d="M15.75 2.25H21a.75.75 0 01.75.75v5.25a.75.75 0 01-1.5 0V4.81L8.03 17.03a.75.75 0 01-1.06-1.06L19.19 3.75h-3.44a.75.75 0 010-1.5zm-10.5 4.5a1.5 1.5 0 00-1.5 1.5v10.5a1.5 1.5 0 001.5 1.5h10.5a1.5 1.5 0 001.5-1.5V10.5a.75.75 0 011.5 0v8.25a3 3 0 01-3 3H5.25a3 3 0 01-3-3V8.25a3 3 0 013-3h8.25a.75.75 0 010 1.5H5.25z"
-                    clip-rule="evenodd"
-                  />
-                </svg>
-                <span class="truncate">{{ getContainerLanUrl(c).replace(/^https?:\/\//, '') }}</span>
-              </div>
-              <div class="flex items-center gap-1 pt-1 border-t border-gray-100 mt-0.5">
+
+              <!-- Compact Inline Controls -->
+              <div class="flex items-center gap-0.5 shrink-0">
                 <button
-                  v-if="c.State === 'running'"
-                  @click="addToHome(c)"
-                  class="text-xs font-medium text-white bg-green-500 hover:bg-green-600 px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
-                  title="添加到桌面"
+                  v-if="c.hasUpdate"
+                  @click="handleAction(c.Id, 'update')"
+                  class="px-1.5 py-0.5 rounded bg-red-500 hover:bg-red-600 text-white text-[9px] font-semibold whitespace-nowrap"
+                  title="升级重建"
                 >
-                  + 卡片
+                  升
                 </button>
                 <button
                   v-if="c.State !== 'running'"
                   @click="handleAction(c.Id, 'start')"
-                  class="text-xs font-medium text-green-600 hover:bg-green-50 px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
-                  title="启动"
+                  class="w-5 h-5 rounded hover:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center text-[10px]"
+                  title="启动容器"
                 >
-                  启动
+                  ▶
                 </button>
                 <button
-                  v-if="c.State === 'running'"
+                  v-else
                   @click="handleAction(c.Id, 'stop')"
-                  class="text-xs font-medium text-red-600 hover:bg-red-50 px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
-                  title="停止"
+                  class="w-5 h-5 rounded hover:bg-red-500/15 text-red-500 flex items-center justify-center text-[10px]"
+                  title="停止容器"
                 >
-                  停止
+                  ■
                 </button>
                 <button
                   @click="handleAction(c.Id, 'restart')"
-                  class="text-xs font-medium text-blue-600 hover:bg-blue-50 px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
-                  title="重启"
+                  class="w-5 h-5 rounded hover:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center text-[11px]"
+                  title="重启容器"
                 >
-                  重启
+                  ↻
                 </button>
+                <button
+                  v-if="findBoundCardsForContainer(c as SharedDockerContainer, store.groups).length === 0"
+                  @click="addToHome(c)"
+                  class="px-1.5 py-0.5 rounded bg-emerald-500 hover:bg-emerald-600 text-white text-[9px] font-semibold whitespace-nowrap"
+                  title="添加到桌面卡片"
+                >
+                  +卡
+                </button>
+                <span
+                  v-else
+                  class="px-1 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[9px] font-semibold whitespace-nowrap"
+                  title="已绑定桌面卡片"
+                >
+                  已绑
+                </span>
               </div>
-              <label class="flex items-center gap-1.5 cursor-pointer hover:bg-gray-50 px-2 py-1 rounded select-none" title="勾选后将跳过此容器的自动升级">
-                <input
-                  type="checkbox"
-                  class="rounded text-blue-600 focus:ring-blue-500 w-3.5 h-3.5 cursor-pointer"
-                  :checked="isAutoUpdateDisabled(c.Id)"
-                  @change="
-                    (e) => toggleAutoUpdateDisabled(c.Id, (e.target as HTMLInputElement).checked)
-                  "
-                />
-                <span class="text-xs text-gray-600">禁止升级</span>
-              </label>
+            </div>
+
+            <!-- Line 2: Port pill + Image/Status -->
+            <div class="flex items-center justify-between gap-1.5 text-[10px] text-gray-400 min-w-0">
+              <span class="truncate font-mono" :title="`${c.Image} · ${c.Status}`">
+                {{ c.State === "running" ? c.Status : c.Image }}
+              </span>
+              <button
+                v-if="c.State === 'running' && getPrimaryPort(c)"
+                type="button"
+                @click="openContainerUrl(c)"
+                class="px-1 py-0 rounded bg-sky-500/10 text-sky-600 dark:text-sky-300 font-mono text-[9px] hover:bg-sky-500/20 shrink-0"
+                :title="getContainerLanUrl(c)"
+              >
+                :{{ getPrimaryPort(c) }}
+              </button>
+            </div>
+
+            <!-- Line 3: Compact 2-Column CPU & MEM Bars (Running only) -->
+            <div v-if="c.State === 'running' && c.stats" class="grid grid-cols-2 gap-2 pt-0.5">
+              <div class="min-w-0">
+                <div class="flex justify-between text-[9px] font-mono text-gray-500 dark:text-slate-400">
+                  <span>CPU</span>
+                  <span class="text-gray-700 dark:text-slate-200">{{ c.stats.cpuPercent.toFixed(1) }}%</span>
+                </div>
+                <div class="h-1 bg-gray-100 dark:bg-slate-700 rounded-full overflow-hidden mt-0.5">
+                  <div
+                    class="h-full bg-blue-500 rounded-full transition-all duration-500"
+                    :style="{ width: Math.min(c.stats.cpuPercent, 100) + '%' }"
+                  ></div>
+                </div>
+                <div v-if="c.stats.netIO" class="text-[9px] text-gray-400 font-mono truncate mt-0.5">
+                  ↓{{ formatBytes(c.stats.netIO.rx) }}/s
+                </div>
+              </div>
+
+              <div class="min-w-0">
+                <div class="flex justify-between text-[9px] font-mono text-gray-500 dark:text-slate-400">
+                  <span>MEM</span>
+                  <span class="text-gray-700 dark:text-slate-200">{{ (c.stats.memUsage / 1024 / 1024).toFixed(0) }}M</span>
+                </div>
+                <div class="h-1 bg-gray-100 dark:bg-slate-700 rounded-full overflow-hidden mt-0.5">
+                  <div
+                    class="h-full bg-purple-500 rounded-full transition-all duration-500"
+                    :style="{ width: Math.min(c.stats.memPercent, 100) + '%' }"
+                  ></div>
+                </div>
+                <div v-if="c.stats.netIO" class="text-[9px] text-gray-400 font-mono truncate mt-0.5 text-right">
+                  ↑{{ formatBytes(c.stats.netIO.tx) }}/s
+                </div>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </div>
+
+    <DockerManageModal v-model:show="showManageModal" :widget="props.widget" />
   </div>
 </template>
 
 <style scoped>
+.docker-widget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
 .custom-scrollbar::-webkit-scrollbar {
   width: 4px;
 }
@@ -1278,10 +1391,7 @@ const getStatusColor = (state: string) => {
   background: transparent;
 }
 .custom-scrollbar::-webkit-scrollbar-thumb {
-  background: #e5e7eb;
+  background: rgba(148, 163, 184, 0.35);
   border-radius: 2px;
-}
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #d1d5db;
 }
 </style>

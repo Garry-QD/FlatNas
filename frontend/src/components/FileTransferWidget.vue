@@ -772,6 +772,7 @@ const downloadItem = async (item?: TransferItem | null) => {
   }
 
   const wakeWin = isMobile.value ? window.open("about:blank", "_blank") : null;
+  if (wakeWin) wakeWin.opener = null;
 
   try {
     const tokenRes = await fetch("/api/transfer/download-token", {

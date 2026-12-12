@@ -59,30 +59,6 @@ const handleReset = () => {
   }
 };
 
-const handleBatchPublish = () => {
-  if (!group.value) return;
-
-  const updates: Partial<NavGroup> = { isPublic: true };
-  if (group.value.items) {
-    const newItems = group.value.items.map((item) => ({
-      ...item,
-      isPublic: true,
-    }));
-    updates.items = newItems;
-  }
-  updateGroup(updates);
-};
-
-const handleBatchUnpublish = () => {
-  if (!group.value || !group.value.items) return;
-
-  const newItems = group.value.items.map((item) => ({
-    ...item,
-    isPublic: false,
-  }));
-  updateGroup({ isPublic: false, items: newItems });
-};
-
 // --- Color Helper ---
 const currentBgColor = computed(
   () => group.value?.cardBgColor || store.appConfig.cardBgColor || "#ffffff",
@@ -174,30 +150,6 @@ const bgAlpha = computed({
             />
           </div>
 
-          <!-- Is Public Toggle -->
-          <div
-            class="flex items-center justify-between bg-gray-50 p-3 rounded-lg border border-gray-100"
-          >
-            <div class="flex flex-col">
-              <span class="text-xs font-bold text-gray-700">公开此分组（一次性执行）</span>
-              <span class="text-[10px] text-gray-400">允许未登录访客查看此分组内容</span>
-            </div>
-            <div class="flex gap-2">
-              <button
-                @click="handleBatchUnpublish"
-                class="px-3 py-1.5 bg-white border border-gray-200 text-gray-600 text-xs font-bold rounded-lg shadow-sm hover:bg-red-50 hover:text-red-600 hover:border-red-200 transition-colors"
-              >
-                不公开
-              </button>
-              <button
-                @click="handleBatchPublish"
-                class="px-3 py-1.5 bg-white border border-gray-200 text-gray-600 text-xs font-bold rounded-lg shadow-sm hover:bg-blue-50 hover:text-blue-600 hover:border-blue-200 transition-colors"
-              >
-                公开
-              </button>
-            </div>
-          </div>
-
           <!-- Auto Hide Title Toggle -->
           <div
             class="flex items-center justify-between bg-gray-50 p-3 rounded-lg border border-gray-100"
@@ -224,12 +176,12 @@ const bgAlpha = computed({
 
         <div class="border-t border-gray-100"></div>
 
-        <!-- Layout & Spacing -->
+        <!-- Layout -->
         <div>
           <h4 class="text-sm font-bold text-gray-800 mb-4 flex items-center gap-2">
-            <span>📐 布局与间距</span>
+            <span>📐 布局设置</span>
             <span
-              v-if="group.cardLayout || group.gridGap"
+              v-if="group.cardLayout"
               class="text-[10px] px-2 py-0.5 bg-blue-100 text-blue-600 rounded-full"
               >已自定义</span
             >
@@ -263,69 +215,6 @@ const bgAlpha = computed({
                   <span class="text-base">💳</span> 水平
                 </button>
               </div>
-            </div>
-
-            <!-- Grid Gap -->
-            <div>
-              <div class="flex justify-between mb-2">
-                <label class="text-xs font-bold text-gray-500">卡片间距</label>
-                <span class="text-xs font-mono text-blue-600 bg-blue-50 px-1.5 rounded"
-                  >{{ group.gridGap ?? store.appConfig.gridGap }}px</span
-                >
-              </div>
-              <input
-                type="range"
-                :value="group.gridGap ?? store.appConfig.gridGap"
-                @input="
-                  (e) => updateGroup({ gridGap: parseInt((e.target as HTMLInputElement).value) })
-                "
-                min="4"
-                max="32"
-                step="2"
-                class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-              />
-            </div>
-
-            <!-- Card Size -->
-            <div>
-              <div class="flex justify-between mb-2">
-                <label class="text-xs font-bold text-gray-500">卡片大小</label>
-                <span class="text-xs font-mono text-blue-600 bg-blue-50 px-1.5 rounded"
-                  >{{ group.cardSize ?? store.appConfig.cardSize ?? 120 }}px</span
-                >
-              </div>
-              <input
-                type="range"
-                :value="group.cardSize ?? store.appConfig.cardSize ?? 120"
-                @input="
-                  (e) => updateGroup({ cardSize: parseInt((e.target as HTMLInputElement).value) })
-                "
-                min="60"
-                max="216"
-                step="4"
-                class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-              />
-            </div>
-
-            <!-- Icon Size -->
-            <div>
-              <div class="flex justify-between mb-2">
-                <label class="text-xs font-bold text-gray-500">图标大小</label>
-                <span class="text-xs font-mono text-blue-600 bg-blue-50 px-1.5 rounded"
-                  >{{ group.iconSize ?? store.appConfig.iconSize ?? 48 }}px</span
-                >
-              </div>
-              <input
-                type="range"
-                :value="group.iconSize ?? store.appConfig.iconSize ?? 48"
-                @input="
-                  (e) => updateGroup({ iconSize: parseInt((e.target as HTMLInputElement).value) })
-                "
-                min="20"
-                max="100"
-                step="2"
-                class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-              />
             </div>
           </div>
         </div>

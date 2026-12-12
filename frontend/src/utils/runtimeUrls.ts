@@ -18,8 +18,8 @@ declare global {
   }
 }
 
-const APP_LOCAL_PREFIXES = ["/assets", "/icons", "/favicon.ico", "/default-wallpaper.svg", "/rain-texture.png"];
-const BACKEND_PREFIXES = ["/api", "/backgrounds", "/mobile_backgrounds", "/icon-cache", "/music", "/public", "/proxy", "/socket.io"];
+const APP_LOCAL_PREFIXES = ["/assets", "/favicon.ico", "/default-wallpaper.svg", "/rain-texture.png"];
+const BACKEND_PREFIXES = ["/api", "/backgrounds", "/mobile_backgrounds", "/icon-cache", "/music", "/public", "/proxy"];
 
 const isBlank = (value: unknown) => String(value ?? "").trim() === "";
 

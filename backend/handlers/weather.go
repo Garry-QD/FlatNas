@@ -11,13 +11,15 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
-	"sync"
+	"flatnasgo-backend/config"
+	"flatnasgo-backend/utils"
 
 	"github.com/gin-gonic/gin"
-	socketio "github.com/googollee/go-socket.io"
 )
 
 // WeatherPayload defines the structure for socket events
@@ -116,40 +118,6 @@ type AmapResponse struct {
 	} `json:"lives"`
 }
 
-func BindWeatherHandlers(server *socketio.Server) {
-	server.OnEvent("/", "weather:fetch", func(s socketio.Conn, msg WeatherPayload) {
-		payload := normalizeWeatherPayload(msg)
-		if strings.TrimSpace(payload.City) == "" {
-			s.Emit("weather:error", gin.H{"city": msg.City, "error": "city is required"})
-			return
-		}
-		cacheKey := buildWeatherCacheKey(payload)
-		var cached WeatherData
-		hasCache, isFresh, _, err := sharedWidgetCache.Get(widgetCacheKindWeather, cacheKey, &cached)
-		if err == nil && hasCache {
-			s.Emit("weather:data", gin.H{"city": payload.City, "data": cached})
-		}
-		if hasCache && isFresh {
-			return
-		}
-		if hasCache {
-			go refreshWeatherAsync(server, payload)
-			return
-		}
-		data, err := fetchWeatherFromSource(payload)
-		if err != nil {
-			_ = sharedWidgetCache.MarkStatus(widgetCacheKindWeather, cacheKey, "error")
-			s.Emit("weather:error", gin.H{"city": payload.City, "error": err.Error()})
-			return
-		}
-		if err := sharedWidgetCache.Set(widgetCacheKindWeather, cacheKey, data, weatherTTL(payload), "ok"); err != nil {
-			s.Emit("weather:error", gin.H{"city": payload.City, "error": err.Error()})
-			return
-		}
-		s.Emit("weather:data", gin.H{"city": payload.City, "data": data})
-	})
-}
-
 func WarmWeatherCache(payloads []WeatherPayload) {
 	for _, payload := range payloads {
 		normalized := normalizeWeatherPayload(payload)
@@ -165,6 +133,61 @@ func WarmWeatherCache(payloads []WeatherPayload) {
 	}
 }
 
+func resolveServerWeatherCredentials(c *gin.Context, widgetID string) (amapKey, qProjectID, qKeyID, qPrivateKey string) {
+	username := strings.TrimSpace(c.Query("user"))
+	if username == "" {
+		username = strings.TrimSpace(c.GetString("username"))
+	}
+	if username == "" {
+		username = "admin"
+	}
+	sysConfig := getCachedSystemConfig()
+	userFile := filepath.Join(config.UsersDir, username+".json")
+	if username == "admin" && sysConfig.AuthMode == "single" {
+		userFile = filepath.Join(config.DataDir, "data.json")
+	}
+	var userData map[string]interface{}
+	if err := utils.ReadJSON(userFile, &userData); err != nil {
+		if err := readDefaultData(&userData); err != nil {
+			return "", "", "", ""
+		}
+	}
+	if widgetID != "" {
+		isAuthenticated := strings.TrimSpace(c.GetString("username")) != ""
+		if widgets, ok := userData["widgets"].([]interface{}); ok {
+			for _, raw := range widgets {
+				wm, ok := raw.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				if id, _ := wm["id"].(string); id != widgetID {
+					continue
+				}
+				isPublic, _ := wm["isPublic"].(bool)
+				if !isAuthenticated && !isPublic {
+					break
+				}
+				if wData, ok := wm["data"].(map[string]interface{}); ok {
+					if wKey, _ := wData["apiKey"].(string); strings.TrimSpace(wKey) != "" {
+						amapKey = strings.TrimSpace(wKey)
+						break
+					}
+				}
+			}
+		}
+	}
+	if appCfg, ok := userData["appConfig"].(map[string]interface{}); ok {
+		if amapKey == "" {
+			amapKey, _ = appCfg["amapKey"].(string)
+			amapKey = strings.TrimSpace(amapKey)
+		}
+		qProjectID, _ = appCfg["qweatherProjectId"].(string)
+		qKeyID, _ = appCfg["qweatherKeyId"].(string)
+		qPrivateKey, _ = appCfg["qweatherPrivateKey"].(string)
+	}
+	return amapKey, strings.TrimSpace(qProjectID), strings.TrimSpace(qKeyID), strings.TrimSpace(qPrivateKey)
+}
+
 func GetWeather(c *gin.Context) {
 	city := c.Query("city")
 	source := c.Query("source")
@@ -172,6 +195,22 @@ func GetWeather(c *gin.Context) {
 	projectId := c.Query("projectId")
 	keyId := c.Query("keyId")
 	privateKey := c.Query("privateKey")
+
+	if (source == "amap" && key == "") || (source == "qweather" && (projectId == "" || keyId == "" || privateKey == "")) {
+		sAmapKey, sProjectID, sKeyID, sPrivateKey := resolveServerWeatherCredentials(c, "")
+		if key == "" {
+			key = sAmapKey
+		}
+		if projectId == "" {
+			projectId = sProjectID
+		}
+		if keyId == "" {
+			keyId = sKeyID
+		}
+		if privateKey == "" {
+			privateKey = sPrivateKey
+		}
+	}
 
 	if city == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "City is required"})
@@ -229,9 +268,13 @@ func GetWeather(c *gin.Context) {
 func GetAmapWeather(c *gin.Context) {
 	city := c.Query("city")
 	key := c.Query("key")
+	widgetID := strings.TrimSpace(c.Query("widgetId"))
 	extensions := c.Query("extensions")
 	if extensions == "" {
 		extensions = "base"
+	}
+	if key == "" {
+		key, _, _, _ = resolveServerWeatherCredentials(c, widgetID)
 	}
 	if city == "" || key == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "0", "info": "City and Key are required"})
@@ -302,8 +345,15 @@ func ProxyAmapIP(c *gin.Context) {
 }
 
 func proxyRequest(c *gin.Context, targetURL string) {
-	// Preserve query parameters
+	// Preserve query parameters and inject server-side Amap key if omitted
 	queryParams := c.Request.URL.Query()
+	widgetID := strings.TrimSpace(queryParams.Get("widgetId"))
+	queryParams.Del("widgetId")
+	if strings.TrimSpace(queryParams.Get("key")) == "" {
+		if fallbackKey, _, _, _ := resolveServerWeatherCredentials(c, widgetID); fallbackKey != "" {
+			queryParams.Set("key", fallbackKey)
+		}
+	}
 	u, _ := url.Parse(targetURL)
 	u.RawQuery = queryParams.Encode()
 
@@ -593,21 +643,6 @@ func refreshWeatherHTTP(p WeatherPayload) {
 		return
 	}
 	_ = sharedWidgetCache.Set(widgetCacheKindWeather, buildWeatherCacheKey(p), data, weatherTTL(p), "ok")
-}
-
-func refreshWeatherAsync(server *socketio.Server, p WeatherPayload) {
-	tag := "weather:" + buildWeatherCacheKey(p)
-	if !sharedWidgetCache.StartRefresh(tag) {
-		return
-	}
-	defer sharedWidgetCache.EndRefresh(tag)
-	data, err := fetchWeatherFromSource(p)
-	if err != nil {
-		_ = sharedWidgetCache.MarkStatus(widgetCacheKindWeather, buildWeatherCacheKey(p), "error")
-		return
-	}
-	_ = sharedWidgetCache.Set(widgetCacheKindWeather, buildWeatherCacheKey(p), data, weatherTTL(p), "ok")
-	server.BroadcastToNamespace("/", "weather:data", gin.H{"city": p.City, "data": data})
 }
 
 // fetchOpenMeteoWithGeoCache uses the persistent geocoding cache

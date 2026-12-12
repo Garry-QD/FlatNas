@@ -4,7 +4,7 @@ import Fuse from "fuse.js";
 
 export interface SmartIconCandidate {
   url: string;
-  source: "ali" | "favicon";
+  source: "ali" | "favicon" | "discover";
   label?: string;
 }
 
@@ -23,6 +23,27 @@ interface SmartIconMatchOptions {
   form: Ref<SmartIconFormState>;
   onSelect: (url: string) => void;
   notify?: (message: string) => void;
+  getHeaders?: () => Record<string, string>;
+}
+
+interface DiscoveredBackendIcon {
+  sourceUrl: string;
+  previewDataUrl?: string;
+  source?: string;
+  rel?: string;
+  sizes?: string;
+  mimeType?: string;
+  score?: number;
+}
+
+interface DiscoverIconsBackendResponse {
+  success?: boolean;
+  finalUrl?: string;
+  isPrivate?: boolean;
+  title?: string;
+  siteName?: string;
+  pageStatus?: number;
+  icons?: DiscoveredBackendIcon[];
 }
 
 const ALI_ICON_BASE_URLS = [
@@ -151,18 +172,33 @@ const isPrivateIpv4Host = (host: string): boolean => {
   if (parts[0] === 10 || parts[0] === 127) return true;
   if (parts[0] === 192 && parts[1] === 168) return true;
   if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+  if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
   if (parts[0] === 169 && parts[1] === 254) return true;
   return false;
 };
 
 const isLikelyLocalHost = (host: string): boolean => {
-  const normalizedHost = host.trim().toLowerCase();
+  const normalizedHost = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
   return (
     normalizedHost === "localhost" ||
     normalizedHost === "::1" ||
     normalizedHost.endsWith(".local") ||
+    normalizedHost.endsWith(".lan") ||
+    normalizedHost.endsWith(".internal") ||
+    normalizedHost.endsWith(".home.arpa") ||
     isPrivateIpv4Host(normalizedHost)
   );
+};
+
+export const isPrivateOrLanUrl = (input: string): boolean => {
+  try {
+    const normalized = normalizeUserUrl(input);
+    if (!normalized) return false;
+    const hostname = new URL(normalized).hostname;
+    return isLikelyLocalHost(hostname);
+  } catch {
+    return false;
+  }
 };
 
 export const normalizeUserUrl = (input: string): string => {
@@ -172,7 +208,12 @@ export const normalizeUserUrl = (input: string): string => {
     return raw;
   }
 
-  const host = raw.split("/")[0]?.trim() ?? "";
+  let host = raw.split("/")[0]?.trim() ?? "";
+  try {
+    host = new URL(`http://${raw}`).hostname;
+  } catch {
+    host = host.replace(/:\d+$/, "");
+  }
   const scheme = isLikelyLocalHost(host) ? "http://" : "https://";
   return `${scheme}${raw}`;
 };
@@ -393,11 +434,11 @@ const buildFaviconSourceList = (targetUrl: string): string[] => {
 
   const urlObj = new URL(normalizedTargetUrl);
   return [
+    `${urlObj.origin}/favicon.ico`,
     `https://www.favicon.vip/get.php?url=${encodeURIComponent(normalizedTargetUrl)}`,
     `https://icon.bqb.cool?url=${encodeURIComponent(normalizedTargetUrl)}`,
     `https://api.afmax.cn/so/ico/index.php?r=${encodeURIComponent(normalizedTargetUrl)}`,
     `https://api.quickso.cn/api/favicon/index.php?url=${encodeURIComponent(normalizedTargetUrl)}`,
-    `${urlObj.origin}/favicon.ico`,
   ];
 };
 
@@ -492,7 +533,7 @@ const resolveSearchTerms = (form: SmartIconFormState): string[] => {
   return terms;
 };
 
-export const useSmartIconMatch = ({ form, onSelect, notify }: SmartIconMatchOptions) => {
+export const useSmartIconMatch = ({ form, onSelect, notify, getHeaders }: SmartIconMatchOptions) => {
   const smartMatchCandidates = shallowRef<SmartIconCandidate[]>([]);
   const showSmartMatchModal = ref(false);
   const isSmartMatching = ref(false);
@@ -500,6 +541,13 @@ export const useSmartIconMatch = ({ form, onSelect, notify }: SmartIconMatchOpti
   const activeAbortController = shallowRef<AbortController | null>(null);
 
   const announce = notify ?? ((message: string) => window.alert(message));
+  const resolveHeaders = (): Record<string, string> => {
+    const custom = getHeaders ? getHeaders() : {};
+    return {
+      "Content-Type": "application/json",
+      ...custom,
+    };
+  };
 
   const cancelActiveRun = () => {
     activeRunId.value += 1;
@@ -550,9 +598,9 @@ export const useSmartIconMatch = ({ form, onSelect, notify }: SmartIconMatchOpti
 
       if (activeRunId.value !== runId) return false;
 
-      // Skip strict validation for ali sources (already from trusted icon library)
-      // Only validate favicon and manually entered icons
-      if (candidate.source !== "ali" && normalizedUrl.startsWith("http")) {
+      // Skip strict image dimension validation for ali & backend-verified discover sources
+      // (inline SVGs in data:image/svg+xml may report 0 naturalWidth without explicit dimensions).
+      if (candidate.source !== "ali" && candidate.source !== "discover" && normalizedUrl.startsWith("http")) {
         if (!(await validateIconCandidate(normalizedUrl))) {
           return false;
         }
@@ -560,27 +608,31 @@ export const useSmartIconMatch = ({ form, onSelect, notify }: SmartIconMatchOpti
 
       seen.add(normalizedUrl);
       allCandidates.push(normalizedCandidate);
+      allCandidates.sort((a, b) => b.score - a.score);
       publishCandidates();
       return true;
     };
 
-    const searchAliTask = async () => {
-      try {
-        const searchTerms = resolveSearchTerms(form.value);
-        if (searchTerms.length === 0) return;
+    const searchedTerms = new Set<string>();
 
+    const searchAliWithTerms = async (terms: string[], baseBonus = 0) => {
+      const freshTerms = terms.map((t) => t.trim()).filter((t) => t && !searchedTerms.has(t));
+      if (freshTerms.length === 0) return;
+      for (const term of freshTerms) searchedTerms.add(term);
+
+      try {
         const icons = await fetchAliIconsData(abortController.signal);
         if (!icons || activeRunId.value !== runId) return;
 
         const mergedMatches = new Map<string, RankedSmartIconCandidate>();
         const sourceOrderBonus = [18, 10, 4];
 
-        for (const [index, searchTerm] of searchTerms.entries()) {
+        for (const [index, searchTerm] of freshTerms.entries()) {
           const aliMatches = pickRankedAliIconMatches(icons, searchTerm);
           for (const candidate of aliMatches) {
             const boostedCandidate = {
               ...candidate,
-              score: candidate.score + (sourceOrderBonus[index] ?? 0),
+              score: candidate.score + (sourceOrderBonus[index] ?? 0) + baseBonus,
             };
 
             const existing = mergedMatches.get(boostedCandidate.url);
@@ -601,34 +653,112 @@ export const useSmartIconMatch = ({ form, onSelect, notify }: SmartIconMatchOpti
       }
     };
 
+    const searchAliTask = async () => {
+      const searchTerms = resolveSearchTerms(form.value);
+      await searchAliWithTerms(searchTerms);
+    };
+
+    const discoverBackendIcons = async (targetUrl: string): Promise<DiscoverIconsBackendResponse | null> => {
+      const normalized = normalizeUserUrl(targetUrl);
+      if (!normalized) return null;
+      try {
+        const res = await fetch("/api/discover-icons", {
+          method: "POST",
+          headers: resolveHeaders(),
+          body: JSON.stringify({ url: normalized }),
+          signal: abortController.signal,
+        });
+        if (!res.ok) return null;
+        const data = (await res.json().catch(() => null)) as DiscoverIconsBackendResponse | null;
+        return data && data.success ? data : null;
+      } catch (e) {
+        if (isAbortError(e)) return null;
+        console.warn("Discover icons request failed", e);
+        return null;
+      }
+    };
+
     const fetchFaviconTask = async () => {
       try {
-        const targetUrl = form.value.url?.trim() || form.value.lanUrl?.trim() || "";
+        const primaryUrl = form.value.url?.trim() || "";
+        const lanUrl = form.value.lanUrl?.trim() || "";
+        const targetUrl = primaryUrl || lanUrl;
+        if (!targetUrl) return;
+
+        let isPrivateTarget = isPrivateOrLanUrl(targetUrl);
+        const discovered = await discoverBackendIcons(targetUrl);
+        if (activeRunId.value !== runId) return;
+
+        if (discovered) {
+          if (discovered.isPrivate) {
+            isPrivateTarget = true;
+          }
+
+          // Feed page <title> / siteName into AliIcons matching as extra keywords
+          const discoveredTerms = [discovered.siteName, discovered.title].filter(
+            (v): v is string => typeof v === "string" && v.trim().length > 0,
+          );
+          if (discoveredTerms.length > 0) {
+            await searchAliWithTerms(discoveredTerms, -2);
+          }
+
+          if (Array.isArray(discovered.icons)) {
+            for (const icon of discovered.icons) {
+              if (activeRunId.value !== runId) break;
+              const previewOrUrl = (icon.previewDataUrl || (!isPrivateTarget ? icon.sourceUrl : "") || "").trim();
+              if (!previewOrUrl) continue;
+              await addCandidate({
+                url: previewOrUrl,
+                source: "discover",
+                label: icon.rel || icon.source || "网页图标",
+                score: Math.max(120, Math.min(200, icon.score ?? 140)),
+              });
+            }
+          }
+        }
+
+        // If primary URL was LAN/private or produced nothing and lanUrl differs, also discover lanUrl
+        if (!discovered?.icons?.length && lanUrl && lanUrl !== targetUrl) {
+          const lanDiscovered = await discoverBackendIcons(lanUrl);
+          if (lanDiscovered?.icons?.length) {
+            for (const icon of lanDiscovered.icons) {
+              if (activeRunId.value !== runId) break;
+              const previewOrUrl = (icon.previewDataUrl || "").trim();
+              if (!previewOrUrl) continue;
+              await addCandidate({
+                url: previewOrUrl,
+                source: "discover",
+                label: icon.rel || icon.source || "内网图标",
+                score: Math.max(120, Math.min(200, icon.score ?? 140)),
+              });
+            }
+          }
+        }
+
+        // Private/LAN targets MUST skip public third-party favicon APIs (unreachable & placeholder trap)
+        if (isPrivateTarget) {
+          return;
+        }
+
         const faviconSources = buildFaviconSourceList(targetUrl);
         for (const src of faviconSources) {
           if (activeRunId.value !== runId) break;
 
           const base64 = await fetchBase64Icon(src, abortController.signal);
-          if (
-            base64 &&
-            (await addCandidate({
+          if (base64) {
+            await addCandidate({
               url: base64,
               source: "favicon",
               score: scoreFaviconCandidate(src, targetUrl),
-            }))
-          ) {
-            break;
+            });
+            continue;
           }
 
-          if (
-            await addCandidate({
-              url: src,
-              source: "favicon",
-              score: scoreFaviconCandidate(src, targetUrl),
-            })
-          ) {
-            break;
-          }
+          await addCandidate({
+            url: src,
+            source: "favicon",
+            score: scoreFaviconCandidate(src, targetUrl),
+          });
         }
       } catch (e) {
         if (isAbortError(e)) return;

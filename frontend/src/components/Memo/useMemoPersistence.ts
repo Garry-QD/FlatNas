@@ -12,6 +12,7 @@ interface MemoData {
   simple?: string; // Plain text
   mode: 'simple' | 'rich';
   updatedAt: number;
+  serverTs?: number;
   checksum: string;
 }
 
@@ -68,7 +69,8 @@ const lastVersionChecksum = new Map<string | number, string>();
 export function useMemoPersistence(
   widgetId: string | number,
   localData: Ref<string>,
-  mode: Ref<'simple' | 'rich'>
+  mode: Ref<'simple' | 'rich'>,
+  serverTs?: Ref<number>,
 ) {
   const status = ref<'idle' | 'saving' | 'success' | 'error'>('idle');
   const progress = ref(0);
@@ -87,6 +89,7 @@ export function useMemoPersistence(
         content,
         mode: mode.value,
         updatedAt: Date.now(),
+        serverTs: serverTs?.value ?? 0,
         checksum
       };
 
@@ -120,7 +123,7 @@ export function useMemoPersistence(
     }
   };
 
-  const loadFromIndexedDB = async () => {
+  const loadFromIndexedDB = async (): Promise<MemoData | null> => {
     try {
       const db = await getDB();
       const data = await db.get(STORE_NAME, widgetId);
@@ -130,9 +133,14 @@ export function useMemoPersistence(
         if (currentChecksum === data.checksum) {
           localData.value = data.content;
           mode.value = data.mode;
+          if (serverTs && typeof data.serverTs === 'number' && data.serverTs > serverTs.value) {
+            serverTs.value = data.serverTs;
+          }
           lastVersionChecksum.set(widgetId, data.checksum);
+          return data as MemoData;
         } else {
           reportError(new Error('Data corruption detected on load'), 'MemoPersistenceLoad');
+          return null;
         }
       } else {
         // Fallback migration: import legacy LocalStorage cache if present
@@ -150,16 +158,20 @@ export function useMemoPersistence(
             content: legacyValue,
             mode: importMode,
             updatedAt: Date.now(),
+            serverTs: serverTs?.value ?? 0,
             checksum,
           };
           await db.put(STORE_NAME, imported);
           lastVersionChecksum.set(widgetId, checksum);
           // Clean up legacy key to avoid confusion
           try { localStorage.removeItem(legacyKey); } catch {}
+          return imported;
         }
       }
+      return null;
     } catch (e) {
       reportError(e, 'MemoPersistenceLoad');
+      return null;
     }
   };
 

@@ -1,4 +1,6 @@
-import type { WidgetConfig } from "@/types";
+import type { AppConfig, NavGroup, NavItem, WidgetConfig } from "@/types";
+
+export const FREE_CANVAS_GROUP_ID = "__canvas__";
 
 export interface GridLayoutItem extends WidgetConfig {
   i: string;
@@ -8,105 +10,308 @@ export interface GridLayoutItem extends WidgetConfig {
   h: number;
 }
 
-export function generateLayout(widgets: WidgetConfig[], colNum: number): GridLayoutItem[] {
-  const layout: GridLayoutItem[] = [];
-  const matrix: boolean[][] = []; // true if occupied
-  const step = 0.5;
-  const scale = 2;
-  const normalize = (value: number) => Math.round(value * scale) / scale;
-  const toScaled = (value: number) => Math.round(value * scale);
+export interface CanvasGridItem {
+  i: string;
+  kind: "widget" | "card";
+  entityId: string;
+  sectionId: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  widget?: WidgetConfig;
+  card?: NavItem;
+  group?: NavGroup;
+}
 
-  function isOccupied(x: number, y: number, w: number, h: number) {
+const DEFAULT_SCALE = 2;
+
+export const normalizeGridUnit = (value: number, scale = DEFAULT_SCALE) =>
+  Math.round(value * scale) / scale;
+
+export function getCardGridKey(cardId: string) {
+  return `card:${cardId}`;
+}
+
+export function getWidgetGridKey(widgetId: string) {
+  return `widget:${widgetId}`;
+}
+
+export function getDefaultCardGridSize(
+  group: NavGroup | undefined,
+  appConfig: Partial<AppConfig> | undefined,
+  colNum: number,
+  deviceKey: "desktop" | "tablet" | "mobile",
+): { w: number; h: number } {
+  const layoutMode = group?.cardLayout || appConfig?.cardLayout || "vertical";
+  if (deviceKey === "mobile" || layoutMode === "horizontal") {
+    return { w: Math.min(colNum, 1), h: 1 };
+  }
+  return { w: Math.min(colNum, 0.5), h: 1 };
+}
+
+/**
+ * Resolve collisions without vertically compacting blank spaces above items.
+ * Preserves user-chosen (x, y) coordinates in empty canvas areas.
+ */
+export function resolveLayoutCollisions<
+  T extends { i: string; x: number; y: number; w: number; h: number },
+>(layout: T[], gridScale = DEFAULT_SCALE): T[] {
+  const step = 1 / gridScale;
+  const collides = (a: T, b: T) =>
+    a.i !== b.i &&
+    a.x < b.x + b.w &&
+    a.x + a.w > b.x &&
+    a.y < b.y + b.h &&
+    a.y + a.h > b.y;
+
+  const canPlace = (item: T, placed: T[]) => !placed.some((p) => collides(item, p));
+
+  const sorted = [...layout].sort((a, b) => (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0));
+  const placed: T[] = [];
+  const resolved: T[] = [];
+
+  for (const item of sorted) {
+    let y = Math.max(0, normalizeGridUnit(item.y || 0, gridScale));
+    let next = { ...item, y };
+    let guard = 0;
+    while (!canPlace(next, placed) && guard++ < 10000) {
+      y = normalizeGridUnit(y + step, gridScale);
+      next = { ...next, y };
+    }
+    placed.push(next);
+    resolved.push(next);
+  }
+
+  const byId = new Map(resolved.map((it) => [it.i, it] as const));
+  return layout.map((it) => byId.get(it.i) || it);
+}
+
+/**
+ * Compact items vertically with 0.5-grid precision.
+ */
+export function compactVerticalLayout<
+  T extends { i: string; x: number; y: number; w: number; h: number },
+>(layout: T[], gridScale = DEFAULT_SCALE): T[] {
+  const step = 1 / gridScale;
+  const collides = (a: T, b: T) =>
+    a.i !== b.i &&
+    a.x < b.x + b.w &&
+    a.x + a.w > b.x &&
+    a.y < b.y + b.h &&
+    a.y + a.h > b.y;
+
+  const canPlace = (item: T, placed: T[]) => !placed.some((p) => collides(item, p));
+
+  const sorted = [...layout].sort((a, b) => (a.y || 0) - (b.y || 0) || (a.x || 0) - (b.x || 0));
+  const placed: T[] = [];
+  const compacted: T[] = [];
+
+  for (const item of sorted) {
+    const originalY = Math.max(0, normalizeGridUnit(item.y || 0, gridScale));
+    let next = { ...item, y: originalY };
+
+    let found = false;
+    for (let y = 0; y < originalY; y = normalizeGridUnit(y + step, gridScale)) {
+      const candidate = { ...next, y };
+      if (canPlace(candidate, placed)) {
+        next = candidate;
+        found = true;
+        break;
+      }
+    }
+
+    if (!found) {
+      let y = originalY;
+      while (true) {
+        const candidate = { ...next, y };
+        if (canPlace(candidate, placed)) {
+          next = candidate;
+          break;
+        }
+        y = normalizeGridUnit(y + step, gridScale);
+        if (y > 10000) {
+          const maxBottom = placed.reduce((acc, item) => Math.max(acc, item.y + item.h), 0);
+          next = { ...next, y: normalizeGridUnit(maxBottom, gridScale) };
+          break;
+        }
+      }
+    }
+
+    placed.push(next);
+    compacted.push(next);
+  }
+
+  const byId = new Map(compacted.map((it) => [it.i, it] as const));
+  return layout.map((it) => byId.get(it.i) || it);
+}
+
+/**
+ * Generic 0.5-step grid layout generator for mixed widgets and cards in a section.
+ */
+export function generateSectionLayout(
+  items: Array<
+    Omit<CanvasGridItem, "x" | "y" | "w" | "h"> & {
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+    }
+  >,
+  colNum: number,
+  gridScale = DEFAULT_SCALE,
+): CanvasGridItem[] {
+  const layout: CanvasGridItem[] = [];
+  const matrix: boolean[][] = [];
+  const step = 1 / gridScale;
+  const normalize = (value: number) => normalizeGridUnit(value, gridScale);
+  const toScaled = (value: number) => Math.round(value * gridScale);
+
+  const isOccupied = (x: number, y: number, w: number, h: number) => {
     const sx = toScaled(x);
     const sy = toScaled(y);
-    const sw = toScaled(w);
-    const sh = toScaled(h);
+    const sw = Math.max(1, toScaled(w));
+    const sh = Math.max(1, toScaled(h));
     for (let i = sx; i < sx + sw; i++) {
       for (let j = sy; j < sy + sh; j++) {
         if (matrix[j]?.[i]) return true;
       }
     }
     return false;
-  }
+  };
 
-  function occupy(x: number, y: number, w: number, h: number) {
+  const occupy = (x: number, y: number, w: number, h: number) => {
     const sx = toScaled(x);
     const sy = toScaled(y);
-    const sw = toScaled(w);
-    const sh = toScaled(h);
+    const sw = Math.max(1, toScaled(w));
+    const sh = Math.max(1, toScaled(h));
     for (let i = sx; i < sx + sw; i++) {
       for (let j = sy; j < sy + sh; j++) {
         if (!matrix[j]) matrix[j] = [];
-        const row = matrix[j];
-        if (row) row[i] = true;
+        matrix[j]![i] = true;
       }
+    }
+  };
+
+  const safeColNum = Math.max(step, normalize(colNum));
+  const positioned: typeof items = [];
+  const unpositioned: typeof items = [];
+
+  for (const item of items) {
+    const width = Math.min(safeColNum, Math.max(step, normalize(item.w ?? 1)));
+    const x = item.x !== undefined ? normalize(item.x) : undefined;
+    const y = item.y !== undefined ? normalize(item.y) : undefined;
+    if (x !== undefined && y !== undefined && x >= 0 && y >= 0 && x + width <= safeColNum + 1e-6) {
+      positioned.push(item);
+    } else {
+      unpositioned.push(item);
     }
   }
 
-  // 分离已有位置和无位置的组件
-  // 优先处理已有位置的组件，避免被新组件抢占位置导致重叠
-  const positioned: WidgetConfig[] = [];
-  const unpositioned: WidgetConfig[] = [];
+  for (const item of positioned) {
+    const width = Math.min(safeColNum, Math.max(step, normalize(item.w ?? 1)));
+    const height = Math.max(step, normalize(item.h ?? 1));
+    const x = normalize(item.x ?? 0);
+    const y = normalize(item.y ?? 0);
 
-  widgets.forEach((w) => {
-    const width = normalize(w.w ?? w.colSpan ?? 1);
-    const x = w.x !== undefined ? normalize(w.x) : undefined;
-    const y = w.y !== undefined ? normalize(w.y) : undefined;
-    // 只有当位置存在且在当前列数范围内时，才保留原位置
-    // 否则视为无位置，重新排布（例如从宽屏切换到窄屏时）
-    if (x !== undefined && y !== undefined && x + width <= colNum) {
-      positioned.push(w);
-    } else {
-      unpositioned.push(w);
-    }
-  });
-
-  // 1. 先放置已有位置的组件
-  positioned.forEach((w) => {
-    const width = normalize(w.w ?? w.colSpan ?? 1);
-    const height = normalize(w.h ?? w.rowSpan ?? 1);
-    const x = normalize(w.x ?? 0);
-    const y = normalize(w.y ?? 0);
-
-    // 如果位置已经被占用了（说明有组件重叠），
-    // 或者虽然之前检查了宽度，但为了双重保险（例如 occupy 逻辑可能有变），
-    // 这里再次检查占用情况。
-    // 如果重叠，则降级为 unpositioned，由后续逻辑自动寻找空位。
     if (isOccupied(x, y, width, height)) {
-      unpositioned.push(w);
-      return;
+      unpositioned.push(item);
+      continue;
     }
 
     occupy(x, y, width, height);
-    layout.push({ ...w, i: w.id, w: width, h: height, x, y });
-  });
+    layout.push({ ...item, w: width, h: height, x, y });
+  }
 
-  // 2. 再放置无位置（或位置失效、或因重叠被挤出）的组件
-  unpositioned.forEach((w) => {
-    let width = normalize(w.w ?? w.colSpan ?? 1);
-    const height = normalize(w.h ?? w.rowSpan ?? 1);
+  for (const item of unpositioned) {
+    const width = Math.min(safeColNum, Math.max(step, normalize(item.w ?? 1)));
+    const height = Math.max(step, normalize(item.h ?? 1));
 
-    // Safety check: if width is greater than colNum, clamp it to colNum
-    // This prevents infinite loop in the while(true) block below
-    if (width > colNum) width = colNum;
-
-    // Find first spot
     let x = 0;
     let y = 0;
-    while (true) {
-      if (x + width > colNum) {
+    let guard = 0;
+    let inserted = false;
+    while (guard++ < 50000) {
+      if (x + width > safeColNum + 1e-6) {
         x = 0;
         y = normalize(y + step);
         continue;
       }
       if (!isOccupied(x, y, width, height)) {
         occupy(x, y, width, height);
-        layout.push({ ...w, i: w.id, x, y, w: width, h: height });
+        layout.push({ ...item, x, y, w: width, h: height });
+        inserted = true;
         break;
       }
       x = normalize(x + step);
     }
-  });
+    if (!inserted) {
+      const maxBottom = layout.reduce((acc, placed) => Math.max(acc, placed.y + placed.h), 0);
+      const fallbackY = normalize(maxBottom);
+      occupy(0, fallbackY, width, height);
+      layout.push({ ...item, x: 0, y: fallbackY, w: width, h: height });
+    }
+  }
 
   return layout;
+}
+
+/**
+ * Legacy helper preserved for backward compatibility.
+ */
+export function generateLayout(widgets: WidgetConfig[], colNum: number): GridLayoutItem[] {
+  const mapped = generateSectionLayout(
+    widgets.map((w) => ({
+      i: w.id,
+      kind: "widget",
+      entityId: w.id,
+      sectionId: w.groupId || FREE_CANVAS_GROUP_ID,
+      x: w.x,
+      y: w.y,
+      w: w.w ?? w.colSpan ?? 1,
+      h: w.h ?? w.rowSpan ?? 1,
+      widget: w,
+    })),
+    colNum,
+  );
+  return mapped.map((item) => ({
+    ...(item.widget as WidgetConfig),
+    i: item.i,
+    x: item.x,
+    y: item.y,
+    w: item.w,
+    h: item.h,
+  }));
+}
+
+/**
+ * Convert pointer client coordinates inside a target section grid into snapped grid (x, y).
+ */
+export function calcGridDropCoords(
+  clientX: number,
+  clientY: number,
+  containerRect: { left: number; top: number; width: number },
+  colNum: number,
+  rowHeight: number,
+  margin: [number, number],
+  itemW: number,
+  gridScale = DEFAULT_SCALE,
+): { x: number; y: number } {
+  const step = 1 / gridScale;
+  const safeWidth = Math.max(1, containerRect.width);
+  const scaledCols = Math.max(1, Math.round(colNum * gridScale));
+  const colWidth = (safeWidth - margin[0] * (scaledCols + 1)) / scaledCols;
+  const unitSpanMargin = Math.max(0, gridScale - 1) * margin[1];
+  const scaledRowH = Math.max(1, (rowHeight - unitSpanMargin) / gridScale);
+
+  const relX = Math.max(0, clientX - containerRect.left);
+  const relY = Math.max(0, clientY - containerRect.top);
+
+  const rawScaledX = Math.round((relX - margin[0]) / Math.max(1, colWidth + margin[0]));
+  const rawScaledY = Math.round((relY - margin[1]) / Math.max(1, scaledRowH + margin[1]));
+
+  const maxX = Math.max(0, normalizeGridUnit(colNum - itemW, gridScale));
+  const x = Math.min(maxX, Math.max(0, normalizeGridUnit(rawScaledX * step, gridScale)));
+  const y = Math.max(0, normalizeGridUnit(rawScaledY * step, gridScale));
+  return { x, y };
 }

@@ -203,12 +203,10 @@ const init = async () => {
 
   const effectiveKey = props.widget.data.apiKey || store.appConfig.amapKey;
 
-  if (effectiveKey) {
+  if (effectiveKey || !store.isLogged) {
     await fetchWeather();
-  } else if (store.isLogged) {
-    isConfiguring.value = true;
   } else {
-    errorMsg.value = "请登录配置天气组件";
+    isConfiguring.value = true;
   }
 
   // Init selectors
@@ -218,9 +216,9 @@ const init = async () => {
 const fetchWeather = async () => {
   const localKey = props.widget.data?.apiKey;
   const globalKey = store.appConfig.amapKey;
-  const apiKey = localKey || globalKey;
+  const apiKey = localKey || globalKey || "";
 
-  if (!apiKey) {
+  if (!apiKey && store.isLogged) {
     errorMsg.value = "请配置 API Key";
     return;
   }
@@ -229,11 +227,14 @@ const fetchWeather = async () => {
 
   loading.value = true;
   errorMsg.value = "";
+  const authParams = apiKey
+    ? `key=${encodeURIComponent(apiKey)}`
+    : `widgetId=${encodeURIComponent(props.widget.id)}`;
 
   try {
     // If city is empty, try IP location
     if (!city) {
-      const ipRes = await fetch(`/api/amap/ip?key=${apiKey}`);
+      const ipRes = await fetch(`/api/amap/ip?${authParams}`);
       const ipData = await ipRes.json();
       if (ipData.status === "1" && ipData.adcode) {
         city = ipData.adcode;
@@ -245,8 +246,8 @@ const fetchWeather = async () => {
 
     // Fetch Forecast and Live weather in parallel
     const [forecastRes, liveRes] = await Promise.all([
-      fetch(`/api/amap/weather?city=${city}&key=${apiKey}&extensions=all`),
-      fetch(`/api/amap/weather?city=${city}&key=${apiKey}&extensions=base`),
+      fetch(`/api/amap/weather?city=${encodeURIComponent(city)}&${authParams}&extensions=all`),
+      fetch(`/api/amap/weather?city=${encodeURIComponent(city)}&${authParams}&extensions=base`),
     ]);
 
     const forecastData = await forecastRes.json();

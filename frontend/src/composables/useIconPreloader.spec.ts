@@ -466,5 +466,88 @@ describe("useIconPreloader", () => {
       expect(state.value.succeeded).toBe(15);
       expect(state.value.failed).toBe(0);
     });
+
+    it("携带鉴权头、未登录跳过、失败 URL 不重复重试，且支持新增卡片与书签组件回写", async () => {
+      let logged = false;
+      const requestedBodies: string[] = [];
+      global.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = (init?.headers as Record<string, string>) || {};
+        expect(headers.Authorization).toBe("Bearer token-123");
+        const body = JSON.parse((init?.body as string) || "{}") as { url?: string };
+        requestedBodies.push(body.url || "");
+        if (body.url?.includes("dead.example.com")) {
+          return {
+            ok: false,
+            status: 403,
+            json: async () => ({ success: false, error: { message: "Forbidden" } }),
+          } as Response;
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            path: `/icon-cache/${(body.url || "").includes("bm") ? "bm" : "card"}.webp`,
+          }),
+        } as Response;
+      });
+
+      const { preloadIcons, applyCachedIcons, failedUrls } = useIconPreloader({
+        isLogged: () => logged,
+        getHeaders: () => ({ Authorization: "Bearer token-123" }),
+      });
+
+      const items: NavItem[] = [
+        { id: "c1", title: "Dead", url: "https://dead.example.com", icon: "https://dead.example.com/a.png", isPublic: true },
+      ];
+      const widgets = [
+        {
+          id: "w-bm",
+          type: "bookmarks",
+          enable: true,
+          isPublic: true,
+          data: [
+            {
+              title: "Group",
+              children: [{ title: "BM", url: "https://bm.example.com", icon: "https://bm.example.com/bm.png" }],
+            },
+          ],
+        },
+      ];
+
+      // 1. 未登录不发请求
+      await preloadIcons(items, widgets);
+      expect(requestedBodies).toHaveLength(0);
+
+      // 2. 登录后首次执行：dead 失败只尝试 1 次（403 不重试）并记入 failedUrls，bm 成功
+      logged = true;
+      await preloadIcons(items, widgets);
+      expect(requestedBodies).toEqual([
+        "https://dead.example.com/a.png",
+        "https://bm.example.com/bm.png",
+      ]);
+      expect(failedUrls.has("https://dead.example.com/a.png")).toBe(true);
+
+      const replaced = applyCachedIcons(items, widgets);
+      expect(replaced).toBe(1);
+      expect(widgets[0]!.data[0]!.children[0]!.icon).toBe("/icon-cache/bm.webp");
+
+      // 3. 新增卡片后再次调用：dead 不重试，仅拉取新增卡片图标
+      items.push({
+        id: "c2",
+        title: "New",
+        url: "https://new.example.com",
+        icon: "https://new.example.com/n.png",
+        isPublic: true,
+      });
+      await preloadIcons(items, widgets);
+      expect(requestedBodies).toEqual([
+        "https://dead.example.com/a.png",
+        "https://bm.example.com/bm.png",
+        "https://new.example.com/n.png",
+      ]);
+      const replaced2 = applyCachedIcons(items, widgets);
+      expect(replaced2).toBe(1);
+      expect(items[1]!.icon).toBe("/icon-cache/card.webp");
+    });
   });
 });

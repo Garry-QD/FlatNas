@@ -18,11 +18,6 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
-	socketio "github.com/googollee/go-socket.io"
-	"github.com/googollee/go-socket.io/engineio"
-	"github.com/googollee/go-socket.io/engineio/transport"
-	"github.com/googollee/go-socket.io/engineio/transport/polling"
-	"github.com/googollee/go-socket.io/engineio/transport/websocket"
 )
 
 func init() {
@@ -40,12 +35,11 @@ func init() {
 
 func staticCacheControlForPath(reqPath string) string {
 	switch {
-	case strings.HasPrefix(reqPath, "/assets/"):
+	case strings.HasPrefix(reqPath, "/assets/"),
+		strings.HasPrefix(reqPath, "/icon-cache/"):
 		return "public, max-age=31536000, immutable"
-	case strings.HasPrefix(reqPath, "/icons/"),
-		strings.HasPrefix(reqPath, "/backgrounds/"),
+	case strings.HasPrefix(reqPath, "/backgrounds/"),
 		strings.HasPrefix(reqPath, "/mobile_backgrounds/"),
-		strings.HasPrefix(reqPath, "/icon-cache/"),
 		strings.HasPrefix(reqPath, "/public/"),
 		reqPath == "/favicon.ico":
 		return "public, max-age=604800, stale-while-revalidate=86400"
@@ -98,7 +92,6 @@ func trimBasePath(basePath, reqPath string) string {
 	return reqPath
 }
 
-
 func main() {
 	fmt.Println("Backend process started")
 	gin.SetMode(gin.ReleaseMode)
@@ -123,7 +116,6 @@ func main() {
 
 	basePath := normalizeBasePath(os.Getenv("BASE_PATH"))
 	wsPath := mountPath(basePath, "/ws")
-	socketIOPath := mountPath(basePath, "/socket.io")
 	apiPath := mountPath(basePath, "/api")
 	proxyPath := mountPath(basePath, "/proxy")
 
@@ -171,66 +163,10 @@ func main() {
 		MaxAge:           12 * time.Hour,
 	}))
 
-	// Socket.IO
-	server := socketio.NewServer(&engineio.Options{
-		Transports: []transport.Transport{
-			&polling.Transport{
-				CheckOrigin: func(r *http.Request) bool {
-					return allowOriginFunc(r.Header.Get("Origin"))
-				},
-			},
-			&websocket.Transport{
-				CheckOrigin: func(r *http.Request) bool {
-					return allowOriginFunc(r.Header.Get("Origin"))
-				},
-			},
-		},
-	})
-	server.OnConnect("/", func(s socketio.Conn) error {
-		s.SetContext("")
-		u := s.URL()
-		token := strings.TrimSpace(u.Query().Get("token"))
-		if token == "" {
-			token = strings.TrimSpace(s.RemoteHeader().Get("Authorization"))
-		}
-		if token != "" {
-			handlers.AuthorizeSocketConn(s, token)
-		}
-		return nil
-	})
-	server.OnDisconnect("/", func(s socketio.Conn, reason string) {
-	})
-	server.OnEvent("/", "join", func(s socketio.Conn, room string) {
-		room = strings.TrimSpace(room)
-		if room == "" {
-			return
-		}
-		if strings.HasPrefix(room, "user:") {
-			username, _ := s.Context().(string)
-			if handlers.SocketUserRoom(username) != room {
-				return
-			}
-		}
-		s.Join(room)
-	})
-	handlers.BindHotHandlers(server)
-	handlers.BindWeatherHandlers(server)
-	handlers.BindRssHandlers(server) // Added RSS handlers
-	handlers.BindMemoHandlers(server)
-	handlers.BindTodoHandlers(server)
-	handlers.BindNetworkHandlers(server)
-	handlers.SetSocketServer(server)
-	go server.Serve()
-	defer server.Close()
-
-	r.GET(socketIOPath+"/*any", gin.WrapH(server))
-	r.POST(socketIOPath+"/*any", gin.WrapH(server))
-
-	// WebSocket (原生) - 与 Socket.IO 并行运行，逐步迁移
-	// Static Files
+	// 静态资源缓存策略
 	r.Use(func(c *gin.Context) {
 		reqPath := trimBasePath(basePath, c.Request.URL.Path)
-		if strings.HasPrefix(reqPath, "/api") || strings.HasPrefix(reqPath, "/socket.io") || strings.HasPrefix(reqPath, "/ws") || reqPath == "/proxy" {
+		if strings.HasPrefix(reqPath, "/api") || strings.HasPrefix(reqPath, "/ws") || reqPath == "/proxy" {
 			c.Next()
 			return
 		}
@@ -240,7 +176,6 @@ func main() {
 		c.Next()
 	})
 	r.Static(mountPath(basePath, "/assets"), filepath.Join(config.PublicDir, "assets"))
-	r.Static(mountPath(basePath, "/icons"), filepath.Join(config.PublicDir, "icons"))
 	// index.html 禁止强缓存，避免部署新版本后浏览器仍用旧页面引用已不存在的 chunk（如 LoginModal-xxx.js）导致白屏/加载失败
 	indexPath := filepath.Join(config.PublicDir, "index.html")
 	r.GET(mountPath(basePath, "/"), func(c *gin.Context) {
@@ -262,7 +197,7 @@ func main() {
 	// Middleware to serve static files from config.PublicDir if they exist
 	r.Use(func(c *gin.Context) {
 		reqPath := trimBasePath(basePath, c.Request.URL.Path)
-		if strings.HasPrefix(reqPath, "/api") || strings.HasPrefix(reqPath, "/socket.io") || strings.HasPrefix(reqPath, "/ws") {
+		if strings.HasPrefix(reqPath, "/api") || strings.HasPrefix(reqPath, "/ws") {
 			c.Next()
 			return
 		}
@@ -297,7 +232,7 @@ func main() {
 				return
 			}
 		}
-		if !strings.HasPrefix(reqPath, "/api") && !strings.HasPrefix(reqPath, "/socket.io") && !strings.HasPrefix(reqPath, "/ws") {
+		if !strings.HasPrefix(reqPath, "/api") && !strings.HasPrefix(reqPath, "/ws") {
 			c.Header("Cache-Control", "no-cache, no-store, must-revalidate")
 			c.File(filepath.Join(config.PublicDir, "index.html"))
 			return
@@ -312,6 +247,7 @@ func main() {
 		api.POST("/register", handlers.Register)
 		api.GET("/data", middleware.OptionalAuthMiddleware(), handlers.GetData)
 		api.GET("/version", middleware.OptionalAuthMiddleware(), handlers.GetVersion)
+		api.GET("/sync/manifest", middleware.OptionalAuthMiddleware(), handlers.GetSyncManifest)
 		api.GET("/system-config", handlers.GetSystemConfig)
 		api.GET("/ip", handlers.GetIP) // Added GetIP
 		api.GET("/hot", handlers.GetHot)
@@ -328,7 +264,6 @@ func main() {
 		// Icon Routes
 		api.GET("/ali-icons", handlers.GetAliIcons)
 		api.GET("/get-icon-base64", handlers.GetIconBase64)
-		api.POST("/icon-cache", handlers.CacheIcon)
 
 		// Amap Proxy Routes
 		api.GET("/amap/weather", handlers.GetAmapWeather)
@@ -354,9 +289,14 @@ func main() {
 			authorized.POST("/admin/license", handlers.UploadLicense)
 
 			authorized.POST("/save", handlers.SaveData) // Added SaveData
+			authorized.POST("/change-password", handlers.ChangePassword)
 			authorized.PUT("/memo/:id", handlers.SaveMemo)
-			authorized.PUT("/widgets/:id", handlers.SaveSingleWidget)      // Phase 3: Fine-grained widget save
-			authorized.POST("/widgets/batch", handlers.GetWidgetsBatch)    // Delta Push: batch widget query
+			authorized.PUT("/widgets/:id", handlers.SaveSingleWidget)   // Phase 3: Fine-grained widget save
+			authorized.POST("/widgets/batch", handlers.GetWidgetsBatch) // Delta Push: batch widget query
+			authorized.GET("/widgets/:id/lease", handlers.GetWidgetLease)
+			authorized.POST("/widgets/:id/lease/claim", handlers.ClaimWidgetLease)
+			authorized.POST("/widgets/:id/lease/renew", handlers.RenewWidgetLease)
+			authorized.POST("/widgets/:id/lease/release", handlers.ReleaseWidgetLease)
 			authorized.POST("/system-config", handlers.UpdateSystemConfig) // Added SystemConfig Update
 			authorized.POST("/data/import", handlers.ImportData)           // Added ImportData
 			authorized.POST("/default/save", handlers.SaveDefault)
@@ -366,9 +306,21 @@ func main() {
 			authorized.GET("/docker/info", handlers.GetDockerInfo)
 			authorized.GET("/docker/export-logs", handlers.ExportDockerLogs)
 			authorized.GET("/docker/container/:id/inspect-lite", handlers.ContainerInspectLite)
+			authorized.GET("/docker/container/:id/inspect", handlers.GetContainerInspect)
+			authorized.GET("/docker/container/:id/logs", handlers.GetContainerLogs)
+			authorized.POST("/docker/container/by-name", handlers.GetContainerByName)
 			authorized.POST("/docker/check-updates", handlers.TriggerUpdateCheck)
 			authorized.POST("/docker/container/:id/:action", handlers.ContainerAction)
+			authorized.GET("/docker/images", handlers.ListDockerImages)
+			authorized.DELETE("/docker/images/:id", handlers.RemoveDockerImage)
+			authorized.POST("/docker/images/prune", handlers.PruneDockerImages)
+			authorized.GET("/docker/networks", handlers.ListDockerNetworks)
+			authorized.POST("/network/scan-ports", handlers.ScanPorts)
+			authorized.POST("/network/lucky-webservices", handlers.FetchLuckyWebServices)
 			authorized.POST("/custom-scripts", handlers.SaveCustomScripts)
+			authorized.POST("/discover-icons", handlers.DiscoverIcons)
+			authorized.POST("/icon-cache", handlers.CacheIcon)
+			authorized.POST("/icon-cache/gc", handlers.CleanUnusedIconCache)
 
 			// Wallpaper
 			authorized.GET("/wallpaper/proxy", handlers.ProxyWallpaper)

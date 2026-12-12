@@ -57,7 +57,9 @@ function isModuleScript(js: string): boolean {
   );
 }
 
-describe("win/组件 自定义组件", () => {
+const hasWinComponentsFixture = fs.existsSync(WIN_COMPONENTS_DIR);
+
+describe.skipIf(!hasWinComponentsFixture)("win/组件 自定义组件", () => {
   const componentDirs = loadComponentDirs();
 
   it("应至少存在 20 个组件目录", () => {

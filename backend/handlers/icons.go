@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -49,9 +50,114 @@ var (
 )
 
 const (
-	maxIconCacheSize    = 5 * 1024 * 1024
-	defaultIconFileMode = 0644
+	maxIconCacheSize       = 5 * 1024 * 1024
+	defaultIconFileMode    = 0644
+	iconURLCacheMaxEntries = 1024
+	iconURLCacheTTL        = 24 * time.Hour
 )
+
+type iconURLCacheEntry struct {
+	Path      string
+	MimeType  string
+	SizeBytes int
+	ExpiresAt time.Time
+	LastUsed  time.Time
+}
+
+var (
+	iconURLCacheMu sync.Mutex
+	iconURLCache   = make(map[string]iconURLCacheEntry)
+)
+
+func lookupIconURLCache(rawURL string) (iconURLCacheEntry, bool) {
+	key := strings.TrimSpace(rawURL)
+	if key == "" {
+		return iconURLCacheEntry{}, false
+	}
+	now := time.Now()
+	iconURLCacheMu.Lock()
+	entry, ok := iconURLCache[key]
+	if !ok {
+		iconURLCacheMu.Unlock()
+		return iconURLCacheEntry{}, false
+	}
+	if now.After(entry.ExpiresAt) {
+		delete(iconURLCache, key)
+		iconURLCacheMu.Unlock()
+		return iconURLCacheEntry{}, false
+	}
+	entry.LastUsed = now
+	iconURLCache[key] = entry
+	iconURLCacheMu.Unlock()
+
+	filename := filepath.Base(entry.Path)
+	if filename == "" || filename == "." || filename == ".." {
+		invalidateIconURLCacheKey(key)
+		return iconURLCacheEntry{}, false
+	}
+	target := filepath.Join(config.IconCacheDir, filename)
+	if info, err := os.Stat(target); err != nil || info.IsDir() {
+		invalidateIconURLCacheKey(key)
+		return iconURLCacheEntry{}, false
+	}
+	return entry, true
+}
+
+func invalidateIconURLCacheKey(key string) {
+	iconURLCacheMu.Lock()
+	delete(iconURLCache, key)
+	iconURLCacheMu.Unlock()
+}
+
+func storeIconURLCache(rawURL, path, mimeType string, sizeBytes int) {
+	key := strings.TrimSpace(rawURL)
+	if key == "" || path == "" {
+		return
+	}
+	now := time.Now()
+	iconURLCacheMu.Lock()
+	defer iconURLCacheMu.Unlock()
+
+	for k, v := range iconURLCache {
+		if now.After(v.ExpiresAt) {
+			delete(iconURLCache, k)
+		}
+	}
+	for len(iconURLCache) >= iconURLCacheMaxEntries {
+		oldestKey := ""
+		var oldestTime time.Time
+		for k, v := range iconURLCache {
+			if oldestKey == "" || v.LastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.LastUsed
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(iconURLCache, oldestKey)
+	}
+	iconURLCache[key] = iconURLCacheEntry{
+		Path:      path,
+		MimeType:  mimeType,
+		SizeBytes: sizeBytes,
+		ExpiresAt: now.Add(iconURLCacheTTL),
+		LastUsed:  now,
+	}
+}
+
+func invalidateIconURLCacheByPaths(deletedPaths map[string]struct{}) {
+	if len(deletedPaths) == 0 {
+		return
+	}
+	iconURLCacheMu.Lock()
+	for k, v := range iconURLCache {
+		if _, ok := deletedPaths[v.Path]; ok {
+			delete(iconURLCache, k)
+		}
+	}
+	iconURLCacheMu.Unlock()
+}
 
 var aliIconsSourceURLs = []string{
 	"https://nasicon.top/icons.json",
@@ -171,9 +277,8 @@ func cacheNormalizedIconContent(content []byte, contentType string) (string, boo
 	sum := sha256.Sum256(content)
 	filename := fmt.Sprintf("%x%s", sum, ext)
 	target := filepath.Join(config.IconCacheDir, filename)
-	cacheHit := false
-	if _, statErr := os.Stat(target); statErr == nil {
-		cacheHit = true
+	if info, statErr := os.Stat(target); statErr == nil && !info.IsDir() {
+		return "/icon-cache/" + filename, true, nil
 	}
 	if err := os.WriteFile(target, content, defaultIconFileMode); err != nil {
 		return "", false, &iconError{
@@ -183,7 +288,7 @@ func cacheNormalizedIconContent(content []byte, contentType string) (string, boo
 			Err:     err,
 		}
 	}
-	return "/icon-cache/" + filename, cacheHit, nil
+	return "/icon-cache/" + filename, false, nil
 }
 
 func cacheIconDataURLValue(raw string) (string, bool, *iconError) {
@@ -227,7 +332,19 @@ func CacheIcon(c *gin.Context) {
 	)
 	if urlInput != "" {
 		sourceType = "url"
-		content, contentType, err = fetchIconFromURL(urlInput)
+		if cached, hit := lookupIconURLCache(urlInput); hit {
+			c.JSON(http.StatusOK, gin.H{
+				"success":    true,
+				"path":       cached.Path,
+				"sourceType": sourceType,
+				"cacheHit":   true,
+				"mimeType":   cached.MimeType,
+				"sizeBytes":  cached.SizeBytes,
+			})
+			log.Printf("[icon-cache] source=%s cache_hit=true duration_ms=%d status=ok size=%d", sourceType, time.Since(start).Milliseconds(), cached.SizeBytes)
+			return
+		}
+		content, contentType, err = fetchIconFromURLForCache(c.Request.Context(), urlInput)
 	} else {
 		content, contentType, err = decodeIconDataURL(dataURLInput)
 	}
@@ -242,6 +359,9 @@ func CacheIcon(c *gin.Context) {
 		log.Printf("[icon-cache] source=%s cache_hit=false duration_ms=%d status=failed code=%s", sourceType, time.Since(start).Milliseconds(), iconErr.Code)
 		respondIconError(c, iconErr)
 		return
+	}
+	if urlInput != "" {
+		storeIconURLCache(urlInput, path, contentType, len(content))
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -457,6 +577,35 @@ func GetIconBase64(c *gin.Context) {
 	})
 }
 
+func fetchIconFromURLForCache(ctx context.Context, urlStr string) ([]byte, string, *iconError) {
+	parsed, _, iconErr := validateIconTargetURL(ctx, urlStr)
+	if iconErr != nil {
+		return nil, "", iconErr
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+
+	client := newSafeIconHTTPClient(20*time.Second, 5)
+	body, contentType, statusCode, _, fetchErr := doIconGET(
+		reqCtx,
+		client,
+		parsed.String(),
+		maxIconCacheSize,
+		"image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+	)
+	if fetchErr != nil {
+		return nil, "", fetchErr
+	}
+	if statusCode != http.StatusOK {
+		return nil, "", &iconError{
+			Status:  http.StatusBadGateway,
+			Code:    "upstream_status_not_ok",
+			Message: fmt.Sprintf("Upstream returned non-200 status: %d", statusCode),
+		}
+	}
+	return body, contentType, nil
+}
+
 func fetchIconFromURL(urlStr string) ([]byte, string, *iconError) {
 	parsed, err := url.Parse(urlStr)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
@@ -670,5 +819,6 @@ func looksLikeICO(content []byte) bool {
 	if len(content) < 4 {
 		return false
 	}
-	return bytes.Equal(content[:4], []byte{0x00, 0x00, 0x01, 0x00})
+	return bytes.Equal(content[:4], []byte{0x00, 0x00, 0x01, 0x00}) ||
+		bytes.Equal(content[:4], []byte{0x00, 0x00, 0x02, 0x00})
 }

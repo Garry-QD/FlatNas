@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { ref, watch, computed, shallowRef, onMounted, onUnmounted } from "vue";
+import { ref, watch, computed, onMounted, onUnmounted } from "vue";
 import type { NavItem } from "@/types";
 import { useSmartIconMatch } from "@/composables/useSmartIconMatch";
 import { useMainStore } from "../stores/main";
 import IconUploader from "./IconUploader.vue";
-import IconSelectionModal from "./IconSelectionModal.vue";
 import GroupSelector from "./GroupSelector.vue";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 import { VueCropper } from "vue-cropper";
-import { toAppUrl } from "@/utils/runtimeUrls";
 import "vue-cropper/dist/index.css";
+import {
+  type DockerContainer,
+  MOCK_CONTAINERS,
+  getContainerDisplayName,
+  getContainerLanUrl,
+  getContainerPublicUrl,
+  useDockerApi,
+} from "@/composables/useDockerManager";
 
 // 接收父组件传来的数据
 const props = defineProps<{
@@ -17,6 +23,7 @@ const props = defineProps<{
   data?: NavItem | null;
   // ✨✨✨ 新增关键参数：当前分组ID (必须有这个才能支持分组添加)
   groupId?: string;
+  zIndex?: number;
   onSave?: (payload: { item: NavItem; groupId?: string }) => Promise<void>;
 }>();
 
@@ -74,11 +81,6 @@ const autoResize = (event: Event) => {
   el.style.height = el.scrollHeight + "px";
 };
 
-// 搜索相关状态
-const showIconSelection = ref(false);
-const iconCandidates = shallowRef<string[]>([]);
-const searchSource = ref<"local" | "api">("api");
-
 // 辅助函数：从 URL 提取图标名称
 const getIconNameFromUrl = (url: string): string => {
   try {
@@ -117,7 +119,91 @@ const form = ref<EditForm>({
   backgroundBlur: 6,
   backgroundMask: 0.3,
   iconSize: 100,
+  containerId: "",
+  containerName: "",
+  allowRestart: true,
+  allowStop: true,
 });
+
+// Docker Container binding support
+const dockerApi = useDockerApi();
+const dockerContainersList = ref<DockerContainer[]>([]);
+const loadingDockerList = ref(false);
+const dockerSectionExpanded = ref(false);
+
+const dockerWidgetConfig = computed(() =>
+  store.widgets.find((w) => w.type === "docker" || w.id === "docker"),
+);
+
+const isDockerBindAvailable = computed(
+  () => Boolean(store.systemConfig.enableDocker) || Boolean(dockerWidgetConfig.value?.data?.useMock),
+);
+
+const loadDockerContainersForSelect = async () => {
+  if (!isDockerBindAvailable.value) return;
+  if (dockerWidgetConfig.value?.data?.useMock) {
+    dockerContainersList.value = MOCK_CONTAINERS;
+    return;
+  }
+  loadingDockerList.value = true;
+  try {
+    const res = await fetch("/api/docker/containers", { headers: store.getHeaders() });
+    const data = await res.json().catch(() => ({}));
+    if (data?.success && Array.isArray(data.data)) {
+      dockerContainersList.value = data.data as DockerContainer[];
+    }
+  } catch {
+    // ignore fetch error inside modal
+  } finally {
+    loadingDockerList.value = false;
+  }
+};
+
+const selectedContainerObj = computed(() => {
+  if (!form.value.containerId && !form.value.containerName) return undefined;
+  return dockerContainersList.value.find(
+    (c) =>
+      (form.value.containerId && c.Id === form.value.containerId) ||
+      (form.value.containerName && getContainerDisplayName(c) === form.value.containerName),
+  );
+});
+
+const onSelectContainerId = async (newId: string) => {
+  if (!newId) {
+    form.value.containerId = "";
+    form.value.containerName = "";
+    return;
+  }
+  const found = dockerContainersList.value.find((c) => c.Id === newId);
+  form.value.containerId = newId;
+  if (found) {
+    const name = getContainerDisplayName(found);
+    form.value.containerName = name;
+    if (!form.value.title) form.value.title = name;
+    if (!form.value.description1) form.value.description1 = found.Image || "";
+    if (!form.value.lanUrl || !form.value.url) {
+      await fillUrlsFromContainer(found, false);
+    }
+  }
+};
+
+const fillUrlsFromContainer = async (c?: DockerContainer, overwrite = true) => {
+  const target = c || selectedContainerObj.value;
+  if (!target) return;
+  const lite =
+    !dockerWidgetConfig.value?.data?.useMock && (!target.Ports || target.Ports.length === 0)
+      ? await dockerApi.fetchInspectLite(target.Id)
+      : null;
+  const lan = getContainerLanUrl(target, dockerWidgetConfig.value, lite);
+  const pub = getContainerPublicUrl(target, dockerWidgetConfig.value, lite);
+  if (lan && (overwrite || !form.value.lanUrl)) form.value.lanUrl = lan;
+  if ((pub || lan) && (overwrite || !form.value.url)) form.value.url = pub || lan;
+};
+
+const unbindDockerContainer = () => {
+  form.value.containerId = "";
+  form.value.containerName = "";
+};
 
 // 选中图标
 const onIconSelect = (icon: string) => {
@@ -134,6 +220,7 @@ const {
 } = useSmartIconMatch({
   form,
   onSelect: onIconSelect,
+  getHeaders: () => store.getHeaders(),
 });
 
 // 监听弹窗打开，初始化表单
@@ -164,7 +251,12 @@ watch(
           backgroundBlur: props.data.backgroundBlur ?? 6,
           backgroundMask: props.data.backgroundMask ?? 0.3,
           iconSize: props.data.iconSize ?? 100,
+          containerId: props.data.containerId || "",
+          containerName: props.data.containerName || "",
+          allowRestart: props.data.allowRestart ?? true,
+          allowStop: props.data.allowStop ?? true,
         };
+        dockerSectionExpanded.value = Boolean(props.data.containerId || props.data.containerName);
       } else {
         // 新增模式：重置表单
         form.value = {
@@ -181,7 +273,15 @@ watch(
           backgroundBlur: 6,
           backgroundMask: 0.3,
           iconSize: 100,
+          containerId: "",
+          containerName: "",
+          allowRestart: true,
+          allowStop: true,
         };
+        dockerSectionExpanded.value = false;
+      }
+      if (isDockerBindAvailable.value) {
+        void loadDockerContainersForSelect();
       }
     }
   },
@@ -370,27 +470,8 @@ const cacheIconToLocal = async (icon: string): Promise<{ path: string | null; er
   if (!trimmed) return { path: null, error: null };
   if (trimmed.startsWith("/icon-cache/")) return { path: trimmed, error: null };
 
-  const iconUrlToDataUrl = async (url: string): Promise<string | null> => {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const blob = await res.blob();
-      return await new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : null);
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(blob);
-      });
-    } catch {
-      return null;
-    }
-  };
-
-  // Support relative local icon paths (e.g. "icons/foo.png" from local matching).
   const normalizeIconUrl = (value: string) => {
     if (/^https?:\/\//i.test(value)) return value;
-    if (value.startsWith("/icons/")) return new URL(toAppUrl(value), window.location.origin).toString();
-    if (value.startsWith("icons/")) return new URL(toAppUrl(`/${value}`), window.location.origin).toString();
     return "";
   };
 
@@ -400,22 +481,20 @@ const cacheIconToLocal = async (icon: string): Promise<{ path: string | null; er
   } else {
     const normalized = normalizeIconUrl(trimmed);
     if (normalized) {
-      if (trimmed.startsWith("icons/") || trimmed.startsWith("/icons/")) {
-        // Convert local static icons to dataUrl to avoid backend private-host blocking.
-        const dataUrl = await iconUrlToDataUrl(normalized);
-        payload = dataUrl ? { dataUrl } : null;
-      } else {
-        payload = { url: normalized };
-      }
+      payload = { url: normalized };
     }
   }
 
   if (!payload) return { path: null, error: "图标地址格式不支持本地缓存，请改为上传图片或使用 http/https 链接" };
 
+  if (!store.isLogged) {
+    return { path: null, error: "请先登录后再缓存图标到本地" };
+  }
+
   try {
     const res = await fetch("/api/icon-cache", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: store.getHeaders(),
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => null);
@@ -448,8 +527,12 @@ const submit = async () => {
       }
     }
 
+    const cleanedItem: NavItem = { ...form.value, id: props.data?.id || "" };
+    if (!cleanedItem.containerId) delete cleanedItem.containerId;
+    if (!cleanedItem.containerName) delete cleanedItem.containerName;
+
     const payload = {
-      item: { ...form.value, id: props.data?.id },
+      item: cleanedItem,
       groupId: localGroupId.value || props.groupId,
     };
 
@@ -473,7 +556,7 @@ const submit = async () => {
 <template>
   <OverlayMotion
     :show="show"
-    :z-index="50"
+    :z-index="props.zIndex ?? 50"
     close-on-overlay
     overlay-class="bg-black/20 backdrop-blur-sm p-4"
     panel-class="max-w-md"
@@ -490,14 +573,6 @@ const submit = async () => {
 
         <div class="flex items-center gap-2 ml-auto mr-4">
           <GroupSelector v-model="localGroupId" />
-          <div class="w-px h-4 bg-gray-200 mx-1"></div>
-          <span class="text-xs font-bold text-gray-500">公开</span>
-          <label class="relative inline-flex items-center cursor-pointer">
-            <input type="checkbox" v-model="form.isPublic" class="sr-only peer" />
-            <div
-              class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-gray-900"
-            ></div>
-          </label>
         </div>
 
         <button @click="close" class="text-gray-400 hover:text-gray-600 text-2xl leading-none">
@@ -762,6 +837,91 @@ const submit = async () => {
           </div>
         </div>
 
+        <!-- Docker 容器绑定（容器卡片机制） -->
+        <div class="rounded-xl border border-gray-200/80 bg-gray-50/70 p-3 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <button
+              type="button"
+              @click="dockerSectionExpanded = !dockerSectionExpanded"
+              class="flex items-center gap-2 text-xs font-semibold text-gray-700"
+            >
+              <span>🐳 绑定 Docker 容器</span>
+              <span
+                v-if="form.containerId || form.containerName"
+                class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-normal"
+              >
+                {{ form.containerName || form.containerId?.slice(0, 12) }}
+              </span>
+              <span v-else class="text-[11px] text-gray-400 font-normal">(可选，开启状态条与右键控制)</span>
+            </button>
+            <button
+              type="button"
+              @click="dockerSectionExpanded = !dockerSectionExpanded"
+              class="text-xs text-blue-600 hover:underline"
+            >
+              {{ dockerSectionExpanded ? "收起" : "配置" }}
+            </button>
+          </div>
+
+          <div v-if="dockerSectionExpanded" class="space-y-2.5 pt-2 border-t border-gray-200/70">
+            <div class="flex items-center gap-2">
+              <select
+                :value="form.containerId || ''"
+                @change="onSelectContainerId(($event.target as HTMLSelectElement).value)"
+                :disabled="loadingDockerList"
+                class="flex-1 px-3 py-1.5 rounded-lg border border-gray-200 bg-white text-xs outline-none focus:border-blue-500"
+              >
+                <option value="">-- 不绑定容器 --</option>
+                <option
+                  v-for="c in dockerContainersList"
+                  :key="c.Id"
+                  :value="c.Id"
+                >
+                  {{ getContainerDisplayName(c) }} ({{ c.State }} · {{ c.Image }})
+                </option>
+              </select>
+              <button
+                v-if="selectedContainerObj"
+                type="button"
+                @click="fillUrlsFromContainer(selectedContainerObj, true)"
+                class="px-2.5 py-1.5 rounded-lg bg-blue-50 text-blue-600 border border-blue-200 text-xs font-medium hover:bg-blue-100 shrink-0"
+                title="自动从容器端口推导并填充内/外网链接"
+              >
+                填充端口
+              </button>
+              <button
+                v-if="form.containerId || form.containerName"
+                type="button"
+                @click="unbindDockerContainer"
+                class="px-2 py-1.5 rounded-lg text-red-600 hover:bg-red-50 text-xs shrink-0"
+              >
+                解绑
+              </button>
+            </div>
+
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] text-gray-500 shrink-0">容器名匹配:</span>
+              <input
+                v-model="form.containerName"
+                type="text"
+                placeholder="容器重建 ID 变化时将自动按此名称重新绑定"
+                class="flex-1 px-2.5 py-1 rounded-lg border border-gray-200 bg-white text-xs font-mono outline-none focus:border-blue-500"
+              />
+            </div>
+
+            <div v-if="form.containerId || form.containerName" class="flex flex-wrap items-center gap-4 text-xs text-gray-600 pt-0.5">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" v-model="form.allowRestart" class="rounded text-blue-600 w-3.5 h-3.5" />
+                <span>允许卡片右键重启</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="checkbox" v-model="form.allowStop" class="rounded text-blue-600 w-3.5 h-3.5" />
+                <span>允许卡片右键停止</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
         <div>
           <label class="block text-sm font-medium text-gray-600 mb-3">图标</label>
 
@@ -1013,15 +1173,6 @@ const submit = async () => {
         </button>
       </div>
     </div>
-
-    <IconSelectionModal
-      v-model:show="showIconSelection"
-      :candidates="iconCandidates"
-      :title="form.title"
-      :source="searchSource"
-      @select="onIconSelect"
-      @cancel-link="showIconSelection = false"
-    />
 
     <!-- Icon Cropper Modal -->
     <OverlayMotion

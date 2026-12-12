@@ -65,6 +65,7 @@ export function applyWidgetUiState(
 type WidgetLayoutSnapshot = {
   id: string;
   order: number;
+  groupId?: string;
   x?: number;
   y?: number;
   w?: number;
@@ -85,6 +86,7 @@ export function buildServerLayoutMap(
     next[widget.id] = {
       id: widget.id,
       order: index,
+      groupId: widget.groupId,
       x: widget.x,
       y: widget.y,
       w: widget.w,
@@ -109,6 +111,7 @@ export function buildServerLayoutSignature(
       .map((item) => ({
         id: item.id,
         order: item.order,
+        groupId: item.groupId,
         x: item.x,
         y: item.y,
         w: item.w,

@@ -19,6 +19,7 @@ var (
 	BaseDir              string
 	DataDir              string
 	UsersDir             string
+	AuthFile             string
 	SystemConfigFile     string
 	DefaultFile          string
 	SecretFile           string
@@ -67,6 +68,7 @@ func Init() {
 
 	DataDir = filepath.Join(BaseDir, "server", "data")
 	UsersDir = filepath.Join(DataDir, "users")
+	AuthFile = filepath.Join(DataDir, "auth.json")
 	SystemConfigFile = filepath.Join(DataDir, "system.json")
 	DefaultFile = filepath.Join(DataDir, "default.json")
 	SecretFile = filepath.Join(DataDir, "secret.key")
@@ -84,6 +86,9 @@ func Init() {
 	ensureSystemConfig()
 	ensureDefaultTemplateFile()
 	ensureDataFile()
+	if err := MigrateLegacyAuthCredentials(); err != nil {
+		log.Printf("Failed to migrate legacy auth credentials: %v", err)
+	}
 	ensureAdditionalDataFiles()
 	loadSecretKey()
 }

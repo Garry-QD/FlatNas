@@ -30,18 +30,41 @@ func parseToken(c *gin.Context) (*jwt.Token, error) {
 	)
 }
 
+func validateTokenClaims(token *jwt.Token) (string, bool) {
+	if token == nil || !token.Valid {
+		return "", false
+	}
+	claims, ok := token.Claims.(jwt.MapClaims)
+	if !ok {
+		return "", false
+	}
+	username, ok := claims["username"].(string)
+	if !ok || strings.TrimSpace(username) == "" {
+		return "", false
+	}
+	jwtTV, ok := config.ExtractJWTTokenVersion(claims)
+	if !ok {
+		return "", false
+	}
+	if !config.ValidateUserTokenVersion(username, jwtTV) {
+		return "", false
+	}
+	return username, true
+}
+
 func AuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token, err := parseToken(c)
-
-		if err != nil || token == nil || !token.Valid {
+		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 			return
 		}
-
-		if claims, ok := token.Claims.(jwt.MapClaims); ok {
-			c.Set("username", claims["username"])
+		username, ok := validateTokenClaims(token)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+			return
 		}
+		c.Set("username", username)
 		c.Next()
 	}
 }
@@ -49,10 +72,9 @@ func AuthMiddleware() gin.HandlerFunc {
 func OptionalAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token, err := parseToken(c)
-
-		if err == nil && token != nil && token.Valid {
-			if claims, ok := token.Claims.(jwt.MapClaims); ok {
-				c.Set("username", claims["username"])
+		if err == nil {
+			if username, ok := validateTokenClaims(token); ok {
+				c.Set("username", username)
 			}
 		}
 		c.Next()

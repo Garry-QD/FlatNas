@@ -41,6 +41,7 @@ vi.mock('../../config', () => ({
 type FetchResponse = {
   ok: boolean;
   status?: number;
+  headers: Headers;
   json: () => Promise<unknown>;
 };
 
@@ -56,6 +57,7 @@ describe('MemoWidget Conflict Reproduction', () => {
     // Default fallback
     (fetchMock as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
       ok: true,
+      headers: new Headers({ "content-type": "application/json" }),
       json: async () => ({ success: true, data: { content: '', server_ts: 0 } })
     });
   });
@@ -107,6 +109,7 @@ describe('MemoWidget Conflict Reproduction', () => {
 
       return {
         ok: true,
+        headers: new Headers({ "content-type": "application/json" }),
         json: async () => ({ success: true, data: { content: '', server_ts: 0 } })
       };
     });
@@ -142,6 +145,7 @@ describe('MemoWidget Conflict Reproduction', () => {
     resolveFirstFetch!({
       ok: true,
       status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
       json: async () => ({
         success: true,
         data: { content: 'initialA', server_ts: 101 }
@@ -168,6 +172,7 @@ describe('MemoWidget Conflict Reproduction', () => {
     resolveSecondFetch!({
       ok: true,
       status: 200,
+      headers: new Headers({ "content-type": "application/json" }),
       json: async () => ({
         success: true,
         data: { content: 'initialAB', server_ts: 102 }

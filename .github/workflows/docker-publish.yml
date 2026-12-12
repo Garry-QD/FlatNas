@@ -16,7 +16,7 @@ env:
   # github.repository as <account>/<repo>
   IMAGE_NAME: qdnas/flatnas
   # 分支构建时使用该值作为 Docker 镜像 tag；打 Git Tag 时不使用
-  VERSION: 1.2.6
+  VERSION: 2.0.0
 
 jobs:
   build:

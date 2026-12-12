@@ -60,7 +60,10 @@ func (m *WSManager) Broadcast(message []byte, excludeSessionID string) {
 		if id == excludeSessionID {
 			continue
 		}
-		if c.authorized {
+		c.mu.Lock()
+		isAuth := c.authorized
+		c.mu.Unlock()
+		if isAuth {
 			clients = append(clients, c)
 		}
 	}
@@ -114,7 +117,10 @@ func (m *WSManager) BroadcastToUser(username string, message []byte, excludeSess
 		if id == excludeSessionID {
 			continue
 		}
-		if c.authorized && c.username == username {
+		c.mu.Lock()
+		match := c.authorized && c.username == username
+		c.mu.Unlock()
+		if match {
 			clients = append(clients, c)
 		}
 	}
@@ -133,6 +139,38 @@ func (m *WSManager) BroadcastToUser(username string, message []byte, excludeSess
 				go m.Unregister(client)
 			}
 		}(c)
+	}
+}
+
+// DisconnectUser actively terminates all authorized WebSocket sessions for username
+// (for example after password rotation or user deletion).
+func (m *WSManager) DisconnectUser(username string) {
+	if username == "" {
+		return
+	}
+	m.mu.RLock()
+	targets := make([]*Client, 0)
+	for _, c := range m.clients {
+		c.mu.Lock()
+		match := c.authorized && c.username == username
+		c.mu.Unlock()
+		if match {
+			targets = append(targets, c)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, c := range targets {
+		c.cancel()
+		c.mu.Lock()
+		_ = c.conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "token invalidated"),
+			time.Now().Add(time.Second),
+		)
+		_ = c.conn.Close()
+		c.mu.Unlock()
+		m.Unregister(c)
 	}
 }
 

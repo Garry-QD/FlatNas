@@ -5,6 +5,9 @@ services:
     image: qdnas/flatnas:latest
     container_name: flatnas
     restart: unless-stopped
+    # NAS 内外网精准识别建议：
+    # 1. Linux 宿主机推荐改用 network_mode: host（保留真实客户端来源 IP/IPv6，避免 Docker bridge SNAT 洗白成 172.17.0.1）
+    # 2. 若必须使用默认 bridge 端口映射并搭配反向代理，请在反代配置透传 X-Real-IP / X-Forwarded-For 真实客户端 IP
     ports:
       - "23000:3000"
     volumes:

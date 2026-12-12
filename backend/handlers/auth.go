@@ -4,6 +4,7 @@ import (
 	"flatnasgo-backend/config"
 	"flatnasgo-backend/models"
 	"flatnasgo-backend/utils"
+	"flatnasgo-backend/ws"
 	"io/fs"
 	"net/http"
 	"os"
@@ -15,6 +16,37 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 )
+
+func IssueUserToken(username string, tokenVersion int64) (string, error) {
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"username":     username,
+		"tokenVersion": tokenVersion,
+		"exp":          time.Now().Add(time.Hour * 24 * 30).Unix(),
+	})
+	return token.SignedString([]byte(config.GetSecretKeyString()))
+}
+
+// ApplyUserPasswordChange hashes newPassword, updates the unified credential store,
+// increments tokenVersion to revoke old JWTs, disconnects active WS sessions, and
+// issues a fresh JWT for the current session.
+func ApplyUserPasswordChange(username, newPassword string) (string, config.AuthCredential, error) {
+	hashed, err := utils.HashPassword(newPassword)
+	if err != nil {
+		return "", config.AuthCredential{}, err
+	}
+	cred, err := config.UpsertUserCredential(username, hashed, true)
+	if err != nil {
+		return "", config.AuthCredential{}, err
+	}
+	if b := ws.GetBroadcaster(); b != nil {
+		b.DisconnectUser(username)
+	}
+	newToken, err := IssueUserToken(username, cred.TokenVersion)
+	if err != nil {
+		return "", cred, err
+	}
+	return newToken, cred, nil
+}
 
 func Login(c *gin.Context) {
 	var req models.LoginRequest
@@ -33,77 +65,56 @@ func Login(c *gin.Context) {
 		return
 	}
 
-	userFile := filepath.Join(config.UsersDir, req.Username+".json")
-	if req.Username == "admin" && sysConfig.AuthMode == "single" {
-		// Single mode admin data is in data.json
-		userFile = filepath.Join(config.DataDir, "data.json")
-	}
-
-	var user models.User
+	cred, ok := config.GetUserCredential(req.Username)
 	match := false
 
-	if err := utils.ReadJSON(userFile, &user); err != nil {
-		// If admin user not found, create default admin
+	if !ok {
+		// If admin user not found, initialize default admin credential
 		if req.Username == "admin" {
 			hashed, err := bcrypt.GenerateFromPassword([]byte("admin"), 10)
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash password"})
 				return
 			}
-			user = models.User{
-				Username: "admin",
-				Password: string(hashed),
-			}
-			// Ensure directory exists
-			if err := utils.WriteJSON(userFile, user); err == nil {
-				// Successfully created default admin, now check password
-				err := bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(req.Password))
-				if err == nil {
-					match = true
-				}
-			} else {
+			cred, err = config.UpsertUserCredential("admin", string(hashed), false)
+			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create default user"})
 				return
+			}
+			if bcrypt.CompareHashAndPassword([]byte(cred.PasswordHash), []byte(req.Password)) == nil {
+				match = true
 			}
 		} else {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "User not found or password incorrect"})
 			return
 		}
 	} else {
-		// User exists logic...
-		storedPwd := user.Password
+		storedPwd := cred.PasswordHash
 		if storedPwd == "" {
 			storedPwd = "admin"
 		}
 
 		if len(storedPwd) > 0 && storedPwd[0] == '$' {
-			err := bcrypt.CompareHashAndPassword([]byte(storedPwd), []byte(req.Password))
-			if err == nil {
+			if bcrypt.CompareHashAndPassword([]byte(storedPwd), []byte(req.Password)) == nil {
 				match = true
 			}
-		} else {
-			if req.Password == storedPwd {
-				match = true
-				hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), 10)
-				if err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash password"})
-					return
-				}
-				user.Password = string(hashed)
-				if err := utils.WriteJSON(userFile, user); err != nil {
-					c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save user"})
-					return
-				}
+		} else if req.Password == storedPwd {
+			match = true
+			hashed, err := bcrypt.GenerateFromPassword([]byte(req.Password), 10)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to hash password"})
+				return
+			}
+			cred, err = config.UpsertUserCredential(req.Username, string(hashed), false)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save user"})
+				return
 			}
 		}
 	}
 
 	if match {
-		token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-			"username": req.Username,
-			"exp":      time.Now().Add(time.Hour * 24 * 30).Unix(),
-		})
-		tokenString, err := token.SignedString([]byte(config.GetSecretKeyString()))
+		tokenString, err := IssueUserToken(req.Username, cred.TokenVersion)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sign token"})
 			return
@@ -112,6 +123,40 @@ func Login(c *gin.Context) {
 	} else {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Password incorrect"})
 	}
+}
+
+type ChangePasswordRequest struct {
+	Password string `json:"password"`
+}
+
+func ChangePassword(c *gin.Context) {
+	username := c.GetString("username")
+	if username == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+
+	var req ChangePasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request"})
+		return
+	}
+	if len(req.Password) < 4 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Password must be at least 4 characters"})
+		return
+	}
+
+	newToken, cred, err := ApplyUserPasswordChange(username, req.Password)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update password"})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success":      true,
+		"token":        newToken,
+		"tokenVersion": cred.TokenVersion,
+	})
 }
 
 type AddUserRequest struct {
@@ -126,31 +171,33 @@ type LicenseRequest struct {
 func initUserFile(username string, hashedPassword string) error {
 	userFile := filepath.Join(config.UsersDir, username+".json")
 
-	if _, err := os.Stat(userFile); err == nil {
-		return nil
-	}
+	if _, err := os.Stat(userFile); err != nil {
+		userData := map[string]interface{}{
+			"username":      username,
+			"groups":        []interface{}{},
+			"widgets":       []interface{}{},
+			"appConfig":     map[string]interface{}{},
+			"rssFeeds":      []interface{}{},
+			"rssCategories": []interface{}{},
+			"version":       int64(0),
+		}
 
-	userData := map[string]interface{}{
-		"username":      username,
-		"password":      hashedPassword,
-		"groups":        []interface{}{},
-		"widgets":       []interface{}{},
-		"appConfig":     map[string]interface{}{},
-		"rssFeeds":      []interface{}{},
-		"rssCategories": []interface{}{},
-		"version":       int64(0),
-	}
-
-	var defaultData map[string]interface{}
-	if err := utils.ReadJSON(config.DefaultFile, &defaultData); err == nil {
-		for _, key := range []string{"groups", "widgets", "appConfig", "rssFeeds", "rssCategories"} {
-			if v, ok := defaultData[key]; ok {
-				userData[key] = v
+		var defaultData map[string]interface{}
+		if err := utils.ReadJSON(config.DefaultFile, &defaultData); err == nil {
+			for _, key := range []string{"groups", "widgets", "appConfig", "rssFeeds", "rssCategories"} {
+				if v, ok := defaultData[key]; ok {
+					userData[key] = v
+				}
 			}
+		}
+
+		if err := utils.WriteJSON(userFile, userData); err != nil {
+			return err
 		}
 	}
 
-	return utils.WriteJSON(userFile, userData)
+	_, err := config.UpsertUserCredential(username, hashedPassword, false)
+	return err
 }
 
 func Register(c *gin.Context) {
@@ -275,11 +322,15 @@ func DeleteUser(c *gin.Context) {
 	}
 
 	userFile := filepath.Join(config.UsersDir, username+".json")
-	if err := os.Remove(userFile); err != nil {
+	if err := os.Remove(userFile); err != nil && !os.IsNotExist(err) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to delete user"})
 		return
 	}
 
+	_ = config.DeleteUserCredential(username)
+	if b := ws.GetBroadcaster(); b != nil {
+		b.DisconnectUser(username)
+	}
 	cleanUserData(username)
 
 	c.JSON(http.StatusOK, gin.H{"success": true})

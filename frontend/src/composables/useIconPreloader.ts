@@ -13,7 +13,6 @@ import type { NavItem, WidgetConfig } from "@/types";
 
 const ICON_LOCAL_PREFIXES = [
   "/icon-cache/",
-  "/icons/",
   "data:",
   "blob:",
 ] as const;
@@ -62,11 +61,17 @@ interface PreloaderState {
   results: Map<string, string>; // original URL -> cached path
 }
 
+interface IconPreloaderOptions {
+  getHeaders?: () => Record<string, string>;
+  isLogged?: () => boolean;
+}
+
 /**
  * 图标预加载 composable
  * 在数据加载完成后调用，批量缓存远程图标到本地
  */
-export const useIconPreloader = () => {
+export const useIconPreloader = (options: IconPreloaderOptions = {}) => {
+  const failedUrls = new Set<string>();
   const state = ref<PreloaderState>({
     isPreloading: false,
     completed: false,
@@ -75,6 +80,14 @@ export const useIconPreloader = () => {
     failed: 0,
     results: new Map(),
   });
+
+  const resolveHeaders = (): Record<string, string> => {
+    const custom = options.getHeaders ? options.getHeaders() : {};
+    return {
+      "Content-Type": "application/json",
+      ...custom,
+    };
+  };
 
   /** 从 items/widgets 中收集所有需要缓存的远程图标 */
   const collectRemoteIcons = (
@@ -145,7 +158,7 @@ export const useIconPreloader = () => {
       try {
         const res = await fetch("/api/icon-cache", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: resolveHeaders(),
           body: JSON.stringify(payload),
         });
 
@@ -155,12 +168,23 @@ export const useIconPreloader = () => {
           return { original: iconUrl, cached: data.path, error: null };
         }
 
-        // 如果是 favicon 服务失败，直接放弃（不重试）
-        if (isFaviconServiceUrl(iconUrl)) {
+        // 鉴权失败、非法地址或 favicon 服务失败时直接放弃，不重试
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 400 ||
+          res.status === 413 ||
+          res.status === 415 ||
+          isFaviconServiceUrl(iconUrl)
+        ) {
           return {
             original: iconUrl,
             cached: null,
-            error: "favicon 服务暂不可用，将直接使用远程地址",
+            error:
+              data?.error?.message ||
+              (isFaviconServiceUrl(iconUrl)
+                ? "favicon 服务暂不可用，将直接使用远程地址"
+                : `HTTP ${res.status}: 缓存请求被拒绝`),
           };
         }
 
@@ -179,15 +203,19 @@ export const useIconPreloader = () => {
     return { original: iconUrl, cached: null, error: lastError };
   };
 
-  /** 批量缓存远程图标，控制并发数 */
+  /** 批量缓存远程图标，控制并发数，跳过本会话已缓存或已失败的 URL */
   const preloadIcons = async (
     items: NavItem[],
     widgets?: WidgetConfig[],
   ): Promise<void> => {
-    if (state.value.isPreloading || state.value.completed) return;
+    if (options.isLogged && !options.isLogged()) return;
+    if (state.value.isPreloading) return;
 
-    const remoteIcons = collectRemoteIcons(items, widgets);
-    if (remoteIcons.length === 0) {
+    const allRemoteIcons = collectRemoteIcons(items, widgets);
+    const pendingIcons = allRemoteIcons.filter(
+      (url) => !state.value.results.has(url) && !failedUrls.has(url),
+    );
+    if (pendingIcons.length === 0) {
       state.value.completed = true;
       return;
     }
@@ -195,26 +223,27 @@ export const useIconPreloader = () => {
     state.value = {
       isPreloading: true,
       completed: false,
-      total: remoteIcons.length,
+      total: pendingIcons.length,
       succeeded: 0,
       failed: 0,
-      results: new Map(),
+      results: new Map(state.value.results),
     };
 
     // 分批并发处理
-    for (let i = 0; i < remoteIcons.length; i += MAX_CONCURRENT) {
-      const batch = remoteIcons.slice(i, i + MAX_CONCURRENT);
+    for (let i = 0; i < pendingIcons.length; i += MAX_CONCURRENT) {
+      const batch = pendingIcons.slice(i, i + MAX_CONCURRENT);
       const results = await Promise.allSettled(
         batch.map((url) => cacheSingleIcon(url)),
       );
 
-      for (const result of results) {
+      results.forEach((result, idx) => {
         if (result.status === "fulfilled") {
           if (result.value.cached) {
             state.value.succeeded++;
             state.value.results.set(result.value.original, result.value.cached);
           } else {
             state.value.failed++;
+            failedUrls.add(result.value.original);
             if (result.value.error) {
               console.warn(
                 `[IconPreloader] 图标缓存失败: ${result.value.original} - ${result.value.error}`,
@@ -223,11 +252,13 @@ export const useIconPreloader = () => {
           }
         } else {
           state.value.failed++;
+          const failedUrl = batch[idx];
+          if (failedUrl) failedUrls.add(failedUrl);
           console.warn(
-            `[IconPreloader] 图标缓存异常: ${batch[0]} - ${result.reason}`,
+            `[IconPreloader] 图标缓存异常: ${failedUrl} - ${result.reason}`,
           );
         }
-      }
+      });
     }
 
     state.value.isPreloading = false;
@@ -246,26 +277,49 @@ export const useIconPreloader = () => {
   };
 
   /**
-   * 将预加载结果应用到 items，原地替换 icon 路径
+   * 将预加载结果应用到 items 与 widgets（含书签子项），原地替换 icon 路径
    * 返回替换数量
    */
-  const applyCachedIcons = (items: NavItem[]): number => {
+  const applyCachedIcons = (items: NavItem[], widgets?: WidgetConfig[]): number => {
     if (state.value.results.size === 0) return 0;
 
     let replaced = 0;
     for (const item of items) {
       const icon = (item.icon || "").trim();
       const cached = state.value.results.get(icon);
-      if (cached) {
+      if (cached && cached !== icon) {
         item.icon = cached;
         replaced++;
       }
     }
+
+    if (widgets) {
+      for (const widget of widgets) {
+        if (!widget.data || !Array.isArray(widget.data)) continue;
+        for (const entry of widget.data as unknown[]) {
+          if (!entry || typeof entry !== "object") continue;
+          const e = entry as Record<string, unknown>;
+          if (!Array.isArray(e.children)) continue;
+          for (const child of e.children as unknown[]) {
+            if (!child || typeof child !== "object") continue;
+            const c = child as Record<string, unknown>;
+            const icon = String(c.icon || "").trim();
+            const cached = state.value.results.get(icon);
+            if (cached && cached !== icon) {
+              c.icon = cached;
+              replaced++;
+            }
+          }
+        }
+      }
+    }
+
     return replaced;
   };
 
   return {
     state,
+    failedUrls,
     preloadIcons,
     getCachedUrl,
     applyCachedIcons,

@@ -61,8 +61,31 @@ export const useAuthStore = defineStore("auth", () => {
     localStorage.removeItem("flat-nas-username");
   };
 
+  const setToken = (newToken: string) => {
+    if (!newToken) return;
+    token.value = newToken;
+    localStorage.setItem("flat-nas-token", newToken);
+  };
+
   const changePassword = (newPwd: string) => {
     password.value = newPwd;
+  };
+
+  const submitPasswordChange = async (newPwd: string): Promise<boolean> => {
+    const res = await fetch("/api/change-password", {
+      method: "POST",
+      headers: getHeaders(),
+      body: JSON.stringify({ password: newPwd }),
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(data?.error || "Password update failed");
+    }
+    if (data && typeof data.token === "string" && data.token) {
+      setToken(data.token);
+    }
+    password.value = "";
+    return true;
   };
 
   const fetchUsers = async () => {
@@ -135,7 +158,9 @@ export const useAuthStore = defineStore("auth", () => {
     login,
     register,
     logout,
+    setToken,
     changePassword,
+    submitPasswordChange,
     fetchUsers,
     addUser,
     deleteUser,

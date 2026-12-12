@@ -38,6 +38,10 @@ func SaveSingleWidget(c *gin.Context) {
 		userFile = filepath.Join(config.DataDir, "data.json")
 	}
 
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
+	defer userLock.Unlock()
+
 	var userData map[string]interface{}
 	if err := utils.ReadJSON(userFile, &userData); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User data not found"})
@@ -129,15 +133,30 @@ func SaveSingleWidget(c *gin.Context) {
 		return
 	}
 
-	// Increment global version
+	// Increment global version; only bump navVersion if layout/enable changed
 	newVersion := existingVersion + 1
 	userData["version"] = newVersion
+	_, hasEnable := payload["enable"]
+	_, hasX := payload["x"]
+	_, hasY := payload["y"]
+	_, hasW := payload["w"]
+	_, hasH := payload["h"]
+	if hasEnable || hasX || hasY || hasW || hasH {
+		navVer := normalizeVersion(userData["navVersion"])
+		if navVer == 0 {
+			navVer = existingVersion
+		}
+		userData["navVersion"] = navVer + 1
+	} else if normalizeVersion(userData["navVersion"]) == 0 {
+		userData["navVersion"] = existingVersion
+	}
 
 	// Write back to file with lock
 	if err := utils.WriteJSON(userFile, userData); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save widget"})
 		return
 	}
+	invalidateGetDataCache(userFile)
 
 	if isWeatherWidget {
 		sharedWeatherPoller.TriggerPollForNewCities([]string{oldWeatherCity}, []string{newWeatherCity})
@@ -174,8 +193,9 @@ func SaveSingleWidget(c *gin.Context) {
 	}
 
 	resp := gin.H{
-		"success": true,
-		"version": newVersion,
+		"success":    true,
+		"version":    newVersion,
+		"navVersion": normalizeVersion(userData["navVersion"]),
 	}
 	if newWidgetVersion > 0 {
 		resp["widgetVersion"] = newWidgetVersion

@@ -605,7 +605,10 @@ func saveIPInfoToCache(info *IPInfo, provider string) {
 }
 
 func GetIP(c *gin.Context) {
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+	c.Header("Pragma", "no-cache")
 	clientIp, clientIpSource := extractClientIP(c.Request)
+	viaCdn, cdnHeader := detectCDNProxy(c.Request)
 	refresh := strings.TrimSpace(c.Query("refresh"))
 	refreshed := false
 	if refresh == "1" || strings.EqualFold(refresh, "true") {
@@ -636,6 +639,8 @@ func GetIP(c *gin.Context) {
 			"queryIp":        ip,
 			"clientIp":       clientIp,
 			"clientIpSource": clientIpSource,
+			"viaCdn":         viaCdn,
+			"cdnHeader":      cdnHeader,
 			"cached":         true,
 		})
 		return
@@ -649,6 +654,8 @@ func GetIP(c *gin.Context) {
 			"ip":             clientIp,
 			"clientIp":       clientIp,
 			"clientIpSource": clientIpSource,
+			"viaCdn":         viaCdn,
+			"cdnHeader":      cdnHeader,
 		})
 		return
 	}
@@ -666,6 +673,8 @@ func GetIP(c *gin.Context) {
 			"queryIp":        globalIPCache.IP,
 			"clientIp":       clientIp,
 			"clientIpSource": clientIpSource,
+			"viaCdn":         viaCdn,
+			"cdnHeader":      cdnHeader,
 			"cached":         false,
 		})
 		globalIPCache.Mutex.RUnlock()
@@ -678,7 +687,30 @@ func GetIP(c *gin.Context) {
 		"ip":             clientIp,
 		"clientIp":       clientIp,
 		"clientIpSource": clientIpSource,
+		"viaCdn":         viaCdn,
+		"cdnHeader":      cdnHeader,
 	})
+}
+
+var cdnProxyHeaderNames = []string{
+	"CF-Ray",
+	"CF-Connecting-IP",
+	"True-Client-IP",
+	"Ali-CDN-Real-IP",
+	"EO-Connecting-IP",
+	"X-Amz-Cf-Id",
+}
+
+func detectCDNProxy(r *http.Request) (bool, string) {
+	if r == nil {
+		return false, ""
+	}
+	for _, key := range cdnProxyHeaderNames {
+		if strings.TrimSpace(r.Header.Get(key)) != "" {
+			return true, key
+		}
+	}
+	return false, ""
 }
 
 func extractClientIP(r *http.Request) (string, string) {
@@ -888,9 +920,13 @@ func GetMusicList(c *gin.Context) {
 
 // RTT handles simple round-trip time check
 func RTT(c *gin.Context) {
-	c.Header("Cache-Control", "no-store")
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate")
+	c.Header("Pragma", "no-cache")
+	viaCdn, cdnHeader := detectCDNProxy(c.Request)
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"time":    time.Now().UnixNano(),
+		"success":   true,
+		"time":      time.Now().UnixNano(),
+		"viaCdn":    viaCdn,
+		"cdnHeader": cdnHeader,
 	})
 }

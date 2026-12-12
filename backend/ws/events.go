@@ -152,6 +152,13 @@ func (b *WSBroadcaster) BroadcastBookmarks(username string, widgetID string, con
 	BroadcastBookmarksUpdated(b.Manager, username, widgetID, content)
 }
 
+func (b *WSBroadcaster) DisconnectUser(username string) {
+	if b == nil || b.Manager == nil {
+		return
+	}
+	b.Manager.DisconnectUser(username)
+}
+
 // BroadcastTodoUpdated REST API 保存 todo 后通过 WebSocket 广播
 func BroadcastTodoUpdated(manager *WSManager, username string, widgetID string, content interface{}) {
 	if manager == nil {
@@ -178,6 +185,22 @@ func BroadcastBookmarksUpdated(manager *WSManager, username string, widgetID str
 		"payload": map[string]interface{}{
 			"widgetId": widgetID,
 			"content":  content,
+			"username": username,
+		},
+	})
+	manager.BroadcastToUser(username, replyMsg, "")
+}
+
+// BroadcastWidgetLeaseUpdated 广播组件软租约变化
+func BroadcastWidgetLeaseUpdated(manager *WSManager, username string, widgetID string, lease interface{}) {
+	if manager == nil {
+		return
+	}
+	replyMsg, _ := json.Marshal(map[string]interface{}{
+		"type": "widget_lease_updated",
+		"payload": map[string]interface{}{
+			"widgetId": widgetID,
+			"lease":    lease,
 			"username": username,
 		},
 	})

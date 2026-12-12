@@ -408,4 +408,149 @@ describe("useSmartIconMatch", () => {
       }),
     );
   });
+
+  it("discovers real webpage icons for LAN targets via /api/discover-icons, skips third-party favicon APIs, and feeds page title into AliIcons search", async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url === "/api/discover-icons") {
+        const body = JSON.parse((init?.body as string) || "{}");
+        expect(body.url).toBe("http://192.168.1.50:8096");
+        expect((init?.headers as Record<string, string>)?.Authorization).toBe("Bearer test-jwt");
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            finalUrl: "http://192.168.1.50:8096/web/",
+            isPrivate: true,
+            title: "Jellyfin Media Server",
+            siteName: "Jellyfin",
+            icons: [
+              {
+                sourceUrl: "http://192.168.1.50:8096/web/assets/brand-abc.svg",
+                previewDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+                source: "link",
+                rel: "icon",
+                score: 145,
+              },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/ali-icons") {
+        return {
+          ok: true,
+          json: async () => [
+            {
+              name: "jellyfin",
+              cnName: "Jellyfin 媒体",
+              domain: "jellyfin.org",
+              filename: "jellyfin.png",
+              url: "https://cdn.example.com/jellyfin.png",
+              downloadUrl: "https://cdn.example.com/jellyfin.png",
+            },
+          ],
+        };
+      }
+      if (url.startsWith("/api/get-icon-base64?url=")) {
+        return {
+          ok: true,
+          json: async () => ({
+            success: true,
+            icon: "data:image/png;base64,VALID",
+          }),
+        };
+      }
+      return { ok: false, json: async () => ({}) };
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const smartIconMatch = useSmartIconMatch({
+      form: ref({
+        title: "家庭影院",
+        url: "192.168.1.50:8096",
+        lanUrl: "",
+        icon: "",
+      }),
+      onSelect: vi.fn(),
+      notify: vi.fn(),
+      getHeaders: () => ({ Authorization: "Bearer test-jwt" }),
+    });
+
+    await smartIconMatch.smartMatchIcons();
+
+    expect(smartIconMatch.smartMatchCandidates.value).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          url: "data:image/svg+xml;base64,PHN2Zy8+",
+          source: "discover",
+        }),
+        expect.objectContaining({
+          source: "ali",
+          label: "Jellyfin 媒体",
+        }),
+      ]),
+    );
+    // Must NEVER leak LAN IP to public third-party favicon APIs
+    expect(requestedUrls.some((u) => u.includes("favicon.vip") || u.includes("bqb.cool") || u.includes("afmax.cn") || u.includes("quickso.cn"))).toBe(false);
+  });
+
+  it("collects multiple candidates on public URLs without breaking on first favicon hit", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url === "/api/discover-icons") {
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              isPrivate: false,
+              icons: [
+                {
+                  sourceUrl: "https://example.com/apple-touch-icon.png",
+                  previewDataUrl: "data:image/png;base64,DISCOVER_VALID",
+                  source: "link",
+                  rel: "apple-touch-icon",
+                  score: 155,
+                },
+              ],
+            }),
+          };
+        }
+        if (url === "/api/ali-icons") {
+          return { ok: true, json: async () => [] };
+        }
+        if (url.startsWith("/api/get-icon-base64?url=")) {
+          return {
+            ok: true,
+            json: async () => ({
+              success: true,
+              icon: `data:image/png;base64,VALID_${url.length}`,
+            }),
+          };
+        }
+        return { ok: false, json: async () => ({}) };
+      }),
+    );
+
+    const smartIconMatch = useSmartIconMatch({
+      form: ref({
+        title: "",
+        url: "https://example.com",
+        lanUrl: "",
+        icon: "",
+      }),
+      onSelect: vi.fn(),
+      notify: vi.fn(),
+    });
+
+    await smartIconMatch.smartMatchIcons();
+    const discoverAndFavicon = smartIconMatch.smartMatchCandidates.value;
+    expect(discoverAndFavicon.length).toBeGreaterThanOrEqual(2);
+    expect(discoverAndFavicon.some((c) => c.source === "discover")).toBe(true);
+    expect(discoverAndFavicon.some((c) => c.source === "favicon")).toBe(true);
+  });
 });

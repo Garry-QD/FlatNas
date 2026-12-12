@@ -96,11 +96,16 @@ func SaveConfigVersion(c *gin.Context) {
 		userFile = filepath.Join(config.DataDir, "data.json")
 	}
 
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
+	defer userLock.Unlock()
+
 	var currentData map[string]interface{}
 	if err := utils.ReadJSON(userFile, &currentData); err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "User data not found"})
 		return
 	}
+	delete(currentData, "password")
 
 	now := time.Now().UnixMilli()
 	id := strconv.FormatInt(now, 10)
@@ -150,16 +155,18 @@ func RestoreConfigVersion(c *gin.Context) {
 		userFile = filepath.Join(config.DataDir, "data.json")
 	}
 
+	userLock := getUserDataLock(userFile)
+	userLock.Lock()
+	defer userLock.Unlock()
+
 	var currentData map[string]interface{}
 	utils.ReadJSON(userFile, &currentData)
 
 	newData := vf.Data
+	delete(newData, "password")
 
 	// Preserve critical fields
 	if currentData != nil {
-		if pwd, ok := currentData["password"]; ok {
-			newData["password"] = pwd
-		}
 		if usr, ok := currentData["username"]; ok {
 			newData["username"] = usr
 		}
@@ -167,15 +174,22 @@ func RestoreConfigVersion(c *gin.Context) {
 		newData["username"] = username
 	}
 	currentVersion := normalizeVersion(nil)
+	currentNavVersion := normalizeVersion(nil)
 	if currentData != nil {
 		currentVersion = normalizeVersion(currentData["version"])
+		currentNavVersion = normalizeVersion(currentData["navVersion"])
+		if currentNavVersion == 0 {
+			currentNavVersion = currentVersion
+		}
 	}
 	newData["version"] = currentVersion + 1
+	newData["navVersion"] = currentNavVersion + 1
 
 	if err := utils.WriteJSON(userFile, newData); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to restore version"})
 		return
 	}
+	invalidateGetDataCache(userFile)
 
 	c.JSON(http.StatusOK, gin.H{"success": true})
 }

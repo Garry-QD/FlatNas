@@ -314,6 +314,7 @@
     "hot": "Trending",
     "rss": "RSS Feed",
     "docker": "Docker Manager",
+    "system-status": "System Status",
     "custom-css": "Custom Component",
     "music": "Daoliyu Music",
     "amap-weather": "AMap Weather",
@@ -341,6 +342,7 @@
     "hot": "Hot",
     "rss": "RSS",
     "docker": "Dock",
+    "system-status": "Sys",
     "custom-css": "CSS",
     "music": "Mus",
     "amap-weather": "Wth",
@@ -666,7 +668,7 @@
     "customJsInputPlaceholder": "// Enter custom JS code\nconsole.log('Hello from Custom JS!');\ndocument.querySelector('.card-item').addEventListener('click', () => {\n  alert('Clicked!');\n});",
     "clearSolidBg": "Clear solid color background",
     "keepVersions": "Keep versions",
-    "unitCount": "",
+    "unitCount": "items",
     "confirmSwitch": "Confirm switch",
     "confirmDeleteTitle": "Confirm delete",
     "confirmDeleteWindowDesc": "Are you sure you want to delete this universal window? This action cannot be undone.",
@@ -1286,9 +1288,5 @@
     "switchEffect": "Switch Effect",
     "noLyrics": "No lyrics",
     "title": "Daoli Fish Music"
-  },
-  "iconSelectionModal": {
-    "title": "Select Icon",
-    "loading": "Loading..."
   }
 }

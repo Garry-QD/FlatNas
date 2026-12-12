@@ -1,11 +1,9 @@
 /**
- * Offline Save Queue
+ * Offline Save Queue (Widget-level only)
  *
- * When network is unavailable, save requests are stored in IndexedDB.
- * Upon network recovery, items are replayed in order with version
- * conflict detection to prevent overwriting remote changes.
- *
- * Supports both full data saves and fine-grained widget saves.
+ * Full-package snapshot queuing/replaying is disabled to prevent stale
+ * full configs from overwriting newer multi-device changes.
+ * Only fine-grained widget saves / drafts are tracked here.
  */
 
 export type SaveType = "full" | "widget";
@@ -23,7 +21,7 @@ interface PendingSave {
 
 const DB_NAME = "FlatNasOfflineQueue";
 const STORE_NAME = "pendingSaves";
-const EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const EXPIRY_MS = 60 * 60 * 1000; // 1 hour (prevent days-old stale snapshots from replaying)
 
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -40,17 +38,10 @@ function openDB(): Promise<IDBDatabase> {
 }
 
 /**
- * Enqueue a full data save
+ * Full-package offline enqueue is intentionally disabled.
  */
-export async function enqueue(data: Record<string, unknown>, baseVersion: number): Promise<void> {
-  return enqueueItem({
-    id: `full_${Date.now()}`,
-    timestamp: Date.now(),
-    baseVersion,
-    data,
-    type: "full",
-    retries: 0,
-  });
+export async function enqueue(_data: Record<string, unknown>, _baseVersion: number): Promise<void> {
+  return Promise.resolve();
 }
 
 /**
@@ -116,14 +107,23 @@ async function removeByWidget(widgetId: string): Promise<void> {
 
 export async function getAll(): Promise<PendingSave[]> {
   const db = await openDB();
-  const tx = db.transaction(STORE_NAME, "readonly");
+  const tx = db.transaction(STORE_NAME, "readwrite");
   const store = tx.objectStore(STORE_NAME);
   return new Promise((resolve, reject) => {
     const req = store.getAll();
     req.onsuccess = () => {
-      const items: PendingSave[] = (req.result || [])
-        .filter((item) => Date.now() - item.timestamp <= EXPIRY_MS)
-        .sort((a, b) => a.timestamp - b.timestamp);
+      const now = Date.now();
+      const rawItems: PendingSave[] = req.result || [];
+      const items: PendingSave[] = [];
+      for (const item of rawItems) {
+        // Purge expired items and legacy full-snapshot entries immediately
+        if (now - item.timestamp > EXPIRY_MS || item.type !== "widget") {
+          store.delete(item.id);
+          continue;
+        }
+        items.push(item);
+      }
+      items.sort((a, b) => a.timestamp - b.timestamp);
       resolve(items);
     };
     req.onerror = () => reject(req.error);
@@ -168,7 +168,7 @@ export async function size(): Promise<number> {
  */
 export async function replay(
   fetchVersion: () => Promise<number>,
-  onSave: (data: Record<string, unknown>) => Promise<boolean>,
+  _onSave: (data: Record<string, unknown>) => Promise<boolean>,
   onSaveWidget: (widgetId: string, data: Record<string, unknown>, widgetVersion?: number) => Promise<boolean>,
   onVersionConflict: (pendingItem: PendingSave, serverVersion: number) => void,
   onNonRecoverableError: (item: PendingSave, error: unknown) => void,
@@ -176,16 +176,13 @@ export async function replay(
   const items = await getAll();
   if (items.length === 0) return;
 
-  console.log(`[OfflineQueue] Replaying ${items.length} pending saves`);
+  console.log(`[OfflineQueue] Replaying ${items.length} widget-level pending saves`);
 
-  const REPLAY_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
+  const REPLAY_EXPIRY_MS = 30 * 60 * 1000; // 30 minutes
 
   for (const item of items) {
     const age = Date.now() - item.timestamp;
-    if (age > REPLAY_EXPIRY_MS) {
-      console.warn(
-        `[OfflineQueue] Item ${item.id} is ${Math.round(age / 3600000)}h old, discarding`,
-      );
+    if (age > REPLAY_EXPIRY_MS || item.type !== "widget" || !item.widgetId) {
       await remove(item.id);
       continue;
     }
@@ -202,11 +199,7 @@ export async function replay(
 
     let success: boolean;
     try {
-      if (item.type === "widget" && item.widgetId) {
-        success = await onSaveWidget(item.widgetId, item.data, item.widgetVersion);
-      } else {
-        success = await onSave(item.data);
-      }
+      success = await onSaveWidget(item.widgetId, item.data, item.widgetVersion);
     } catch (e) {
       // Non-recoverable error (data format issue, etc.)
       console.error(`[OfflineQueue] Non-recoverable error for item ${item.id}:`, e);

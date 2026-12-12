@@ -20,6 +20,7 @@ export const useWidgetsStore = defineStore("widgets", () => {
   type WidgetLayoutSnapshot = {
     id: string;
     order: number;
+    groupId?: string;
     x?: number;
     y?: number;
     w?: number;
@@ -94,6 +95,7 @@ export const useWidgetsStore = defineStore("widgets", () => {
         ? ({ ...previous, ...incomingWidget } as WidgetConfig)
         : incomingWidget;
       if (preserveLayout && previous) {
+        mergedBase.groupId = previous.groupId;
         mergedBase.x = previous.x;
         mergedBase.y = previous.y;
         mergedBase.w = previous.w;
@@ -165,6 +167,7 @@ export const useWidgetsStore = defineStore("widgets", () => {
     payload: Record<string, unknown>,
     getHeaders: () => Record<string, string>,
     dataVersion: { value: number },
+    navVersion?: { value: number },
   ): Promise<boolean> => {
     try {
       const w = widgets.value.find((x) => x.id === widgetId);
@@ -178,7 +181,10 @@ export const useWidgetsStore = defineStore("widgets", () => {
       if (res.ok) {
         const result = await res.json().catch(() => null);
         if (result && typeof (result as { version?: number }).version !== "undefined") {
-          dataVersion.value = Math.max(0, Math.floor((result as { version?: number }).version));
+          dataVersion.value = Math.max(0, Math.floor((result as { version?: number }).version!));
+        }
+        if (navVersion && result && typeof (result as { navVersion?: number }).navVersion !== "undefined") {
+          navVersion.value = Math.max(0, Math.floor((result as { navVersion?: number }).navVersion!));
         }
         if (w && result && typeof (result as { widgetVersion?: number }).widgetVersion !== "undefined") {
           (w as unknown as Record<string, unknown>)["widgetVersion"] = (result as { widgetVersion?: number }).widgetVersion;
@@ -192,10 +198,15 @@ export const useWidgetsStore = defineStore("widgets", () => {
         if (typeof serverVersion === "number") {
           dataVersion.value = serverVersion;
         }
-        if (w && typeof serverWidgetVersion === "number") {
-          (w as unknown as Record<string, unknown>)["widgetVersion"] = serverWidgetVersion;
+        if (typeof serverWidgetVersion === "number" && serverWidgetVersion !== widgetVersion) {
+          // Concurrent modification to this exact widget on server; do not blindly overwrite
+          console.warn(
+            `[saveSingleWidget] Widget conflict for ${widgetId}: local v${widgetVersion}, server v${serverWidgetVersion}`,
+          );
+          return false;
         }
-        const retryBody = { ...payload, version: dataVersion.value, widgetVersion: typeof serverWidgetVersion === "number" ? serverWidgetVersion + 1 : widgetVersion + 1 };
+        // Only global data version moved (another widget/group changed); safe to retry with same widgetVersion
+        const retryBody = { ...payload, version: dataVersion.value, widgetVersion };
         const retry = await fetch(`/api/widgets/${encodeURIComponent(widgetId)}`, {
           method: "PUT",
           headers: { ...getHeaders(), "Content-Type": "application/json" },
@@ -204,7 +215,10 @@ export const useWidgetsStore = defineStore("widgets", () => {
         if (retry.ok) {
           const retryResult = await retry.json().catch(() => null);
           if (retryResult && typeof (retryResult as { version?: number }).version !== "undefined") {
-            dataVersion.value = Math.max(0, Math.floor((retryResult as { version?: number }).version));
+            dataVersion.value = Math.max(0, Math.floor((retryResult as { version?: number }).version!));
+          }
+          if (navVersion && retryResult && typeof (retryResult as { navVersion?: number }).navVersion !== "undefined") {
+            navVersion.value = Math.max(0, Math.floor((retryResult as { navVersion?: number }).navVersion!));
           }
           if (w && retryResult && typeof (retryResult as { widgetVersion?: number }).widgetVersion !== "undefined") {
             (w as unknown as Record<string, unknown>)["widgetVersion"] = (retryResult as { widgetVersion?: number }).widgetVersion;
@@ -247,6 +261,7 @@ export const useWidgetsStore = defineStore("widgets", () => {
     widgets.value.forEach((widget) => {
       const snapshot = layoutMap[widget.id];
       if (snapshot) {
+        widget.groupId = snapshot.groupId;
         widget.x = snapshot.x;
         widget.y = snapshot.y;
         widget.w = snapshot.w;

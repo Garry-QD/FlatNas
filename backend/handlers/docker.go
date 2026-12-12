@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,7 +19,10 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/gin-gonic/gin"
 )
 
@@ -598,10 +603,38 @@ func GetDockerStatus(c *gin.Context) {
 	})
 }
 
-func ContainerAction(c *gin.Context) {
+func requireReadyDockerClient(c *gin.Context) (*client.Client, bool) {
+	if !dockerEnabled() {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"state":   string(DockerStateDisabled),
+			"error":   dockerUnavailableError(),
+		})
+		return nil, false
+	}
+	dc := getDockerClient()
+	if dc == nil {
+		c.JSON(http.StatusOK, gin.H{
+			"success": false,
+			"state":   string(DockerStateUnavailable),
+			"error":   dockerUnavailableError(),
+		})
+		return nil, false
+	}
+	return dc, true
+}
+
+func requireDockerAdmin(c *gin.Context) bool {
 	username := c.GetString("username")
 	if username != "admin" {
-		c.JSON(http.StatusForbidden, gin.H{"error": "Permission denied"})
+		c.JSON(http.StatusForbidden, gin.H{"success": false, "error": "Permission denied"})
+		return false
+	}
+	return true
+}
+
+func ContainerAction(c *gin.Context) {
+	if !requireDockerAdmin(c) {
 		return
 	}
 
@@ -636,17 +669,151 @@ func ContainerAction(c *gin.Context) {
 		err = dc.ContainerStop(ctx, id, container.StopOptions{})
 	case "restart":
 		err = dc.ContainerRestart(ctx, id, container.StopOptions{})
+	case "pause":
+		err = dc.ContainerPause(ctx, id)
+	case "unpause":
+		err = dc.ContainerUnpause(ctx, id)
+	case "remove":
+		force := strings.EqualFold(c.Query("force"), "true") || c.Query("force") == "1"
+		err = dc.ContainerRemove(ctx, id, container.RemoveOptions{Force: force})
+	case "update":
+		newID, newImage, updateErr := recreateContainerWithLatestImage(ctx, dc, id)
+		if updateErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": updateErr.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"state":   string(DockerStateReady),
+			"newId":   newID,
+			"image":   newImage,
+		})
+		return
 	default:
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid action"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid action"})
 		return
 	}
 
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
 		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "state": string(DockerStateReady)})
+}
+
+func recreateContainerWithLatestImage(ctx context.Context, dc *client.Client, id string) (string, string, error) {
+	inspected, err := dc.ContainerInspect(ctx, id)
+	if err != nil {
+		return "", "", fmt.Errorf("inspect container: %w", err)
+	}
+	if inspected.Config == nil {
+		return "", "", fmt.Errorf("container config missing")
+	}
+
+	imageRef := strings.TrimSpace(inspected.Config.Image)
+	if imageRef == "" {
+		return "", "", fmt.Errorf("container image name is empty")
+	}
+	if tagged, ok := resolveTaggedImageRef(imageRef); ok {
+		imageRef = tagged
+	}
+
+	pullCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	rc, err := dc.ImagePull(pullCtx, imageRef, types.ImagePullOptions{})
+	cancel()
+	if err != nil {
+		return "", "", fmt.Errorf("pull image %s: %w", imageRef, err)
+	}
+	_, _ = io.Copy(io.Discard, rc)
+	_ = rc.Close()
+
+	containerName := strings.TrimPrefix(inspected.Name, "/")
+	wasRunning := inspected.State != nil && inspected.State.Running
+
+	if wasRunning {
+		timeout := 15
+		if err := dc.ContainerStop(ctx, id, container.StopOptions{Timeout: &timeout}); err != nil {
+			return "", "", fmt.Errorf("stop old container: %w", err)
+		}
+	}
+
+	// Build network config before removing old container
+	var netCfg *network.NetworkingConfig
+	extraNetworks := map[string]*network.EndpointSettings{}
+	if inspected.NetworkSettings != nil && len(inspected.NetworkSettings.Networks) > 0 {
+		first := true
+		endpoints := map[string]*network.EndpointSettings{}
+		for netName, ep := range inspected.NetworkSettings.Networks {
+			if ep == nil {
+				continue
+			}
+			copied := *ep
+			if first {
+				endpoints[netName] = &copied
+				first = false
+			} else {
+				extraNetworks[netName] = &copied
+			}
+		}
+		if len(endpoints) > 0 {
+			netCfg = &network.NetworkingConfig{EndpointsConfig: endpoints}
+		}
+	}
+
+	// Copy Config with Hostname cleared only if matching old short ID so Docker generates a new one
+	newCfg := *inspected.Config
+	if len(id) >= 12 && newCfg.Hostname == id[:12] {
+		newCfg.Hostname = ""
+	}
+
+	// Remove old container (rename first as backup, remove backup after new creation succeeds)
+	backupName := fmt.Sprintf("%s-flatnas-bak-%d", containerName, time.Now().Unix())
+	renamed := false
+	if err := dc.ContainerRename(ctx, id, backupName); err == nil {
+		renamed = true
+	} else {
+		if err := dc.ContainerRemove(ctx, id, container.RemoveOptions{}); err != nil {
+			return "", "", fmt.Errorf("remove old container: %w", err)
+		}
+	}
+
+	created, err := dc.ContainerCreate(ctx, &newCfg, inspected.HostConfig, netCfg, nil, containerName)
+	if err != nil {
+		if renamed {
+			_ = dc.ContainerRename(ctx, id, containerName)
+			if wasRunning {
+				_ = dc.ContainerStart(ctx, id, container.StartOptions{})
+			}
+		}
+		return "", "", fmt.Errorf("create updated container: %w", err)
+	}
+
+	for netName, ep := range extraNetworks {
+		_ = dc.NetworkConnect(ctx, netName, created.ID, ep)
+	}
+
+	if err := dc.ContainerStart(ctx, created.ID, container.StartOptions{}); err != nil {
+		_ = dc.ContainerRemove(ctx, created.ID, container.RemoveOptions{Force: true})
+		if renamed {
+			_ = dc.ContainerRename(ctx, id, containerName)
+			if wasRunning {
+				_ = dc.ContainerStart(ctx, id, container.StartOptions{})
+			}
+		}
+		return "", "", fmt.Errorf("start updated container: %w", err)
+	}
+
+	if renamed {
+		_ = dc.ContainerRemove(ctx, id, container.RemoveOptions{})
+	}
+
+	containerUpdateMu.Lock()
+	delete(containerUpdateCache, id)
+	containerUpdateCache[created.ID] = false
+	containerUpdateMu.Unlock()
+
+	return created.ID, imageRef, nil
 }
 
 func GetDockerInfo(c *gin.Context) {
@@ -984,4 +1151,422 @@ func addUpdateFailure(ctn types.Container, err error) {
 		Error: err.Error(),
 	})
 	updateStatusMu.Unlock()
+}
+
+
+func GetContainerLogs(c *gin.Context) {
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	id := c.Param("id")
+	tail := strings.TrimSpace(c.DefaultQuery("tail", "200"))
+	if tail == "" {
+		tail = "200"
+	}
+	timestamps := c.DefaultQuery("timestamps", "true") != "false"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	inspected, _ := dc.ContainerInspect(ctx, id)
+	isTty := inspected.Config != nil && inspected.Config.Tty
+
+	rc, err := dc.ContainerLogs(ctx, id, container.LogsOptions{
+		ShowStdout: true,
+		ShowStderr: true,
+		Tail:       tail,
+		Timestamps: timestamps,
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	defer rc.Close()
+
+	var logText string
+	if isTty {
+		raw, readErr := io.ReadAll(rc)
+		if readErr != nil {
+			c.JSON(http.StatusOK, gin.H{"success": false, "error": readErr.Error()})
+			return
+		}
+		logText = string(raw)
+	} else {
+		var stdoutBuf, stderrBuf bytes.Buffer
+		if _, copyErr := stdcopy.StdCopy(&stdoutBuf, &stderrBuf, rc); copyErr != nil && copyErr != io.EOF {
+			c.JSON(http.StatusOK, gin.H{"success": false, "error": copyErr.Error()})
+			return
+		}
+		combined := stdoutBuf.String()
+		if stderrBuf.Len() > 0 {
+			if combined != "" && !strings.HasSuffix(combined, "\n") {
+				combined += "\n"
+			}
+			combined += stderrBuf.String()
+		}
+		logText = combined
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"state":   string(DockerStateReady),
+		"logs":    logText,
+	})
+}
+
+type ContainerMountDetail struct {
+	Type        string `json:"type"`
+	Source      string `json:"source"`
+	Destination string `json:"destination"`
+	Mode        string `json:"mode"`
+	RW          bool   `json:"rw"`
+}
+
+type ContainerNetworkDetail struct {
+	Name       string `json:"name"`
+	IPAddress  string `json:"ipAddress"`
+	Gateway    string `json:"gateway"`
+	MacAddress string `json:"macAddress"`
+}
+
+type ContainerInspectDetail struct {
+	ID             string                   `json:"id"`
+	Name           string                   `json:"name"`
+	Image          string                   `json:"image"`
+	Created        string                   `json:"created"`
+	State          string                   `json:"state"`
+	Status         string                   `json:"status"`
+	StartedAt      string                   `json:"startedAt"`
+	RestartCount   int                      `json:"restartCount"`
+	RestartPolicy  string                   `json:"restartPolicy"`
+	NetworkMode    string                   `json:"networkMode"`
+	Ports          []int                    `json:"ports"`
+	PortMappings   []string                 `json:"portMappings"`
+	Mounts         []ContainerMountDetail   `json:"mounts"`
+	Networks       []ContainerNetworkDetail `json:"networks"`
+	Env            []string                 `json:"env"`
+	Cmd            []string                 `json:"cmd"`
+	Entrypoint     []string                 `json:"entrypoint"`
+	Labels         map[string]string        `json:"labels"`
+	ComposeProject string                   `json:"composeProject"`
+	ComposeService string                   `json:"composeService"`
+}
+
+func GetContainerInspect(c *gin.Context) {
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	id := c.Param("id")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	inspected, err := dc.ContainerInspect(ctx, id)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+
+	detail := ContainerInspectDetail{
+		ID:           inspected.ID,
+		Name:         strings.TrimPrefix(inspected.Name, "/"),
+		Created:      inspected.Created,
+		RestartCount: inspected.RestartCount,
+		Ports:        []int{},
+		PortMappings: []string{},
+		Mounts:       []ContainerMountDetail{},
+		Networks:     []ContainerNetworkDetail{},
+		Env:          []string{},
+		Cmd:          []string{},
+		Entrypoint:   []string{},
+		Labels:       map[string]string{},
+	}
+
+	if inspected.State != nil {
+		detail.State = inspected.State.Status
+		detail.StartedAt = inspected.State.StartedAt
+		if inspected.State.Running {
+			detail.Status = "running"
+		} else {
+			detail.Status = inspected.State.Status
+		}
+	}
+	if inspected.HostConfig != nil {
+		detail.NetworkMode = string(inspected.HostConfig.NetworkMode)
+		detail.RestartPolicy = string(inspected.HostConfig.RestartPolicy.Name)
+	}
+	if inspected.Config != nil {
+		detail.Image = inspected.Config.Image
+		detail.Env = append([]string(nil), inspected.Config.Env...)
+		detail.Cmd = append([]string(nil), inspected.Config.Cmd...)
+		detail.Entrypoint = append([]string(nil), inspected.Config.Entrypoint...)
+		if inspected.Config.Labels != nil {
+			detail.Labels = inspected.Config.Labels
+			detail.ComposeProject = inspected.Config.Labels["com.docker.compose.project"]
+			detail.ComposeService = inspected.Config.Labels["com.docker.compose.service"]
+		}
+	}
+
+	seenPort := map[int]bool{}
+	if inspected.NetworkSettings != nil {
+		for portProto, bindings := range inspected.NetworkSettings.Ports {
+			for _, b := range bindings {
+				if b.HostPort != "" {
+					if v, convErr := strconv.Atoi(b.HostPort); convErr == nil && v > 0 && v <= 65535 && !seenPort[v] {
+						seenPort[v] = true
+						detail.Ports = append(detail.Ports, v)
+					}
+					hostIP := b.HostIP
+					if hostIP == "" {
+						hostIP = "0.0.0.0"
+					}
+					detail.PortMappings = append(detail.PortMappings, fmt.Sprintf("%s:%s -> %s", hostIP, b.HostPort, string(portProto)))
+				}
+			}
+		}
+		for netName, ep := range inspected.NetworkSettings.Networks {
+			if ep == nil {
+				continue
+			}
+			detail.Networks = append(detail.Networks, ContainerNetworkDetail{
+				Name:       netName,
+				IPAddress:  ep.IPAddress,
+				Gateway:    ep.Gateway,
+				MacAddress: ep.MacAddress,
+			})
+		}
+		sort.Slice(detail.Networks, func(i, j int) bool {
+			return detail.Networks[i].Name < detail.Networks[j].Name
+		})
+	}
+	if len(detail.Ports) == 0 && strings.EqualFold(detail.NetworkMode, "host") && inspected.Config != nil {
+		for p := range inspected.Config.ExposedPorts {
+			s := string(p)
+			if idx := strings.IndexByte(s, '/'); idx > 0 {
+				s = s[:idx]
+			}
+			if v, convErr := strconv.Atoi(s); convErr == nil && v > 0 && v <= 65535 && !seenPort[v] {
+				seenPort[v] = true
+				detail.Ports = append(detail.Ports, v)
+			}
+		}
+	}
+
+	for _, m := range inspected.Mounts {
+		detail.Mounts = append(detail.Mounts, ContainerMountDetail{
+			Type:        string(m.Type),
+			Source:      m.Source,
+			Destination: m.Destination,
+			Mode:        m.Mode,
+			RW:          m.RW,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"state":   string(DockerStateReady),
+		"data":    detail,
+	})
+}
+
+func GetContainerByName(c *gin.Context) {
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid request"})
+		return
+	}
+	targetName := strings.TrimPrefix(strings.TrimSpace(req.Name), "/")
+	if targetName == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Container name is required"})
+		return
+	}
+
+	list, err := dc.ContainerList(context.Background(), container.ListOptions{
+		All:     true,
+		Filters: filters.NewArgs(filters.Arg("name", targetName)),
+	})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+
+	for _, ctn := range list {
+		for _, n := range ctn.Names {
+			if strings.TrimPrefix(n, "/") == targetName {
+				c.JSON(http.StatusOK, gin.H{
+					"success": true,
+					"state":   string(DockerStateReady),
+					"data":    ctn,
+				})
+				return
+			}
+		}
+	}
+
+	c.JSON(http.StatusOK, gin.H{"success": false, "error": "Container not found"})
+}
+
+type DockerImageItem struct {
+	ID         string   `json:"id"`
+	RepoTags   []string `json:"repoTags"`
+	Size       int64    `json:"size"`
+	Created    int64    `json:"created"`
+	Containers int64    `json:"containers"`
+	InUse      bool     `json:"inUse"`
+}
+
+func ListDockerImages(c *gin.Context) {
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	imgs, err := dc.ImageList(ctx, types.ImageListOptions{All: false})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+
+	usedImages := map[string]int64{}
+	if ctns, listErr := dc.ContainerList(ctx, container.ListOptions{All: true}); listErr == nil {
+		for _, ctn := range ctns {
+			usedImages[ctn.ImageID]++
+		}
+	}
+
+	items := make([]DockerImageItem, 0, len(imgs))
+	for _, img := range imgs {
+		inUseCount := usedImages[img.ID]
+		tags := img.RepoTags
+		if len(tags) == 0 {
+			tags = []string{"<none>:<none>"}
+		}
+		items = append(items, DockerImageItem{
+			ID:         img.ID,
+			RepoTags:   tags,
+			Size:       img.Size,
+			Created:    img.Created,
+			Containers: inUseCount,
+			InUse:      inUseCount > 0,
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"state":   string(DockerStateReady),
+		"data":    items,
+	})
+}
+
+func RemoveDockerImage(c *gin.Context) {
+	if !requireDockerAdmin(c) {
+		return
+	}
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	id := c.Param("id")
+	force := strings.EqualFold(c.Query("force"), "true") || c.Query("force") == "1"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	_, err := dc.ImageRemove(ctx, id, types.ImageRemoveOptions{Force: force, PruneChildren: true})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "state": string(DockerStateReady)})
+}
+
+func PruneDockerImages(c *gin.Context) {
+	if !requireDockerAdmin(c) {
+		return
+	}
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	all := strings.EqualFold(c.Query("all"), "true") || c.Query("all") == "1"
+	args := filters.NewArgs()
+	if !all {
+		args.Add("dangling", "true")
+	} else {
+		args.Add("dangling", "false")
+	}
+
+	report, err := dc.ImagesPrune(ctx, args)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success":        true,
+		"state":          string(DockerStateReady),
+		"deletedCount":   len(report.ImagesDeleted),
+		"spaceReclaimed": report.SpaceReclaimed,
+	})
+}
+
+type DockerNetworkItem struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Driver     string   `json:"driver"`
+	Scope      string   `json:"scope"`
+	Internal   bool     `json:"internal"`
+	Subnets    []string `json:"subnets"`
+	Containers int      `json:"containers"`
+}
+
+func ListDockerNetworks(c *gin.Context) {
+	dc, ok := requireReadyDockerClient(c)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	nets, err := dc.NetworkList(ctx, types.NetworkListOptions{})
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	items := make([]DockerNetworkItem, 0, len(nets))
+	for _, n := range nets {
+		subnets := make([]string, 0, len(n.IPAM.Config))
+		for _, cfg := range n.IPAM.Config {
+			if cfg.Subnet != "" {
+				subnets = append(subnets, cfg.Subnet)
+			}
+		}
+		items = append(items, DockerNetworkItem{
+			ID:         n.ID,
+			Name:       n.Name,
+			Driver:     n.Driver,
+			Scope:      n.Scope,
+			Internal:   n.Internal,
+			Subnets:    subnets,
+			Containers: len(n.Containers),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].Name < items[j].Name
+	})
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"state":   string(DockerStateReady),
+		"data":    items,
+	})
 }

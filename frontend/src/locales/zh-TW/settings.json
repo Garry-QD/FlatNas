@@ -314,6 +314,7 @@
     "hot": "熱榜",
     "rss": "RSS 訂閱",
     "docker": "Docker 管理",
+    "system-status": "系統狀態",
     "custom-css": "自訂元件",
     "music": "道理魚音樂",
     "amap-weather": "高德天氣",
@@ -341,6 +342,7 @@
     "hot": "熱",
     "rss": "閱",
     "docker": "Dock",
+    "system-status": "系",
     "custom-css": "自",
     "music": "音",
     "amap-weather": "天",
@@ -1286,9 +1288,5 @@
     "switchEffect": "切換播放效果",
     "noLyrics": "暫無歌詞",
     "title": "道理魚音樂"
-  },
-  "iconSelectionModal": {
-    "title": "選擇圖示",
-    "loading": "載入中..."
   }
 }

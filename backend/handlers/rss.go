@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	socketio "github.com/googollee/go-socket.io"
 	"golang.org/x/net/html/charset"
 )
 
@@ -82,61 +81,6 @@ type RdfItem struct {
 	Date        string `xml:"http://purl.org/dc/elements/1.1/ date"`
 }
 
-func BindRssHandlers(server *socketio.Server) {
-	server.OnEvent("/", "rss:fetch", func(s socketio.Conn, msg interface{}) {
-		log.Println("Received rss:fetch event")
-		var urlStr string
-		if m, ok := msg.(map[string]interface{}); ok {
-			if u, ok := m["url"].(string); ok {
-				urlStr = u
-			}
-		}
-
-		urlStr = strings.TrimSpace(urlStr)
-		if urlStr == "" {
-			s.Emit("rss:error", map[string]interface{}{"error": "url is required"})
-			return
-		}
-
-		var cachedItems []UnifiedRssItem
-		hasCache, isFresh, _, err := sharedWidgetCache.Get(widgetCacheKindRSS, urlStr, &cachedItems)
-		if err == nil && hasCache && len(cachedItems) > 0 {
-			s.Emit("rss:data", map[string]interface{}{
-				"url": urlStr,
-				"data": map[string]interface{}{
-					"items": cachedItems,
-				},
-			})
-		}
-		if hasCache && isFresh {
-			return
-		}
-		if hasCache {
-			go refreshRssAsync(server, urlStr)
-			return
-		}
-
-		items, err := fetchRssFeed(urlStr)
-		if err != nil {
-			log.Printf("RSS fetch failed: url=%s error=%v", urlStr, err)
-			_ = sharedWidgetCache.MarkStatus(widgetCacheKindRSS, urlStr, "error")
-			s.Emit("rss:error", map[string]interface{}{"url": urlStr, "error": err.Error()})
-			return
-		}
-		if err := sharedWidgetCache.Set(widgetCacheKindRSS, urlStr, items, rssCacheTTL, "ok"); err != nil {
-			s.Emit("rss:error", map[string]interface{}{"url": urlStr, "error": err.Error()})
-			return
-		}
-
-		s.Emit("rss:data", map[string]interface{}{
-			"url": urlStr,
-			"data": map[string]interface{}{
-				"items": items,
-			},
-		})
-	})
-}
-
 func WarmRssCache(urls []string) {
 	seen := make(map[string]struct{})
 	for _, urlStr := range urls {
@@ -159,29 +103,6 @@ func WarmRssCache(urls []string) {
 		}
 		_ = sharedWidgetCache.Set(widgetCacheKindRSS, urlStr, items, rssCacheTTL, "ok")
 	}
-}
-
-func refreshRssAsync(server *socketio.Server, urlStr string) {
-	tag := "rss:" + urlStr
-	if !sharedWidgetCache.StartRefresh(tag) {
-		return
-	}
-	defer sharedWidgetCache.EndRefresh(tag)
-	items, err := fetchRssFeed(urlStr)
-	if err != nil {
-		_ = sharedWidgetCache.MarkStatus(widgetCacheKindRSS, urlStr, "error")
-		return
-	}
-	if len(items) == 0 {
-		return
-	}
-	_ = sharedWidgetCache.Set(widgetCacheKindRSS, urlStr, items, rssCacheTTL, "ok")
-	server.BroadcastToNamespace("/", "rss:data", map[string]interface{}{
-		"url": urlStr,
-		"data": map[string]interface{}{
-			"items": items,
-		},
-	})
 }
 
 func refreshRssHTTP(urlStr string) {

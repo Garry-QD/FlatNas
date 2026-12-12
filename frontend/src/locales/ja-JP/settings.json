@@ -314,6 +314,7 @@
     "hot": "トレンド",
     "rss": "RSS フィード",
     "docker": "Docker 管理",
+    "system-status": "システム状態",
     "custom-css": "カスタムコンポーネント",
     "music": "Daoliyu Music",
     "amap-weather": "高德天気",
@@ -341,6 +342,7 @@
     "hot": "熱",
     "rss": "読",
     "docker": "Dock",
+    "system-status": "シ",
     "custom-css": "自",
     "music": "音",
     "amap-weather": "天",
@@ -1286,9 +1288,5 @@
     "switchEffect": "エフェクト切替",
     "noLyrics": "歌詞なし",
     "title": "道理魚音楽"
-  },
-  "iconSelectionModal": {
-    "title": "アイコン選択",
-    "loading": "読み込み中..."
   }
 }
