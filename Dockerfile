@@ -1,5 +1,5 @@
 # Stage 1: Build Frontend
-FROM node:20.19-bookworm-slim AS frontend-builder
+FROM node:22.12-bookworm-slim AS frontend-builder
 
 # 1. 接收构建参数（代理地址 + 镜像源）
 ARG HTTP_PROXY
@@ -83,7 +83,7 @@ COPY --from=backend-builder /app/backend/flatnas-backend .
 COPY --from=frontend-builder /app/frontend/dist ./server/public
 
 # Create necessary directories for volumes
-RUN mkdir -p server/data server/music server/PC server/APP server/doc server/icon-cache
+RUN mkdir -p server/data/icon-cache server/music server/PC server/APP server/doc
 
 # Expose port
 EXPOSE 3000

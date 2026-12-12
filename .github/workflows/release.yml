@@ -10,6 +10,7 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: ${{ github.event_name == 'workflow_dispatch' && 'true' || '' }}
   DOCKER_IMAGE: qdnas/flatnas
+  APP_VERSION: 2.0.0
 
 permissions:
   contents: write
@@ -30,43 +31,46 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Prepare Docker image export directory
+        run: mkdir -p docker_images
 
-      - name: Pull and Export Docker Images
+      - name: Build and export AMD64 Docker image tar
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          tags: ${{ env.DOCKER_IMAGE }}:amd64
+          cache-from: type=gha
+          outputs: type=docker,dest=docker_images/flatnas-amd64.tar
+          build-args: |
+            NPM_REGISTRY=https://registry.npmjs.org
+            GOPROXY=https://proxy.golang.org,direct
+
+      - name: Build and export ARM64 Docker image tar
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          tags: ${{ env.DOCKER_IMAGE }}:arm64
+          cache-from: type=gha
+          outputs: type=docker,dest=docker_images/flatnas-arm64.tar
+          build-args: |
+            NPM_REGISTRY=https://registry.npmjs.org
+            GOPROXY=https://proxy.golang.org,direct
+
+      - name: Compress Docker image tars
         run: |
-          mkdir -p docker_images
-          
-          # 1. 处理 AMD64：拉取、打Tag、导出、删除本地latest缓存
-          echo "Processing amd64 image..."
-          docker pull --platform linux/amd64 ${DOCKER_IMAGE}:latest
-          docker tag ${DOCKER_IMAGE}:latest ${DOCKER_IMAGE}:amd64
-          docker save -o docker_images/flatnas-amd64.tar ${DOCKER_IMAGE}:amd64
-          docker rmi ${DOCKER_IMAGE}:latest ${DOCKER_IMAGE}:amd64
-          
-          # 2. 处理 ARM64：拉取、打Tag、导出、删除本地缓存
-          echo "Processing arm64 image..."
-          docker pull --platform linux/arm64 ${DOCKER_IMAGE}:latest
-          docker tag ${DOCKER_IMAGE}:latest ${DOCKER_IMAGE}:arm64
-          docker save -o docker_images/flatnas-arm64.tar ${DOCKER_IMAGE}:arm64
-          docker rmi ${DOCKER_IMAGE}:latest ${DOCKER_IMAGE}:arm64
-          
-          # 3. 在根路径下直接压缩，保持相对路径正确
-          echo "Compressing tar files..."
-          gzip docker_images/flatnas-amd64.tar
-          gzip docker_images/flatnas-arm64.tar
-          
-          echo "Docker images exported:"
+          gzip -f docker_images/flatnas-amd64.tar
+          gzip -f docker_images/flatnas-arm64.tar
           ls -lh docker_images
 
       # 1. Build Backend (Go)
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.22.5"
+          go-version: "1.25.5"
           cache-dependency-path: backend/go.sum
 
       - name: Build Backend
@@ -115,10 +119,10 @@ jobs:
 
       # 5. Upload to Release (增加了手动触发时的默认 Tag 兼容)
       - name: Upload Release Assets
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'v-latest-manual' }}
-          name: ${{ github.ref_type == 'tag' && github.ref_name || 'Manual Build' }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', env.APP_VERSION) }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', env.APP_VERSION) }}
           generate_release_notes: true
           files: |
             flatnas-amd64.zip
