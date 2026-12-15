@@ -5,6 +5,10 @@ import { useSmartIconMatch } from "@/composables/useSmartIconMatch";
 import { useMainStore } from "../stores/main";
 import IconUploader from "./IconUploader.vue";
 import GroupSelector from "./GroupSelector.vue";
+import IconShape from "./IconShape.vue";
+import { canvasIconScale, canvasIconShape, canvasIconText, canvasShapes } from "@/utils/canvasIcon";
+import { FREE_CANVAS_GROUP_ID } from "@/utils/gridLayout";
+import { isFreeCanvasGroup } from "@/utils/canvasMigration";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 import { VueCropper } from "vue-cropper";
 import "vue-cropper/dist/index.css";
@@ -48,12 +52,12 @@ onUnmounted(() => {
   if (daylightTimer) clearInterval(daylightTimer);
 });
 
-const isVertical = computed(() => {
-  const layout = props.groupId
-    ? store.groups.find((g) => g.id === props.groupId)?.cardLayout
-    : undefined;
-  return (layout || store.appConfig.cardLayout) === "vertical";
-});
+const localGroupId = ref("");
+const selectedGroup = computed(() => store.groups.find(g => g.id === localGroupId.value));
+const isCanvas = computed(() => localGroupId.value === FREE_CANVAS_GROUP_ID ||
+  (selectedGroup.value && isFreeCanvasGroup(selectedGroup.value)));
+const isVertical = computed(() => isCanvas.value ||
+  (selectedGroup.value?.cardLayout || store.appConfig.cardLayout || "vertical") === "vertical");
 
 // 合并描述字段的计算属性
 const mergedDescription = computed({
@@ -94,8 +98,6 @@ const getIconNameFromUrl = (url: string): string => {
   }
 };
 
-const localGroupId = ref("");
-
 // 表单数据 (合并管理，比以前分散的 ref 更整洁)
 interface EditForm extends Omit<NavItem, "id" | "backupUrls" | "backupLanUrls"> {
   backupUrls: { name: string; url: string }[];
@@ -123,6 +125,15 @@ const form = ref<EditForm>({
   containerName: "",
   allowRestart: true,
   allowStop: true,
+});
+
+const canvasScale = computed({
+  get: () => canvasIconScale(form.value.canvasIconScale),
+  set: (value: number) => { form.value.canvasIconScale = value; },
+});
+const canvasShape = computed({
+  get: () => canvasIconShape(form.value.canvasIconShape),
+  set: (value: string) => { form.value.canvasIconShape = value; },
 });
 
 // Docker Container binding support
@@ -925,14 +936,19 @@ const submit = async () => {
         <div>
           <label class="block text-sm font-medium text-gray-600 mb-3">图标</label>
 
-          <div class="flex items-start gap-4 mb-4">
+          <div class="flex items-start gap-3 sm:gap-4 mb-4">
             <!-- 预览框 -->
             <div
-              class="shrink-0 w-20 h-20 rounded-xl border bg-gray-50 flex items-center justify-center overflow-hidden shadow-sm cursor-pointer hover:border-blue-400 hover:bg-blue-50 transition-all group relative"
+              class="shrink-0 w-20 h-20 rounded-xl border flex items-center justify-center overflow-hidden shadow-sm cursor-pointer hover:border-blue-400 transition-all group relative"
+              :class="isCanvas ? 'bg-slate-600' : 'bg-gray-50 hover:bg-blue-50'"
               @click="triggerIconUpload"
             >
+              <div v-if="isCanvas" data-canvas-icon-preview class="aspect-square drop-shadow-md"
+                :style="{ width: canvasScale + '%' }">
+                <IconShape canvas :shape="canvasShape" :size="100" :icon="form.icon || canvasIconText(form.title)" />
+              </div>
               <img
-                v-if="form.icon"
+                v-else-if="form.icon"
                 :src="store.getAssetUrl(form.icon)"
                 class="w-full h-full object-cover transition-transform duration-200"
                 :style="{ transform: `scale(${(form.iconSize ?? 100) / 100})` }"
@@ -943,8 +959,8 @@ const submit = async () => {
             </div>
 
             <!-- 操作区 -->
-            <div class="flex-1 flex flex-col gap-2">
-              <div class="flex items-center gap-2">
+            <div class="flex-1 min-w-0 flex flex-col gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <button
                   @click="saveIconToLocal = !saveIconToLocal"
                   class="text-xs px-3 py-1.5 rounded-lg font-medium transition-all border"
@@ -1037,7 +1053,7 @@ const submit = async () => {
               </div>
 
               <!-- 缩放滑块 -->
-              <div class="flex items-center gap-2 bg-gray-50 px-3 py-1.5 rounded-lg border border-gray-100">
+              <div v-if="!isCanvas" class="flex items-center gap-2 bg-gray-50 px-3 py-1.5 rounded-lg border border-gray-100">
                 <span class="text-xs text-gray-400 whitespace-nowrap">缩放</span>
                 <input
                   type="range"
@@ -1049,8 +1065,23 @@ const submit = async () => {
                 />
                 <span class="text-xs text-gray-500 w-8 text-right">{{ form.iconSize }}%</span>
               </div>
+              <label v-else class="flex items-center justify-between gap-2 text-xs font-medium text-gray-600">
+                形状
+                <select v-model="canvasShape" aria-label="画布图标形状"
+                  class="min-w-0 flex-1 rounded-lg border border-gray-200 bg-gray-50 px-2 py-2 text-sm">
+                  <option v-for="[key, name] in canvasShapes" :key="key" :value="key">{{ name }}</option>
+                </select>
+              </label>
             </div>
           </div>
+          <label v-if="isCanvas" class="mb-3 block rounded-xl border border-gray-200 px-3 pt-2.5 pb-1">
+            <span class="flex justify-between items-center gap-2 text-sm font-medium text-gray-700">
+              图标整体大小
+              <output class="text-blue-600 tabular-nums">{{ canvasScale }}%</output>
+            </span>
+            <input v-model.number="canvasScale" type="range" min="35" max="100" step="5"
+              aria-label="图标整体大小" class="w-full h-8 cursor-pointer accent-blue-500" />
+          </label>
 
           <!-- 图标 URL 输入 -->
           <div class="relative">
@@ -1073,7 +1104,7 @@ const submit = async () => {
           />
         </div>
 
-        <div class="pt-4 border-t border-gray-100">
+        <div v-if="!isCanvas" class="pt-4 border-t border-gray-100">
           <label class="block text-sm font-medium text-gray-600 mb-2"
             >卡片背景
             <span class="text-xs text-gray-400 font-normal">(可选，支持模糊和遮罩效果)</span></label

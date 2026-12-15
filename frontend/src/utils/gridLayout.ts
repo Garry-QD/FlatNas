@@ -37,11 +37,11 @@ export function getWidgetGridKey(widgetId: string) {
   return `widget:${widgetId}`;
 }
 
-export const MIN_CARD_LENGTH = 200;
+export const MIN_CARD_LENGTH = 0;
 export const MAX_CARD_LENGTH = 640;
 
 export function horizontalCardLength(length: number | undefined, size: number) {
-  const pixels = length && Number.isFinite(length) ? length : Math.round(size * 2.5);
+  const pixels = length != null && Number.isFinite(length) ? length : Math.round(size * 2.5);
   return Math.max(MIN_CARD_LENGTH, Math.min(MAX_CARD_LENGTH, pixels));
 }
 

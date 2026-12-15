@@ -96,7 +96,7 @@ const minCardCols = computed(() => horizontal.value ? 1 : 0.5);
 const isCollapsed = computed(() => !props.isFreeCanvas && !!props.group?.collapsed);
 
 const effectiveGridGap = computed(() =>
-  preview.value.gridGap ?? props.group?.gridGap ?? store.appConfig.gridGap ?? props.gridMargin[0],
+  preview.value.gridGap ?? props.group?.gridGap ?? (props.isHandheld ? props.gridMargin[0] : store.appConfig.gridGap) ?? props.gridMargin[0],
 );
 
 const hasCustomGroupMetrics = computed(
@@ -106,13 +106,31 @@ const hasCustomGroupMetrics = computed(
     (preview.value.cardSize !== undefined || props.group.cardSize !== undefined),
 );
 
-const effectiveMargin = computed<[number, number]>(() => {
-  if (hasCustomGroupMetrics.value || preview.value.gridGap !== undefined || props.group?.gridGap !== undefined) {
-    const rawGap = effectiveGridGap.value;
-    const gap = props.isHandheld ? Math.min(rawGap, 16) : rawGap;
-    return [gap, gap];
+const gapLabels = { gridGap: "卡片间距", columnGap: "卡片宽距", rowGap: "卡片行高" } as const;
+type GapField = keyof typeof gapLabels;
+const gapField = ref<GapField>("gridGap");
+watch([() => props.group?.columnGap, () => props.group?.rowGap], ([x, y]) => {
+  if (x == null && y == null) gapField.value = "gridGap";
+  else if (gapField.value === "gridGap") gapField.value = x != null ? "columnGap" : "rowGap";
+}, { immediate: true });
+
+const selectGap = (event: Event) => {
+  gapField.value = (event.target as HTMLSelectElement).value as GapField;
+  if (gapField.value === "gridGap" && props.group && (props.group.columnGap != null || props.group.rowGap != null)) {
+    store.updateGroup(props.sectionId, {
+      gridGap: effectiveGridGap.value, columnGap: undefined, rowGap: undefined,
+    });
+    showReflow.value = true;
   }
-  return props.gridMargin;
+};
+
+const effectiveMargin = computed<[number, number]>(() => {
+  if (props.isFreeCanvas || !props.group) return props.gridMargin;
+  const x = preview.value.columnGap ?? props.group.columnGap;
+  const y = preview.value.rowGap ?? props.group.rowGap;
+  if (x == null && y == null && effectiveGridGap.value === props.gridMargin[0] &&
+      effectiveGridGap.value === props.gridMargin[1]) return props.gridMargin;
+  return [x ?? effectiveGridGap.value, y ?? effectiveGridGap.value];
 });
 
 const effectiveCardSize = computed(() =>
@@ -132,6 +150,7 @@ const cardScaleFactor = computed(() => {
 const customCardLength = computed(() => preview.value.cardLength ?? props.group?.cardLength);
 const targetCardLength = computed(() => horizontalCardLength(customCardLength.value, effectiveCardSize.value));
 const effectiveRowHeight = computed(() => {
+  if (horizontal.value && effectiveCardSize.value <= 120) return effectiveCardSize.value;
   const height = Math.max(48, Math.round(props.rowHeight * cardScaleFactor.value));
   // Keep large card sizes from turning a single row into a square on narrow screens.
   if (horizontal.value && !props.widgets.length) {
@@ -141,9 +160,23 @@ const effectiveRowHeight = computed(() => {
   return height;
 });
 
-const scaledRowHeight = computed(() => {
-  const unitSpanMargin = Math.max(0, props.gridScale - 1) * effectiveMargin.value[1];
-  return Math.max(1, (effectiveRowHeight.value - unitSpanMargin) / props.gridScale);
+// A full cell spans two half-tracks. For cells smaller than the gutter,
+// reserve the gutter at the trailing edge instead of forcing a minimum size.
+const trailingGapX = computed(() =>
+  horizontal.value && targetCardLength.value < effectiveMargin.value[0] ? effectiveMargin.value[0] : 0);
+const trailingGapY = computed(() =>
+  horizontal.value && effectiveRowHeight.value < effectiveMargin.value[1] ? effectiveMargin.value[1] : 0);
+const rowPitch = computed(() => (effectiveRowHeight.value + effectiveMargin.value[1]) / props.gridScale);
+const gridStyle = computed(() => {
+  const [x, y] = effectiveMargin.value;
+  const columnGap = x - trailingGapX.value;
+  const rowGap = y - trailingGapY.value;
+  return {
+    gridAutoRows: (rowPitch.value - rowGap) + "px",
+    columnGap: columnGap + "px",
+    rowGap: rowGap + "px",
+    padding: [y, columnGap, rowGap, x].map(n => n + "px").join(" "),
+  };
 });
 
 const getSlotMetrics = () => {
@@ -159,7 +192,8 @@ const getSlotMetrics = () => {
 const effectiveSubCols = computed<number>(() => {
   const { baseSubCols, baseWidth, targetSlotW, gap } = getSlotMetrics();
   if (horizontal.value) {
-    const count = Math.floor((baseWidth - gap) / (targetCardLength.value + gap));
+    const pitch = targetCardLength.value + gap;
+    const count = pitch > 0 ? Math.floor((baseWidth - gap) / pitch) : 1;
     return (props.deviceKey === "mobile" ? 1 : Math.max(1, count)) * props.gridScale;
   }
   if (!hasCustomGroupMetrics.value || props.deviceKey === "mobile") {
@@ -172,7 +206,7 @@ const effectiveColNum = computed<number>(() => effectiveSubCols.value / props.gr
 
 const gridLayoutWidth = computed<number | undefined>(() => {
   if (horizontal.value) {
-    if (props.deviceKey === "mobile" && !customCardLength.value) return undefined;
+    if (props.deviceKey === "mobile" && customCardLength.value == null && targetCardLength.value > 0) return undefined;
     const gap = effectiveMargin.value[0];
     return Math.min(outerGridWidth.value || 1280, effectiveColNum.value * (targetCardLength.value + gap) + gap);
   }
@@ -184,7 +218,7 @@ const gridLayoutWidth = computed<number | undefined>(() => {
   return Math.min(outerGridWidth.value || 1280, Math.round(targetSlotW * cols + gap * (cols + 1)));
 });
 
-type GroupSliderField = "gridGap" | "cardSize" | "cardLength" | "iconSize";
+type GroupSliderField = GapField | "cardSize" | "cardLength" | "iconSize";
 
 const onGroupSliderInput = (field: GroupSliderField, event: Event) => {
   if (!props.group || props.isFreeCanvas) return;
@@ -216,24 +250,27 @@ type GroupSlider = {
   step: number;
   value: number;
   widthClass: string;
+  inputMax?: number;
 };
 
-const groupSliderConfigs = computed(() => ([
+const groupSliderConfigs = computed<GroupSlider[]>(() => ([
   {
-    field: "gridGap",
-    label: "卡片间距",
-    min: 4,
+    field: gapField.value,
+    label: gapLabels[gapField.value],
+    min: 0,
     max: 32,
-    step: 2,
-    value: effectiveGridGap.value,
+    step: 1,
+    value: gapField.value === "gridGap" ? effectiveGridGap.value
+      : preview.value[gapField.value] ?? props.group?.[gapField.value] ?? effectiveGridGap.value,
     widthClass: "w-10",
   },
   {
     field: "cardSize",
     label: "卡片大小",
-    min: 60,
-    max: 216,
-    step: 4,
+    min: horizontal.value ? 0 : 60,
+    max: horizontal.value ? 120 : 216,
+    inputMax: 216,
+    step: horizontal.value ? 1 : 4,
     value: effectiveCardSize.value,
     widthClass: "w-11",
   },
@@ -241,7 +278,8 @@ const groupSliderConfigs = computed(() => ([
     field: "cardLength",
     label: "卡片长度",
     min: MIN_CARD_LENGTH,
-    max: MAX_CARD_LENGTH,
+    max: 400,
+    inputMax: MAX_CARD_LENGTH,
     step: 1,
     value: targetCardLength.value,
     widthClass: "w-11",
@@ -249,9 +287,9 @@ const groupSliderConfigs = computed(() => ([
   {
     field: "iconSize",
     label: "图标大小",
-    min: 20,
-    max: 100,
-    step: 2,
+    min: horizontal.value ? 0 : 20,
+    max: horizontal.value ? 200 : 100,
+    step: horizontal.value ? 1 : 2,
     value: effectiveIconSize.value,
     widthClass: "w-10",
   },
@@ -547,7 +585,7 @@ onUnmounted(() => outerGridResizeObserver?.disconnect());
 
 defineExpose({
   sectionId: props.sectionId, layoutData, persistSectionLayout, gridWrapperRef,
-  effectiveColNum, effectiveMargin, scaledRowHeight, isCollapsed, minCardCols,
+  effectiveColNum, effectiveMargin, rowPitch, isCollapsed, minCardCols,
 });
 </script>
 
@@ -742,7 +780,17 @@ defineExpose({
           :key="slider.field"
           class="flex items-center gap-1.5 min-w-0"
         >
-          <span class="text-[11px] text-white/80 whitespace-nowrap select-none">{{ slider.label }}</span>
+          <select
+            v-if="slider.field === gapField"
+            aria-label="间距调节方式"
+            :value="gapField"
+            title="卡片间距同时调整横纵间隔，宽距和行高分别调整列间距和行间距"
+            class="gap-select shrink-0 bg-transparent text-[11px] text-white/90 cursor-pointer"
+            @change="selectGap"
+          >
+            <option v-for="(label, field) in gapLabels" :key="field" :value="field">{{ label }}</option>
+          </select>
+          <span v-else class="text-[11px] text-white/80 whitespace-nowrap select-none">{{ slider.label }}</span>
           <input
             type="range"
             :aria-label="slider.label"
@@ -762,11 +810,11 @@ defineExpose({
             type="number"
             :aria-label="slider.label + '像素值'"
             :min="slider.min"
-            :max="slider.max"
+            :max="slider.inputMax ?? slider.max"
             :data-testid="`group-slider-input-${slider.field}`"
-            @keydown.enter.prevent="commitSliderNumberEdit(slider.field, slider.min, slider.max)"
+            @keydown.enter.prevent="commitSliderNumberEdit(slider.field, slider.min, slider.inputMax ?? slider.max)"
             @keydown.escape.prevent="cancelSliderNumberEdit"
-            @blur="commitSliderNumberEdit(slider.field, slider.min, slider.max)"
+            @blur="commitSliderNumberEdit(slider.field, slider.min, slider.inputMax ?? slider.max)"
             class="w-12 px-1 py-0.5 rounded bg-white/20 border border-blue-400 text-[11px] font-mono text-white text-center outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
           <button
@@ -820,17 +868,18 @@ defineExpose({
         :class="[isEditMode ? 'canvas-section--editing pb-12' : 'canvas-section--readonly', { 'mx-auto': horizontal && isHandheld }]"
         class="relative transition-[min-height] duration-150"
         :style="{
-          width: gridLayoutWidth ? gridLayoutWidth + 'px' : undefined,
+          width: gridLayoutWidth != null ? gridLayoutWidth + 'px' : undefined,
           minHeight: minHeightPx && (isEditMode || layoutData.length > 0) ? minHeightPx + 'px' : undefined,
         }"
       >
       <!-- Subtle edit-mode column guides so blank cells are easy to target -->
       <div
-        v-if="isEditMode && effectiveSubCols >= 1"
+        v-if="isEditMode && effectiveSubCols >= 1 && !trailingGapX && (!horizontal || targetCardLength > 0)"
         class="pointer-events-none absolute inset-0 grid opacity-35"
         :style="{
           gridTemplateColumns: `repeat(${Math.max(1, Math.floor(effectiveSubCols))}, minmax(0, 1fr))`,
-          gap: effectiveMargin[0] + 'px',
+          columnGap: effectiveMargin[0] + 'px',
+          rowGap: effectiveMargin[1] + 'px',
           padding: `${effectiveMargin[1]}px ${effectiveMargin[0]}px`,
         }"
       >
@@ -854,10 +903,7 @@ defineExpose({
         class="vgl-layout text-white select-none"
         :style="{
           gridTemplateColumns: 'repeat(' + effectiveSubCols + ', minmax(0, 1fr))',
-          gridAutoRows: scaledRowHeight + 'px',
-          columnGap: effectiveMargin[0] + 'px',
-          rowGap: effectiveMargin[1] + 'px',
-          padding: effectiveMargin[1] + 'px ' + effectiveMargin[0] + 'px',
+          ...gridStyle,
         }"
       >
         <div
@@ -868,6 +914,10 @@ defineExpose({
             gridRowStart: 1 + scaleGridValue(item.y),
             gridColumnEnd: 'span ' + scaleGridValue(item.w),
             gridRowEnd: 'span ' + scaleGridValue(item.h),
+            marginRight: trailingGapX + 'px',
+            marginBottom: trailingGapY + 'px',
+            overflow: horizontal && item.kind === 'card' && (targetCardLength < 72 || effectiveCardSize < 40) ? 'clip' : undefined,
+            visibility: horizontal && item.kind === 'card' && (!targetCardLength || !effectiveCardSize) ? 'hidden' : undefined,
           }"
           :data-grid-key="item.i"
           @dragstart="isEditMode && !($event.target as HTMLElement).closest('[draggable=true]') && $event.preventDefault()"
@@ -892,8 +942,9 @@ defineExpose({
           <CanvasCard
             v-if="item.kind === 'card' && item.card"
             :item="item.card"
-            :compact="item.h * gridScale * (scaledRowHeight + effectiveMargin[1]) - effectiveMargin[1] < 80"
-            :group="preview.iconSize && group ? { ...group, iconSize: preview.iconSize } : group"
+            :is-free-canvas="isFreeCanvas"
+            :compact="item.h * gridScale * rowPitch - effectiveMargin[1] < 80"
+            :group="preview.iconSize != null && group ? { ...group, iconSize: preview.iconSize } : group"
             :is-edit-mode="isEditMode"
             :container-status="getContainerStatus(item.card)"
             :is-updating="isItemUpdating(item.card)"
@@ -1054,6 +1105,10 @@ defineExpose({
   max-width: max-content;
 }
 .group-tools.with-length { flex-basis: 650px; }
+.gap-select { color-scheme: dark; border-radius: 4px; }
+.gap-select:hover { background: rgb(255 255 255 / .1); }
+.gap-select option { color: white; background: #1e293b; }
+[data-handheld] .gap-select { min-height: 40px; font-size: 13px; }
 .group-tools input[type=range] { min-width: 50px; }
 .group-tools input[type=number] { flex-shrink: 0; }
 .reflow-actions { white-space: nowrap; }

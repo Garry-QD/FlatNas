@@ -3,6 +3,7 @@ import { computed } from "vue";
 import type { NavGroup, NavItem } from "@/types";
 import { useMainStore } from "@/stores/main";
 import IconShape from "./IconShape.vue";
+import { canvasIconScale, canvasIconShape, canvasIconText } from "@/utils/canvasIcon";
 
 export interface ContainerStatusInfo {
   state: string;
@@ -19,6 +20,7 @@ export interface ContainerStatusInfo {
 const props = defineProps<{
   item: NavItem;
   compact?: boolean;
+  isFreeCanvas?: boolean;
   group?: NavGroup;
   isEditMode: boolean;
   containerStatus?: ContainerStatusInfo;
@@ -43,22 +45,27 @@ const emit = defineEmits<{
 const store = useMainStore();
 
 const cardLayout = computed(
-  () => props.group?.cardLayout || store.appConfig.cardLayout || "vertical",
+  () => props.isFreeCanvas ? "canvas" : props.group?.cardLayout || store.appConfig.cardLayout || "vertical",
 );
 const isHorizontal = computed(() => cardLayout.value === "horizontal");
-const titleAnchor = computed(() => props.group?.titleAnchor);
+const titleAnchor = computed(() => props.isFreeCanvas ? undefined : props.group?.titleAnchor);
 
 const showCardBackground = computed(
-  () => props.group?.showCardBackground ?? store.appConfig.showCardBackground ?? true,
+  () => !props.isFreeCanvas && (props.group?.showCardBackground ?? store.appConfig.showCardBackground ?? true),
 );
 
-const iconShape = computed(() => props.group?.iconShape || store.appConfig.iconShape || "rounded");
+const iconShape = computed(() => props.isFreeCanvas
+  ? canvasIconShape(props.item.canvasIconShape)
+  : props.group?.iconShape || store.appConfig.iconShape || "rounded");
 
 const effectiveIconSize = computed(() => {
-  const base = props.group?.iconSize || store.appConfig.iconSize || 48;
+  if (props.isFreeCanvas) return 100; // SVG viewBox units. Actual size follows the grid cell.
+  const base = props.group?.iconSize ?? store.appConfig.iconSize ?? 48;
+  if (isHorizontal.value) return base;
   const modeScale = showCardBackground.value === false ? 0.85 : 1;
-  return isHorizontal.value ? Math.round(base * (40 / 48) * modeScale) : Math.round(base * modeScale);
+  return Math.round(base * modeScale);
 });
+const showIcon = computed(() => iconShape.value !== "hidden" && effectiveIconSize.value > 0);
 
 const shapeClass = computed(() => {
   const shape = iconShape.value;
@@ -70,13 +77,15 @@ const shapeClass = computed(() => {
 const hoverEffectClass = computed(() => {
   if (props.isEditMode) return "";
   const eff = store.appConfig.mouseHoverEffect;
+  if (props.isFreeCanvas && eff === "lift") return "hover:-translate-y-1";
+  if (props.isFreeCanvas && eff === "glow") return "canvas-glow";
   if (eff === "lift") return "hover:-translate-y-1 hover:shadow-lg";
   if (eff === "glow") return "hover:shadow-[0_0_15px_rgba(168,85,247,0.5)]";
   if (eff === "none") return "";
   return "hover:scale-[1.03] active:scale-[0.97]";
 });
 
-const resolvedBgImage = computed(() => props.item.backgroundImage || props.group?.backgroundImage);
+const resolvedBgImage = computed(() => props.isFreeCanvas ? undefined : props.item.backgroundImage || props.group?.backgroundImage);
 const resolvedBgBlur = computed(() =>
   props.item.backgroundImage ? (props.item.backgroundBlur ?? 6) : (props.group?.backgroundBlur ?? 6),
 );
@@ -86,6 +95,7 @@ const resolvedBgMask = computed(() =>
 
 const primaryTitleColor = computed(() => {
   if (props.item.titleColor) return props.item.titleColor;
+  if (props.isFreeCanvas) return "#ffffff";
   if (resolvedBgImage.value) return "#ffffff";
   if (props.group?.cardTitleColor) return props.group.cardTitleColor;
   if (showCardBackground.value === false && (store.appConfig.background || store.appConfig.solidBackgroundColor)) {
@@ -120,19 +130,21 @@ const cardBackgroundStyle = computed(() => {
     @touchcancel="emit('card-touchend')"
     class="card-item div-card-click-target w-full h-full flex items-center justify-center transition-all select-none relative group"
     :data-title-position="titleAnchor"
-    :data-layout="compact ? 'compact' : cardLayout"
+    :data-layout="compact && !isFreeCanvas ? 'compact' : cardLayout"
+    :data-horizontal="isHorizontal || undefined"
     :data-editing="isEditMode || undefined"
     :class="[
       isUpdating ? 'opacity-50 pointer-events-none !cursor-not-allowed animate-pulse ring-2 ring-yellow-400' : '',
       isEditMode ? 'cursor-move' : 'cursor-pointer hover:z-[20]',
-      isHorizontal ? 'flex-row px-3.5 py-2.5 gap-3 justify-start' : 'flex-col justify-center p-2',
-      shapeClass,
+      isFreeCanvas ? 'flex-col' : isHorizontal ? 'flex-row px-3.5 py-2.5 gap-3 justify-start' : 'flex-col justify-center p-2',
+      !isFreeCanvas && shapeClass,
       showCardBackground === false ? '' : 'border backdrop-blur-sm',
       hoverEffectClass,
     ]"
     :style="{
-      '--icon-size': iconShape === 'hidden' ? '0px' : effectiveIconSize + 'px',
-      '--icon-gap': iconShape === 'hidden' ? '0px' : '10px',
+      '--canvas-scale': isFreeCanvas ? canvasIconScale(item.canvasIconScale) / 100 : undefined,
+      '--icon-size': showIcon ? effectiveIconSize + 'px' : '0px',
+      '--icon-gap': showIcon ? '10px' : '0px',
       backgroundColor: cardBackgroundStyle,
       borderColor: showCardBackground === false ? 'transparent' : 'var(--card-border-color)',
     }"
@@ -158,7 +170,7 @@ const cardBackgroundStyle = computed(() => {
 
     <!-- Docker Stats Background Bars -->
     <div
-      v-if="containerStatus"
+      v-if="containerStatus && !isFreeCanvas"
       class="absolute inset-0 z-0 pointer-events-none overflow-hidden rounded-[inherit]"
     >
       <div
@@ -195,15 +207,17 @@ const cardBackgroundStyle = computed(() => {
 
     <!-- Icon -->
     <div
-      v-if="iconShape !== 'hidden'"
+      v-if="showIcon"
       class="card-icon relative flex items-center justify-center flex-shrink-0 transition-all duration-300 z-10"
-      :class="!isHorizontal && !titleAnchor && !compact ? 'mb-1.5' : ''"
+      :class="!isFreeCanvas && !isHorizontal && !titleAnchor && !compact ? 'mb-1.5' : ''"
+      :data-has-backups="isFreeCanvas && (item.backupUrls?.length || item.backupLanUrls?.length) ? '' : undefined"
     >
       <div class="absolute inset-0 overflow-hidden flex items-center justify-center rounded-[inherit]">
         <IconShape
           :shape="iconShape"
           :size="effectiveIconSize"
-          :imgScale="item.iconSize"
+          :canvas="isFreeCanvas"
+          :imgScale="isFreeCanvas ? 100 : item.iconSize"
           :bgClass="
             item.color &&
             !item.color.includes('sky') &&
@@ -212,13 +226,15 @@ const cardBackgroundStyle = computed(() => {
               ? item.color
               : 'bg-white'
           "
-          :icon="processIcon(item.icon || '')"
+          :icon="processIcon(item.icon || (isFreeCanvas ? canvasIconText(item.title) : ''))"
           class="transition-all duration-300 relative z-10 w-full h-full"
           :class="resolvedBgImage ? 'drop-shadow-lg' : ''"
         />
       </div>
 
       <!-- Container Status Dot -->
+      <span v-if="isFreeCanvas && containerStatus?.hasUpdate && !isUpdating"
+        class="absolute top-0 right-0 z-20 w-2.5 h-2.5 bg-red-500 rounded-full ring-1 ring-white" title="可更新镜像" />
       <div
         v-if="containerStatus"
         class="absolute -bottom-1 -right-1 w-3 h-3 rounded-full border-2 border-white z-20"
@@ -349,8 +365,8 @@ const cardBackgroundStyle = computed(() => {
       class="card-caption font-medium truncate relative z-10 text-center px-1.5 w-full text-sm"
       :style="{
         color: primaryTitleColor,
-        fontSize: group?.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
-        textShadow: resolvedBgImage ? '0 2px 4px rgba(0,0,0,0.8)' : 'none',
+        fontSize: !isFreeCanvas && group?.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
+        textShadow: isFreeCanvas ? undefined : resolvedBgImage ? '0 2px 4px rgba(0,0,0,0.8)' : 'none',
       }"
     >
       {{ item.title }}
@@ -371,12 +387,45 @@ const cardBackgroundStyle = computed(() => {
   --icon-space: calc(var(--fitted-icon) + var(--icon-gap));
   min-width: 0;
 }
+[data-horizontal] > :is(.card-icon, .card-caption) {
+  --fitted-icon: min(var(--icon-size), 100cqh, 62cqw);
+}
 [data-title-position$="-center"] > :is(.card-icon, .card-caption) {
   --fitted-icon: min(var(--icon-size), 100cqh, 23cqw);
 }
 .card-icon {
   width: var(--fitted-icon);
   height: var(--fitted-icon);
+}
+/* Size the complete mask and icon from the available cell, reserving one title line. */
+[data-layout="canvas"] > .card-icon {
+  --fitted-icon: calc(min(var(--canvas-width, 94cqw), max(0px, 100cqh - 27px)) * var(--canvas-scale));
+  margin-bottom: 5px;
+  filter: drop-shadow(0 2px 4px rgb(0 0 0 / .24));
+}
+[data-layout="canvas"] > .card-icon[data-has-backups] {
+  --canvas-width: max(16px, 100cqw - 24px);
+}
+[data-layout="canvas"] > .card-caption {
+  flex: none;
+  font-size: clamp(12px, 12cqmin, 16px);
+  line-height: 18px;
+  font-weight: 600;
+  text-shadow: 0 1px 3px rgb(0 0 0 / .85), 0 0 8px rgb(0 0 0 / .45);
+}
+.canvas-glow:hover > .card-icon {
+  filter: drop-shadow(0 0 8px rgb(168 85 247 / .75));
+}
+@container (max-height: 70px) and (min-aspect-ratio: 3/2) {
+  [data-layout="canvas"] > .card-icon {
+    --fitted-icon: calc(min(88cqh, 46cqw) * var(--canvas-scale));
+    position: absolute;
+    left: 3cqw;
+    margin: 0;
+  }
+  [data-layout="canvas"] > .card-caption {
+    padding-left: calc(3cqw + min(88cqh, 46cqw) * var(--canvas-scale) + 5px);
+  }
 }
 .card-icon :deep(.relative.overflow-hidden), .card-icon :deep(svg) {
   width: 100% !important;

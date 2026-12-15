@@ -14,6 +14,7 @@ const props = defineProps<{
   bgClass?: string;
   icon?: string;
   imgScale?: number;
+  canvas?: boolean;
 }>();
 
 const sizePx = computed(() => props.size ?? 48);
@@ -136,11 +137,11 @@ const pathD = computed(() => {
   <div
     v-if="shape !== 'hidden'"
     class="relative flex items-center justify-center overflow-hidden flex-shrink-0"
-    :style="{ width: sizePx + 'px', height: sizePx + 'px' }"
+    :style="canvas ? { width: '100%', height: '100%' } : { width: sizePx + 'px', height: sizePx + 'px' }"
   >
     <svg
-      :width="sizePx"
-      :height="sizePx"
+      :width="canvas ? '100%' : sizePx"
+      :height="canvas ? '100%' : sizePx"
       viewBox="0 0 100 100"
       class="absolute inset-0"
       :style="{ backgroundColor: 'transparent' }"
@@ -155,7 +156,7 @@ const pathD = computed(() => {
       <g :mask="shape === 'none' ? undefined : `url(#${maskId})`">
         <!-- 背景层：放入裁剪区域内，解决边缘溢出白边问题 -->
         <rect
-          v-if="shape !== 'none'"
+          v-if="!canvas && shape !== 'none'"
           x="0"
           y="0"
           width="100"
@@ -186,7 +187,7 @@ const pathD = computed(() => {
           dominant-baseline="middle"
           :font-size="sizePx * 0.4"
           font-family="system-ui"
-          fill="#999"
+          :fill="canvas ? '#fff' : '#999'"
         >
           {{ fallbackText }}
         </text>
@@ -203,12 +204,14 @@ const pathD = computed(() => {
           y="55"
           text-anchor="middle"
           dominant-baseline="middle"
-          :font-size="sizePx * textScale"
+          :font-size="canvas ? (Array.from(finalIcon).length === 1 ? 62 : 44) : sizePx * textScale"
           font-family="system-ui"
-          fill="#111"
+          :fill="canvas ? '#fff' : '#111'"
         >
           {{ finalIcon }}
         </text>
+        <path v-if="canvas && shape !== 'none'" :d="pathD" fill="none"
+          stroke="rgba(255,255,255,.55)" stroke-width="2" vector-effect="non-scaling-stroke" />
       </g>
     </svg>
   </div>

@@ -30,6 +30,9 @@ export interface NavItem {
   backgroundBlur?: number;
   backgroundMask?: number;
   iconSize?: number;
+  // Free canvas only. Keep the group's image crop independent.
+  canvasIconScale?: number;
+  canvasIconShape?: string;
   containerId?: string;
   containerName?: string;
   allowRestart?: boolean;
@@ -78,6 +81,8 @@ export interface NavGroup {
   autoHideTitle?: boolean;
   // Layout config overrides
   gridGap?: number;
+  columnGap?: number;
+  rowGap?: number;
   cardSize?: number;
   gap?: number;
   minWidth?: number;

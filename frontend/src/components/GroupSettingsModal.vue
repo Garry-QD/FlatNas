@@ -63,6 +63,8 @@ const handleReset = () => {
       cardLayout: undefined,
       cardSize: undefined,
       gridGap: undefined,
+      columnGap: undefined,
+      rowGap: undefined,
       cardBgColor: undefined,
       showCardBackground: undefined,
       iconShape: undefined,
@@ -195,7 +197,7 @@ const bgAlpha = computed({
           <h4 class="text-sm font-bold text-gray-800 mb-4 flex items-center gap-2">
             <span>📐 布局设置</span>
             <span
-              v-if="group.cardLayout || group.titleAnchor || group.cardLength"
+              v-if="group.cardLayout || group.titleAnchor || group.cardLength != null"
               class="text-[10px] px-2 py-0.5 bg-blue-100 text-blue-600 rounded-full"
               >已自定义</span
             >

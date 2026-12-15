@@ -121,13 +121,13 @@ export function useCanvasDrag(
     const rect = grid.getBoundingClientRect();
     const cols = target.effectiveColNum;
     const [gapX, gapY] = target.effectiveMargin;
-    const stepX = (rect.width - gapX) / cols;
-    const stepY = (target.scaledRowHeight + gapY) * scale;
+    const stepX = Math.max(1, (rect.width - gapX) / cols);
+    const stepY = Math.max(1, target.rowPitch * scale);
     const minCols = drag.item.kind === "card" ? target.minCardCols : 0.5;
     const w = Math.min(cols, Math.max(minCols, drag.item.w));
     const h = drag.item.h;
     const width = Math.max(1, w * stepX - gapX);
-    const height = h * stepY - gapY;
+    const height = Math.max(1, h * stepY - gapY);
     const left = rect.left + gapX;
     const top = rect.top + gapY;
     const dx = e.clientX - drag.offsetX * width - left;

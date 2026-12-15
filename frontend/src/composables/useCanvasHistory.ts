@@ -21,12 +21,14 @@ export function useCanvasHistory(editing: Ref<boolean>) {
   const saves = useSaveStore();
   const snapshot = () => ({
     groups: store.groups.map(
-      ({ id, items, collapsed, cardSize, cardLength, gridGap, iconSize, titleAnchor, cardLayout }) => ({
+      ({ id, items, collapsed, cardSize, cardLength, gridGap, columnGap, rowGap, iconSize, titleAnchor, cardLayout }) => ({
         id,
         collapsed,
         cardSize,
         cardLength,
         gridGap,
+        columnGap,
+        rowGap,
         iconSize,
         titleAnchor,
         cardLayout,

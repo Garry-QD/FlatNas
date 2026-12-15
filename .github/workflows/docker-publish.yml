@@ -15,11 +15,13 @@ env:
   REGISTRY: docker.io
   # github.repository as <account>/<repo>
   IMAGE_NAME: qdnas/flatnas
-  # 分支构建时使用该值作为 Docker 镜像 tag；打 Git Tag 时不使用
-  VERSION: 2.0.1
+  # 正式版 Git 标签须与此版本匹配才更新 latest。
+  VERSION: 2.0.2
 
 jobs:
   build:
+    # 同时推送分支和正式标签时，只让标签构建写入版本号和 latest。
+    if: github.event_name != 'push' || github.ref_type != 'branch' || !contains(github.event.head_commit.message, '[tag-release]')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -56,11 +58,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          # 测试期间仅发布版本标签，禁止自动更新 latest。
-          flavor: latest=false
+          # 显式控制 latest，防止测试分支或其他标签覆盖正式版。
+          flavor: latest=${{ github.ref == format('refs/tags/v{0}', env.VERSION) }}
           tags: |
             type=ref,event=tag
-            type=raw,value=${{ env.VERSION }},enable=${{ github.ref_type == 'branch' }}
+            type=raw,value=${{ env.VERSION }},enable=${{ github.ref_type == 'branch' || github.ref == format('refs/tags/v{0}', env.VERSION) }}
 
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
