@@ -2,6 +2,7 @@ version: "3.8"
 
 services:
   flatnas:
+    # 如需固定版本，可将下方镜像改为 qdnas/flatnas:2.0.1
     image: qdnas/flatnas:latest
     container_name: flatnas
     restart: unless-stopped

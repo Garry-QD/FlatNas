@@ -16,14 +16,10 @@
     "typescriptreact",
     "vue"
   ],
-  "go.workspaces": [
-    "backend"
-  ],
+  "go.workspaces": ["backend"],
   "json.schemas": [
     {
-      "fileMatch": [
-        "package.json"
-      ],
+      "fileMatch": ["package.json"],
       "url": "file:///c%3A/DEV/FlatNas/FlatNas(Go)/.vscode/schemas/package.schema.json"
     }
   ],

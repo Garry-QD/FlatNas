@@ -13,7 +13,7 @@ ENV HTTP_PROXY=$HTTP_PROXY \
 
 WORKDIR /app
 
-# Copy server/public for Vite publicDir (contains static assets like icons)
+# Copy the prebuilt web files separately from the Vite source assets
 COPY server/public ./server/public
 
 WORKDIR /app/frontend
@@ -27,7 +27,7 @@ RUN npm ci --prefer-offline --no-audit --timeout=300000
 # Copy source code
 COPY frontend/ .
 
-# Build frontend (使用 server/public 作为 publicDir，与上方 COPY 一致)
+# Build frontend from frontend/public assets into frontend/dist
 ENV TAILWIND_DISABLE_NATIVE=1
 ENV VITE_DOCKER_BUILD=1
 RUN npm run build-only

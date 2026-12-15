@@ -110,7 +110,7 @@ jspm_packages/
 *.test
 *.out
 
-# Specific binaries in root/backend/debian/server
+# Local binaries and release artifacts
 server.exe
 backend/flatnas-linux
 backend/flatnasgo-backend
@@ -125,7 +125,7 @@ docker_images/
 release_pack_*/
 
 # ----------------------
-# Frontend & Tests
+# Frontend builds and test reports (Windows builds also update the tracked server/public)
 # ----------------------
 frontend/dist/
 frontend/tmp/

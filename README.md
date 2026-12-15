@@ -1,6 +1,7 @@
 # FlatNas
 
 [![GitHub](https://img.shields.io/badge/GitHub-FlatNas-181717?style=flat&logo=github&logoColor=white)](https://github.com/Garry-QD/FlatNas)
+[![最新版本](https://img.shields.io/github/v/release/Garry-QD/FlatNas?label=Release)](https://github.com/Garry-QD/FlatNas/releases/latest)
 [![Gitee](https://img.shields.io/badge/Gitee-FlatNas-C71D23?style=flat&logo=gitee&logoColor=white)](https://gitee.com/gjx0808/FlatNas)
 [![Docker Image](https://img.shields.io/badge/Docker-qdnas%2Fflatnas-2496ED?style=flat&logo=docker&logoColor=white)](https://hub.docker.com/r/qdnas/flatnas)
 [![License](https://img.shields.io/badge/License-AGPLv3-blue?style=flat)](LICENSE)

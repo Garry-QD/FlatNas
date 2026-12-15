@@ -29,7 +29,7 @@ release_pack_*/
 *.tar.gz
 
 # Runtime User Data, Media & Local Dev Directories
-# Note: keep server/public available for Dockerfile COPY server/public
+# Dockerfile copies server/public separately. Vite reads assets from frontend/public.
 server/data/
 server/PC/
 server/APP/
