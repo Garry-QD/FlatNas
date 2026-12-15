@@ -25,6 +25,10 @@ func UploadMusic(c *gin.Context) {
 	}
 
 	files := form.File["files"]
+	if len(files) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择音乐文件"})
+		return
+	}
 	var count int
 	var errors []string
 	username := c.GetString("username")

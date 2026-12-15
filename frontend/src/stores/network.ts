@@ -1,9 +1,8 @@
-import { ref } from "vue";
+import { ref, watch } from "vue";
 import { defineStore } from "pinia";
 import { useAuthStore } from "./auth";
 import { useConfigStore } from "./config";
 import { toApiUrl } from "@/utils/runtimeUrls";
-import { useStorage } from "@vueuse/core";
 
 export const useNetworkStore = defineStore("network", () => {
   const auth = useAuthStore();
@@ -229,14 +228,10 @@ export const useNetworkStore = defineStore("network", () => {
 
   // ---- Wallpaper ----
   const DEFAULT_WALLPAPER_NAME = "default-wallpaper.svg";
-  const wallpaperListPc = useStorage<string[]>("flatnas-wallpaper-list-pc", [DEFAULT_WALLPAPER_NAME]);
-  const wallpaperListMobile = useStorage<string[]>("flatnas-wallpaper-list-mobile", [DEFAULT_WALLPAPER_NAME]);
-
-  const ensureDefaultWallpaperFirst = (list: string[]) => {
-    const next = list.filter((name) => typeof name === "string" && name.length > 0);
-    const noDefault = next.filter((name) => name !== DEFAULT_WALLPAPER_NAME);
-    return [DEFAULT_WALLPAPER_NAME, ...noDefault];
-  };
+  // The server filters by account. Never reuse another login's cached list.
+  const wallpaperListPc = ref<string[]>([DEFAULT_WALLPAPER_NAME]);
+  const wallpaperListMobile = ref<string[]>([DEFAULT_WALLPAPER_NAME]);
+  let wallpaperRequest = 0;
 
   const buildOrderedWallpaperList = (list: unknown, savedOrder: string[] | undefined) => {
     const cleanList = Array.isArray(list)
@@ -253,30 +248,28 @@ export const useNetworkStore = defineStore("network", () => {
   };
 
   const fetchWallpaperLists = async () => {
+    const request = ++wallpaperRequest;
     const headers = getHeaders();
     const pcEndpoint = configStore.appConfig.wallpaperApiPcList || "/api/backgrounds";
     const mobileEndpoint = configStore.appConfig.wallpaperApiMobileList || "/api/mobile_backgrounds";
-    try {
-      const [pcRes, mobileRes] = await Promise.all([
-        fetch(pcEndpoint, { headers }),
-        fetch(mobileEndpoint, { headers }),
-      ]);
-      if (pcRes.ok) {
-        wallpaperListPc.value = buildOrderedWallpaperList(await pcRes.json(), configStore.appConfig.pcWallpaperOrder);
-      } else {
-        wallpaperListPc.value = ensureDefaultWallpaperFirst(wallpaperListPc.value);
-      }
-      if (mobileRes.ok) {
-        wallpaperListMobile.value = buildOrderedWallpaperList(await mobileRes.json(), configStore.appConfig.mobileWallpaperOrder);
-      } else {
-        wallpaperListMobile.value = ensureDefaultWallpaperFirst(wallpaperListMobile.value);
-      }
-    } catch (error) {
-      console.error("Failed to fetch wallpaper lists", error);
-      wallpaperListPc.value = ensureDefaultWallpaperFirst(wallpaperListPc.value);
-      wallpaperListMobile.value = ensureDefaultWallpaperFirst(wallpaperListMobile.value);
+    const load = async (endpoint: string, type: "pc" | "mobile") => {
+      const response = await fetch(endpoint, { headers, cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const list = await response.json();
+      if (request !== wallpaperRequest) return;
+      if (type === "pc") wallpaperListPc.value = buildOrderedWallpaperList(list, configStore.appConfig.pcWallpaperOrder);
+      else wallpaperListMobile.value = buildOrderedWallpaperList(list, configStore.appConfig.mobileWallpaperOrder);
+    };
+    const results = await Promise.allSettled([load(pcEndpoint, "pc"), load(mobileEndpoint, "mobile")]);
+    for (const result of results) {
+      if (result.status === "rejected") console.error("Failed to fetch wallpaper list", result.reason);
     }
   };
+  watch(() => auth.token, () => {
+    wallpaperListPc.value = [DEFAULT_WALLPAPER_NAME];
+    wallpaperListMobile.value = [DEFAULT_WALLPAPER_NAME];
+    void fetchWallpaperLists();
+  });
 
   // ---- Global drag ----
   const globalDrag = ref({ active: false, isFiles: false, point: { x: 0, y: 0 }, depth: 0, scope: "" });

@@ -66,9 +66,9 @@ defineProps<{
     }"
   >
     <div
-      v-if="ipInfo.location && ipInfo.location !== '未知位置'"
+      v-if="formattedLocation"
       class="text-[19px] font-medium sm:font-bold w-full truncate flex-1 flex items-center justify-center -mt-px"
-      :title="ipInfo.location"
+      :title="ipInfo.location ? '服务器公网出口（估算） · ' + ipInfo.location : formattedLocation"
     >
       {{ formattedLocation }}
     </div>

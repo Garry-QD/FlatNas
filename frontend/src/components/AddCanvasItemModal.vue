@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from "vue";
-import { useStorage } from "@vueuse/core";
+import { useEventBus, useStorage } from "@vueuse/core";
 import { useI18n } from "vue-i18n";
 import { useMainStore } from "@/stores/main";
 import { FREE_CANVAS_GROUP_ID } from "@/utils/gridLayout";
@@ -294,12 +294,13 @@ const musicManagerOpen = ref(false);
 const isMusicListLoading = ref(false);
 const musicFiles = ref<string[]>([]);
 const musicManagerStatus = ref("");
+const musicChanged = useEventBus<void>("flatnas:music-changed");
 
 const fetchMusicFiles = async () => {
   isMusicListLoading.value = true;
   musicManagerStatus.value = "";
   try {
-    const res = await fetch("/api/music-list");
+    const res = await fetch("/api/music-list", { headers: store.getHeaders() });
     if (!res.ok) throw new Error(String(res.status));
     const list = (await res.json()) as unknown;
     musicFiles.value = Array.isArray(list) ? list.map((x) => String(x)) : [];
@@ -321,19 +322,16 @@ const toggleMusicManager = async () => {
 const deleteMusicFile = async (filePath: string) => {
   if (!filePath) return;
   try {
-    const token = localStorage.getItem("flat-nas-token");
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-
     const res = await fetch("/api/music", {
       method: "DELETE",
-      headers,
+      headers: store.getHeaders(),
       body: JSON.stringify({ path: filePath }),
     });
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       throw new Error(data.error || String(res.status));
     }
+    musicChanged.emit();
     await fetchMusicFiles();
   } catch (e: unknown) {
     console.error(e);
@@ -343,8 +341,10 @@ const deleteMusicFile = async (filePath: string) => {
 };
 
 const uploadMusic = async (event: Event) => {
-  const files = (event.target as HTMLInputElement).files;
-  if (!files || files.length === 0) return;
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files || []);
+  input.value = "";
+  if (!files.length) return;
 
   const formData = new FormData();
   for (let i = 0; i < files.length; i++) {
@@ -356,9 +356,8 @@ const uploadMusic = async (event: Event) => {
 
   uploadStatus.value = `${t("settings.messages.uploading")} ${files.length} ${t("settings.messages.files")}`;
   try {
-    const token = localStorage.getItem("flat-nas-token");
-    const headers: Record<string, string> = {};
-    if (token) headers["Authorization"] = `Bearer ${token}`;
+    const headers = store.getHeaders();
+    delete headers["Content-Type"];
 
     const res = await fetch("/api/music/upload", {
       method: "POST",
@@ -366,8 +365,10 @@ const uploadMusic = async (event: Event) => {
       body: formData,
     });
     const data = await res.json();
-    if (data.success) {
+    if (res.ok && data.success && data.count > 0) {
+      musicChanged.emit();
       uploadStatus.value = `${t("settings.messages.uploadSuccess")} ${data.count} ${t("settings.messages.files")}`;
+      if (data.errors?.length) uploadStatus.value += " · " + data.errors.join("；");
       if (musicManagerOpen.value) {
         await fetchMusicFiles();
       }
@@ -634,7 +635,7 @@ const uploadMusic = async (event: Event) => {
                     <span>{{ $t("settings.sections.uploadMusic") }}</span>
                     <input
                       type="file"
-                      accept="audio/*"
+                      accept=".mp3,.flac,.wav,.m4a,.ogg"
                       class="hidden"
                       multiple
                       @change="uploadMusic"

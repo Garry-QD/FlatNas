@@ -559,6 +559,9 @@ server {
 | `PORT` | `3000` | 后端监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `BASE_DIR` | 自动探测 | 数据根目录（容器内为 `/app`） |
+| `FLATNAS_PC_DIR` | `$BASE_DIR/server/PC` | PC 壁纸的容器内绝对路径 |
+| `FLATNAS_APP_DIR` | `$BASE_DIR/server/APP` | 手机壁纸的容器内绝对路径 |
+| `FLATNAS_MUSIC_DIR` | `$BASE_DIR/server/music` | 本地音乐的容器内绝对路径 |
 | `BASE_PATH` | 空 | 子路径部署前缀，如 `/flatnas` |
 | `TZ` | `Asia/Shanghai` | 时区 |
 | `GIN_MODE` | `release` | Gin 运行模式 |
@@ -608,7 +611,9 @@ A：① 确认书签同时填写了「外网链接」与「内网链接」；②
 A：确认容器已挂载 `/var/run/docker.sock`，且「设置 → Docker 管理 → Docker 服务」开关已启用；可在同一页面点击「测试连接」。
 
 **Q：壁纸上传后不显示？**
-A：确认对应目录已正确挂载（PC 端 `server/PC`，移动端 `server/APP`），且容器对挂载目录有写权限。
+旧版 Docker Compose 的挂载可以直接沿用，无需迁移。Linux 区分大小写，请保留容器内的 `/app/server/PC`、`/app/server/APP`、`/app/server/music` 和 `/app/server/data`。前三个目录保存媒体，最后一个目录保存账号和文件归属信息。容器需要对这些目录有读写权限。
+
+只更换宿主机目录时，修改卷映射冒号左边即可。若容器内路径也曾改动，例如将电脑壁纸挂载到 `/media/desktop`，请设置 `FLATNAS_PC_DIR=/media/desktop` 并重新创建容器。浏览器仍使用 `/backgrounds/`、`/mobile_backgrounds/` 和 `/music/`。用上传时的账号重新打开媒体库即可查看自己的文件。
 
 **Q：升级后配置会丢失吗？**
 A：不会。配置全部在挂载的数据目录中，升级镜像不会影响；建议升级前在「账户管理 → 配置版本」中保存一个版本快照。

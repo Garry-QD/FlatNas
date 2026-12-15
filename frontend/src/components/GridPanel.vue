@@ -921,8 +921,8 @@ useResumeRefresh({
 onMounted(() => {
   isLanMode.value = evaluateNetworkMode(-1).isLan;
   void checkLatency();
-  void fetchIp(true);
-  ipInterval = window.setInterval(() => void fetchIp(true), 3600000);
+  void fetchIp(false);
+  ipInterval = window.setInterval(() => void fetchIp(false), 3600000);
 });
 
 let gridPostInitReady = false;
@@ -1996,49 +1996,8 @@ const copyToClipboard = async (text: string) => {
   }, 1200);
 };
 
-const formattedLocation = computed(() => {
-  const loc = ipInfo.value.location;
-  if (!loc) return "";
-  const parts = loc.split(" ").filter((p) => p.trim());
-  if (parts.length === 0) return "";
-
-  let isp = "";
-  let area = "";
-
-  if (parts.length >= 2) {
-    const lastPart = parts[parts.length - 1];
-    const isIsp = /[a-zA-Z]/.test(lastPart) || /电信|联通|移动|铁通|网通|教育|科技|信息|网络|数据|通信|广播|电视|有线|公司/.test(lastPart);
-    if (isIsp) {
-      isp = lastPart;
-      area = parts.slice(0, parts.length - 1).join(" ");
-    } else {
-      area = parts.join(" ");
-    }
-  } else {
-    area = parts[0];
-  }
-
-  area = area.replace(/^.+?省/, "");
-  area = area.replace(/^.+?市(?=.+)/, "");
-
-  if (isp) {
-    isp = isp.replace(/ADSL|宽带|光纤/gi, "");
-  }
-
-  const shortArea = area.trim();
-  if (shortArea) {
-    const chineseMatch = shortArea.match(/[\u4e00-\u9fa5]+[市区县]/);
-    if (chineseMatch) {
-      return chineseMatch[0];
-    }
-    const englishMatch = shortArea.match(/([A-Z][a-z]+(?:\s+[a-z]+)*?)(?:\s+(?:network|province|state|region|node|china))/i);
-    if (englishMatch) {
-      return englishMatch[1].trim();
-    }
-  }
-
-  return shortArea || loc;
-});
+const detectedCity = ref("");
+const formattedLocation = computed(() => store.appConfig.ipCityOverride?.trim() || detectedCity.value);
 
 const fetchIp = async (force = false) => {
   const initialIsLanMode = isLanMode.value;
@@ -2088,17 +2047,22 @@ const fetchIp = async (force = false) => {
     lastKnownViaCdn.value = Boolean(data.viaCdn);
 
     if (data.success) {
-      ipInfo.value.location = data.location || "未知位置";
+      const city = data.city?.trim() || data.region?.trim() || data.country?.trim() || "";
+      detectedCity.value = city && data.cityConfirmed === false ? "≈ " + city : city;
+      ipInfo.value.location = data.location || city;
       isLanMode.value = evaluateNetworkMode(latency.value).isLan;
       store.ipFetchStatus = "success";
     } else {
-      ipInfo.value.location = "未知位置";
+      detectedCity.value = "";
+      ipInfo.value.location = "";
       isLanMode.value = evaluateNetworkMode(latency.value).isLan ?? initialIsLanMode;
       store.ipFetchStatus = "error";
     }
     store.isLanModeInited = true;
   } catch (e) {
     console.error("IP Fetch Error", e);
+    detectedCity.value = "";
+    ipInfo.value.location = "";
     ipInfo.value.wanIp = "";
     lastKnownClientIp.value = "";
     lastKnownClientIpSource.value = "";

@@ -1807,6 +1807,10 @@ const onSectionChange = (section: string) => {
       </div>
 
       <div v-if="activeTab === 'network'" class="pref-secondary">
+        <label class="pref-row">
+          <span>IP 组件显示城市<small>自动定位显示服务器公网出口的大致城市。若与实际位置不符，可手动填写，仅影响 IP 组件。留空恢复自动。</small></span>
+          <input type="text" maxlength="32" placeholder="自动定位" v-model.trim="store.appConfig.ipCityOverride" @change="store.markDirty()" />
+        </label>
 
 
         <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 space-y-3">

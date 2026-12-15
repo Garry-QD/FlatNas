@@ -278,10 +278,12 @@ func ListMobileBackgrounds(c *gin.Context) {
 }
 
 func listBackgrounds(c *gin.Context, dir string) {
+	c.Header("Cache-Control", "private, no-store")
 	username := c.GetString("username")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		c.JSON(http.StatusOK, []string{})
+		fmt.Printf("[Wallpaper] Cannot read %s: %v\n", dir, err)
+		c.JSON(http.StatusInternalServerError, []string{})
 		return
 	}
 
@@ -326,7 +328,7 @@ func listBackgrounds(c *gin.Context, dir string) {
 		return fileInfos[i].ModTime().After(fileInfos[j].ModTime())
 	})
 
-	var names []string
+	names := []string{}
 	for _, info := range fileInfos {
 		name := info.Name()
 		if isSupportedWallpaperFile(name) {
@@ -444,6 +446,10 @@ func uploadBackground(c *gin.Context, dir string, webPrefix string) {
 	}
 
 	files := form.File["files"]
+	if len(files) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择壁纸文件"})
+		return
+	}
 	assetMetaMu.Lock()
 	store, metaErr := loadAssetMetaStoreUnlocked()
 	if metaErr != nil {
@@ -476,7 +482,8 @@ func uploadBackground(c *gin.Context, dir string, webPrefix string) {
 		filename := fmt.Sprintf("custom_%d%s%s", ts, suffix, ext)
 		if err := c.SaveUploadedFile(file, filepath.Join(dir, filename)); err != nil {
 			assetMetaMu.Unlock()
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save " + filename})
+			fmt.Printf("[UploadBackground] Cannot write to %s: %v\n", dir, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "壁纸写入失败，请检查 " + filepath.Base(dir) + " 目录的挂载、写入权限和磁盘空间"})
 			return
 		}
 		owner := username

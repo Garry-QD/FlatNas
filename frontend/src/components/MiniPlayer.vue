@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, nextTick } from "vue";
-import { useStorage } from "@vueuse/core";
+import { useEventBus, useStorage } from "@vueuse/core";
 import { useMainStore } from "../stores/main";
 
 const store = useMainStore();
@@ -43,14 +43,28 @@ const getMusicUrl = (fileName: string) => {
 };
 
 // 📥 获取列表
+let listRequest = 0;
 const fetchMusicList = async () => {
+  const request = ++listRequest;
   try {
-    const res = await fetch("/api/music-list");
-    const files = await res.json();
+    const res = await fetch("/api/music-list", { headers: store.getHeaders() });
+    if (!res.ok) throw new Error(String(res.status));
+    const data = await res.json();
+    if (request !== listRequest) return;
+    const files: string[] = Array.isArray(data) ? data : [];
+    musicList.value = files;
+    if (files.includes(currentSongName.value)) {
+      history.value = history.value.filter(name => files.includes(name));
+      historyIndex.value = history.value.lastIndexOf(currentSongName.value);
+      return;
+    }
+    audioRef.value?.pause();
+    isPlaying.value = false;
+    history.value = [];
+    historyIndex.value = -1;
     if (files.length > 0) {
-      musicList.value = files;
       // 初始化播放第一首
-      const firstSong = files[Math.floor(Math.random() * files.length)];
+      const firstSong = files[Math.floor(Math.random() * files.length)]!;
       currentSongName.value = firstSong;
       history.value = [firstSong];
       historyIndex.value = 0;
@@ -64,9 +78,13 @@ const fetchMusicList = async () => {
       currentSongName.value = "无音乐";
     }
   } catch {
+    if (request !== listRequest) return;
     currentSongName.value = "获取失败";
   }
 };
+
+useEventBus<void>("flatnas:music-changed").on(fetchMusicList);
+watch(() => store.token, fetchMusicList);
 
 let playRequestId = 0;
 let switchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -262,6 +280,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  listRequest++;
   console.log("[MiniPlayer] Unmounted");
   if (mountTimer) clearTimeout(mountTimer);
 });

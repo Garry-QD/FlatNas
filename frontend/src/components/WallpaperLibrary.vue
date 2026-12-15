@@ -39,6 +39,7 @@ const mobileWallpapers = computed<string[]>({
 });
 const loading = ref(false);
 const uploading = ref(false);
+const uploadMessage = ref("");
 const fileInput = ref<HTMLInputElement | null>(null);
 const wallpaperPreviewErrors = ref<Record<string, string>>({});
 
@@ -255,6 +256,8 @@ const executeUpload = async () => {
   if (pendingFiles.value.length === 0) return;
 
   uploading.value = true;
+  uploadMessage.value = "";
+  const type = activeTab.value === "mobile" ? "mobile" : "pc";
   const formData = new FormData();
   pendingFiles.value.forEach((file) => {
     formData.append("files", file);
@@ -262,7 +265,7 @@ const executeUpload = async () => {
 
   // Determine endpoint based on active tab
   const endpoint =
-    activeTab.value === "pc"
+    type === "pc"
       ? store.appConfig.wallpaperApiPcUpload || "/api/backgrounds/upload"
       : store.appConfig.wallpaperApiMobileUpload || "/api/mobile_backgrounds/upload";
 
@@ -273,15 +276,21 @@ const executeUpload = async () => {
       body: formData,
     });
 
-    if (res.ok) {
-      await fetchWallpapers();
-      store.refreshResources(); // 刷新资源版本号，更新图片缓存
-    } else {
-      alert("上传失败");
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.success || !data.files?.length) {
+      uploadMessage.value = res.status === 413 ? "图片过大，请检查反向代理的上传大小限制"
+        : res.status === 401 ? "登录已过期，请重新登录后上传"
+        : data?.error || `上传失败，未收到图片路径（HTTP ${res.status}）`;
+      return;
     }
+    await fetchWallpapers();
+    const list = type === "pc" ? wallpapers.value : mobileWallpapers.value;
+    uploadMessage.value = data.files.every((file: { filename: string }) => list.includes(file.filename))
+      ? `已上传 ${data.files.length} 张${type === "pc" ? "电脑" : "手机"}壁纸`
+      : "文件已保存，但列表尚未显示，请刷新并确认登录账号，无需重复上传";
   } catch (e) {
     console.error(e);
-    alert("上传出错");
+    uploadMessage.value = "上传连接中断，请先刷新壁纸库确认结果";
   } finally {
     uploading.value = false;
     pendingFiles.value = [];
@@ -463,6 +472,7 @@ const hydrate = (type: Device) => {
 };
 
 watch(() => props.show, visible => {
+  uploadMessage.value = "";
   if (!visible) return cleanupPreview();
   void fetchWallpapers();
   const pc = savedApi("pc")?.lastUpdated || 0;
@@ -820,7 +830,7 @@ onBeforeUnmount(cleanupPreview);
             <input
               ref="fileInput"
               type="file"
-              accept="image/*"
+              accept=".jpg,.jpeg,.png,.gif,.webp,.svg"
               multiple
               class="hidden"
               @change="handleUpload"
@@ -828,6 +838,9 @@ onBeforeUnmount(cleanupPreview);
           </div>
         </div>
 
+        <div v-if="uploadMessage && activeTab !== 'api'" role="status" class="px-4 py-2 text-sm text-blue-800 bg-blue-50">
+          {{ uploadMessage }}
+        </div>
         <!-- Content -->
         <div class="flex-1 overflow-y-auto p-6 bg-gray-50">
 

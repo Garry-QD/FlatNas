@@ -815,7 +815,7 @@ const fetchTracks = async () => {
     if (tracks.value.length === 0 && allowMusicListFallback) {
       try {
         const res = await fetch(`${API_BASE.value}/music-list`, {
-          headers: getHeaders(),
+          headers: store.getHeaders(),
         });
         if (res.ok) {
           const files = await res.json();

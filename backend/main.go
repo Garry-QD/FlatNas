@@ -92,6 +92,19 @@ func trimBasePath(basePath, reqPath string) string {
 	return reqPath
 }
 
+func registerMediaRoutes(api, authorized *gin.RouterGroup) {
+	// Guests see shared files. Signed-in users also see their own uploads.
+	api.GET("/music-list", middleware.OptionalAuthMiddleware(), handlers.GetMusicList)
+	api.GET("/backgrounds", middleware.OptionalAuthMiddleware(), handlers.ListBackgrounds)
+	api.GET("/mobile_backgrounds", middleware.OptionalAuthMiddleware(), handlers.ListMobileBackgrounds)
+	authorized.POST("/music/upload", handlers.UploadMusic)
+	authorized.DELETE("/music", handlers.DeleteMusic)
+	authorized.DELETE("/backgrounds/:name", handlers.DeleteBackground)
+	authorized.DELETE("/mobile_backgrounds/:name", handlers.DeleteMobileBackground)
+	authorized.POST("/backgrounds/upload", handlers.UploadBackground)
+	authorized.POST("/mobile_backgrounds/upload", handlers.UploadMobileBackground)
+}
+
 func main() {
 	fmt.Println("Backend process started")
 	gin.SetMode(gin.ReleaseMode)
@@ -274,9 +287,6 @@ func main() {
 		api.POST("/visitor/track", handlers.TrackVisitor)                                                // Public endpoint
 		api.GET("/transfer/file/:filename", middleware.OptionalAuthMiddleware(), handlers.ServeFile)
 		api.GET("/transfer/thumb/:filename/:size", middleware.OptionalAuthMiddleware(), handlers.ServeThumb)
-		api.GET("/music-list", handlers.GetMusicList) // Added Music List
-		api.GET("/backgrounds", handlers.ListBackgrounds)
-		api.GET("/mobile_backgrounds", handlers.ListMobileBackgrounds)
 
 		// Protected Routes
 		authorized := api.Group("/")
@@ -327,13 +337,7 @@ func main() {
 			authorized.POST("/wallpaper/resolve", handlers.ResolveWallpaper)
 			authorized.POST("/wallpaper/fetch", handlers.FetchWallpaper)
 
-			// Backgrounds Management
-			authorized.DELETE("/backgrounds/:name", handlers.DeleteBackground)
-			authorized.DELETE("/mobile_backgrounds/:name", handlers.DeleteMobileBackground)
-			authorized.POST("/backgrounds/upload", handlers.UploadBackground)
-			authorized.POST("/mobile_backgrounds/upload", handlers.UploadMobileBackground)
-			authorized.POST("/music/upload", handlers.UploadMusic) // Added Music Upload
-			authorized.DELETE("/music", handlers.DeleteMusic)      // Added Music Delete
+			registerMediaRoutes(api, authorized)
 
 			// Transfer
 			authorized.GET("/transfer/items", handlers.GetTransferItems)

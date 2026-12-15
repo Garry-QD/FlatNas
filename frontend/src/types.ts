@@ -178,6 +178,7 @@ export interface AppConfig {
   groupGap?: number;
   autoPlayMusic?: boolean;
   iconSize?: number;
+  ipCityOverride?: string;
   showFooterStats?: boolean;
   footerHtml?: string;
   footerHeight?: number;

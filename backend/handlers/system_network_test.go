@@ -101,3 +101,31 @@ func TestGetIPCdnSignalAndNoStore(t *testing.T) {
 		t.Fatalf("expected cdnHeader=Ali-CDN-Real-IP, got %#v", payload["cdnHeader"])
 	}
 }
+
+func TestChooseIPCity(t *testing.T) {
+	const ip = "203.0.113.9"
+	first := &IPInfo{IP: ip, City: "杭州市"}
+	other := &IPInfo{IP: "2001:db8::1", City: "上海"}
+	shanghai := &IPInfo{IP: ip, City: "Shanghai"}
+	for _, tc := range []struct {
+		name      string
+		rows      []*IPInfo
+		city      string
+		confirmed bool
+	}{
+		{"same city", []*IPInfo{first, {IP: ip, City: "Hangzhou"}}, "杭州市", true},
+		{"different exit", []*IPInfo{first, other, other, shanghai}, "杭州市", false},
+		{"same exit consensus", []*IPInfo{first, shanghai, {IP: ip, City: "上海市"}}, "上海市", true},
+		{"bad address", []*IPInfo{nil, {IP: "", City: "北京"}, {IP: "127.0.0.1", City: "武汉"}, other}, "上海", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := chooseIPCity(tc.rows)
+			if got == nil || got.City != tc.city || ok != tc.confirmed {
+				t.Fatalf("got %+v confirmed=%t", got, ok)
+			}
+		})
+	}
+	if got, _ := chooseIPCity([]*IPInfo{nil, {IP: ip, City: "Unknown"}}); got != nil {
+		t.Fatal("expected no result")
+	}
+}

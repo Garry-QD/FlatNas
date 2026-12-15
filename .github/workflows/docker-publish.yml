@@ -3,7 +3,7 @@ name: Docker Build and Publish
 on:
   push:
     branches: ["main", "master"]
-    # 只对 Git Tag (v*.*.*) 触发，与 VERSION 无关
+    # Git Tag 构建保留原标签名。
     tags: ["v*.*.*"]
   pull_request:
     branches: ["main", "master"]
@@ -56,11 +56,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # 测试期间仅发布版本标签，禁止自动更新 latest。
+          flavor: latest=false
           tags: |
             type=ref,event=tag
             type=raw,value=${{ env.VERSION }},enable=${{ github.ref_type == 'branch' }}
-            type=raw,value=latest,enable=${{ github.event_name != 'pull_request' && !contains(github.ref_name, 'dev') }}
-            
 
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action

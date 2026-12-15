@@ -73,9 +73,9 @@ func Init() {
 	DefaultFile = filepath.Join(DataDir, "default.json")
 	SecretFile = filepath.Join(DataDir, "secret.key")
 	DocDir = filepath.Join(BaseDir, "server", "doc")
-	MusicDir = filepath.Join(BaseDir, "server", "music")
-	BackgroundsDir = filepath.Join(BaseDir, "server", "PC")
-	MobileBackgroundsDir = filepath.Join(BaseDir, "server", "APP")
+	MusicDir = mediaDir("FLATNAS_MUSIC_DIR", "music")
+	BackgroundsDir = mediaDir("FLATNAS_PC_DIR", "PC")
+	MobileBackgroundsDir = mediaDir("FLATNAS_APP_DIR", "APP")
 	IconCacheDir = filepath.Join(DataDir, "icon-cache")
 	// PublicDir 是后端对外提供前端静态文件的运行目录。
 	// 源素材请维护在 frontend/public，构建时会复制到这里；不要直接把这里当素材源目录编辑。
@@ -91,6 +91,17 @@ func Init() {
 	}
 	ensureAdditionalDataFiles()
 	loadSecretKey()
+}
+
+// Keep the original Docker mount points unless a custom container path is explicit.
+func mediaDir(env, name string) string {
+	if custom := strings.TrimSpace(os.Getenv(env)); custom != "" {
+		if filepath.IsAbs(custom) {
+			return filepath.Clean(custom)
+		}
+		log.Printf("Ignoring %s: expected an absolute media directory", env)
+	}
+	return filepath.Join(BaseDir, "server", name)
 }
 
 func dirExists(path string) bool {

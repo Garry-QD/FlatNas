@@ -5,6 +5,7 @@ import (
 	"flatnasgo-backend/config"
 	"flatnasgo-backend/utils"
 	"fmt"
+	"golang.org/x/sync/singleflight"
 	"io"
 	"log"
 	stdnet "net"
@@ -15,7 +16,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"sort"
@@ -293,13 +293,14 @@ func SaveCustomScripts(c *gin.Context) {
 
 // IPCache holds the cached public IP information
 type IPCache struct {
-	IP       string
-	Location string
-	Country  string
-	Region   string
-	City     string
-	Updated  time.Time
-	Mutex    sync.RWMutex
+	IP        string
+	Location  string
+	Country   string
+	Region    string
+	City      string
+	Confirmed bool
+	Updated   time.Time
+	Mutex     sync.RWMutex
 }
 
 // IPInfo is a unified struct for IP provider responses
@@ -312,7 +313,7 @@ type IPInfo struct {
 }
 
 var globalIPCache IPCache
-var isFetchingIP int32
+var ipFetch singleflight.Group
 
 // StartIPFetcher starts a background goroutine to fetch public IP every 6 hours using fallback chain
 func StartIPFetcher() {
@@ -363,7 +364,7 @@ func fetchIPFromProvider(provider string) (*IPInfo, error) {
 		return info, nil
 
 	case "ipwhois":
-		resp, err := client.Get("http://ipwho.is/")
+		resp, err := client.Get("https://ipwho.is/")
 		if err != nil {
 			return nil, err
 		}
@@ -440,6 +441,7 @@ func fetchIPFromProvider(provider string) (*IPInfo, error) {
 			return nil, err
 		}
 		info := &IPInfo{}
+		info.IP, _ = result["ipAddress"].(string)
 		if city, ok := result["cityName"].(string); ok {
 			info.City = city
 		}
@@ -546,43 +548,71 @@ func normalizeCityToChinese(city string) string {
 	return city
 }
 
-func fetchIPAndCache() bool {
-	if !atomic.CompareAndSwapInt32(&isFetchingIP, 0, 1) {
-		return false
-	}
-	defer atomic.StoreInt32(&isFetchingIP, 0)
-
-	// 优先尝试 ip-api（支持中文），失败后重试 2 次
-	for attempt := 0; attempt < 3; attempt++ {
-		info, err := fetchIPFromProvider("ip-api")
-		if err == nil && info.City != "" {
-			info.City = normalizeCityToChinese(info.City)
-			saveIPInfoToCache(info, "ip-api")
-			return true
-		}
-		if attempt < 2 {
-			time.Sleep(500 * time.Millisecond)
-		}
-	}
-
-	// ip-api 完全失败后，才尝试其他备用提供商
-	for _, provider := range ipProviders[1:] {
-		info, err := fetchIPFromProvider(provider)
-		if err != nil {
-			log.Printf("[IPFetcher] %s failed: %v", provider, err)
+// A proxy or dual-stack host can use different public addresses for different
+// providers. Never attach the city of one address to another.
+func chooseIPCity(results []*IPInfo) (*IPInfo, bool) {
+	var first *IPInfo
+	counts := map[string]int{}
+	for _, info := range results {
+		if info == nil {
 			continue
 		}
-		if info.City != "" {
-			info.City = normalizeCityToChinese(info.City)
-			saveIPInfoToCache(info, provider)
-			return true
+		ip := stdnet.ParseIP(strings.TrimSpace(info.IP))
+		city := strings.TrimSpace(info.City)
+		if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || city == "" || strings.EqualFold(city, "unknown") || city == "未知" {
+			continue
+		}
+		candidate := *info
+		candidate.IP = ip.String()
+		candidate.City = normalizeCityToChinese(city)
+		if first == nil {
+			first = &candidate
+		}
+		if first.IP != candidate.IP {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSuffix(candidate.City, "市"))
+		counts[key]++
+		if counts[key] >= 2 {
+			if key == strings.ToLower(strings.TrimSuffix(first.City, "市")) {
+				return first, true
+			}
+			return &candidate, true
 		}
 	}
-	log.Println("[IPFetcher] All providers failed")
-	return false
+	return first, false
 }
 
-func saveIPInfoToCache(info *IPInfo, provider string) {
+func fetchIPAndCache() bool {
+	ok, _, _ := ipFetch.Do("public-ip", func() (any, error) {
+		results := make([]*IPInfo, len(ipProviders))
+		// Query two sources first. Only use the fallback pair if necessary.
+		for start := 0; start < len(ipProviders); start += 2 {
+			var wg sync.WaitGroup
+			for i := start; i < min(start+2, len(ipProviders)); i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					info, err := fetchIPFromProvider(ipProviders[i])
+					if err == nil {
+						results[i] = info
+					}
+				}()
+			}
+			wg.Wait()
+			info, confirmed := chooseIPCity(results)
+			if info != nil && (confirmed || start+2 >= len(ipProviders)) {
+				saveIPInfoToCache(info, confirmed)
+				return true, nil
+			}
+		}
+		log.Println("[IPFetcher] All providers failed")
+		return false, nil
+	})
+	return ok.(bool)
+}
+
+func saveIPInfoToCache(info *IPInfo, confirmed bool) {
 	location := info.City
 	if info.Region != "" {
 		location = info.Region + " " + location
@@ -596,12 +626,13 @@ func saveIPInfoToCache(info *IPInfo, provider string) {
 	globalIPCache.Mutex.Lock()
 	globalIPCache.IP = info.IP
 	globalIPCache.City = info.City
+	globalIPCache.Confirmed = confirmed
 	globalIPCache.Region = info.Region
 	globalIPCache.Country = info.Country
 	globalIPCache.Location = location
 	globalIPCache.Updated = time.Now()
 	globalIPCache.Mutex.Unlock()
-	log.Printf("[IPFetcher] Success via %s: %s", provider, info.City)
+	log.Printf("[IPFetcher] City cross-checked: %t", confirmed)
 }
 
 func GetIP(c *gin.Context) {
@@ -622,6 +653,7 @@ func GetIP(c *gin.Context) {
 	country := globalIPCache.Country
 	region := globalIPCache.Region
 	city := globalIPCache.City
+	confirmed := globalIPCache.Confirmed
 	updated := globalIPCache.Updated
 	globalIPCache.Mutex.RUnlock()
 
@@ -636,6 +668,7 @@ func GetIP(c *gin.Context) {
 			"country":        country,
 			"region":         region,
 			"city":           city,
+			"cityConfirmed":  confirmed,
 			"queryIp":        ip,
 			"clientIp":       clientIp,
 			"clientIpSource": clientIpSource,
@@ -670,6 +703,7 @@ func GetIP(c *gin.Context) {
 			"country":        globalIPCache.Country,
 			"region":         globalIPCache.Region,
 			"city":           globalIPCache.City,
+			"cityConfirmed":  globalIPCache.Confirmed,
 			"queryIp":        globalIPCache.IP,
 			"clientIp":       clientIp,
 			"clientIpSource": clientIpSource,
@@ -879,8 +913,9 @@ func Ping(c *gin.Context) {
 
 // GetMusicList returns list of music files
 func GetMusicList(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	username := c.GetString("username")
-	var files []string
+	files := []string{}
 	assetMetaMu.Lock()
 	store, metaErr := loadAssetMetaStoreUnlocked()
 	if metaErr != nil {
@@ -888,6 +923,7 @@ func GetMusicList(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, []string{})
 		return
 	}
+	changed := false
 	err := filepath.Walk(config.MusicDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -899,6 +935,7 @@ func GetMusicList(c *gin.Context) {
 				rel = normalizeAssetKey(rel)
 				if _, ok := store.Music[rel]; !ok {
 					store.Music[rel] = assetMetaEntry{Owner: nil}
+					changed = true
 				}
 				if canAccessOwnedAsset(store.Music[rel].Owner, username) {
 					files = append(files, rel)
@@ -907,7 +944,10 @@ func GetMusicList(c *gin.Context) {
 		}
 		return nil
 	})
-	saveErr := saveAssetMetaStoreUnlocked(store)
+	var saveErr error
+	if err == nil && changed {
+		saveErr = saveAssetMetaStoreUnlocked(store)
+	}
 	assetMetaMu.Unlock()
 
 	if err != nil || saveErr != nil {
