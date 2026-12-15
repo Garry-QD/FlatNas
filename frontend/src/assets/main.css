@@ -276,9 +276,3 @@
   background-color: var(--rss-form-tag-hover-bg);
   color: var(--rss-form-tag-hover-text);
 }
-
-@media (max-width: 1024px) and (max-height: 768px) {
-  html {
-    zoom: 0.9;
-  }
-}

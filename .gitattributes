@@ -1,0 +1,13 @@
+# Keep runtime files out of source archives as well as packaged releases.
+/server/data export-ignore
+/server/doc export-ignore
+/server/music export-ignore
+/server/PC export-ignore
+/server/APP export-ignore
+/server/daily-bing export-ignore
+/debian/server/data export-ignore
+/debian/server/doc export-ignore
+/debian/server/music export-ignore
+/debian/server/PC export-ignore
+/debian/server/APP export-ignore
+/debian/server/daily-bing export-ignore

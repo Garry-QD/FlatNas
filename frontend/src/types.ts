@@ -43,6 +43,9 @@ export interface NavItem {
 }
 
 export interface NavGroup {
+  // Position of the title inside each card in this group.
+  titleAnchor?: `${"top" | "middle" | "bottom"}-${"left" | "center" | "right"}`;
+  cardLength?: number;
   id: string;
   title: string;
   icon?: string;
@@ -98,6 +101,9 @@ export interface SearchEngine {
 }
 
 export interface WallpaperConfig {
+  sourceUrl?: string;
+  imagePath?: string;
+  imageHash?: string;
   type: "api" | "local";
   url: string;
   enabled: boolean;
@@ -218,6 +224,7 @@ export interface SystemConfig {
 
 export interface WidgetConfig {
   id: string;
+  widgetVersion?: number;
   type: string;
   enable: boolean;
   groupId?: string;

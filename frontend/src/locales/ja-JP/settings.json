@@ -1,4 +1,10 @@
 {
+  "ambient": {
+    "loading": "天気を取得中…",
+    "missing": "天気設定で高徳地図のキーを設定してください。",
+    "unavailable": "現在、位置情報または天気を取得できません。",
+    "egress": "サーバーの公開 IP で測位"
+  },
   "title": "設定",
   "tabs": {
     "style": "外観レイアウト",
@@ -100,7 +106,7 @@
     "dayMode": "昼間モード",
     "dayModeDesc": "昼間 6:00-18:00、夜間 18:00-6:00 自動調整マスク",
     "weatherEffect": "天気エフェクト",
-    "weatherEffectDesc": "雨の日に自動で背景の雨エフェクトを有効化",
+    "weatherEffectDesc": "IP を基に毎時、高徳地図の天気を取得します。雨・雪・霧の全画面効果は CPU と GPU を使用し、スマホやタブレットの電池消費が増えます。",
     "setAsWallpaper": "壁紙に設定",
     "topBarLayout": "トップバー配置",
     "standardLayout": "標準レイアウト",
@@ -601,7 +607,7 @@
     "dayModeSection": "昼モード",
     "dayModeDescFull": "昼6:00-18:00、夜18:00-6:00に自動的にマスクを調整",
     "weatherEffectSection": "環境天気エフェクト",
-    "weatherEffectDescFull": "雨天時に自動的に背景雨エフェクトを有効化",
+    "weatherEffectDescFull": "IP を基に毎時、高徳地図の天気を取得します。雨・雪・霧の全画面効果は CPU と GPU を使用し、スマホやタブレットの電池消費が増えます。",
     "bgImageLabel": "背景画像",
     "uploadMusicBtn": "音楽をアップロード",
     "refreshingList": "更新中...",

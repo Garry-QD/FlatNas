@@ -57,7 +57,7 @@ const statusTooltip = computed(() => {
   if (store.isConnected) return "WebSocket 已连接";
   const wsStatus = store.status;
   const wsConnectingOrOpen = wsStatus === "CONNECTING" || wsStatus === "OPEN";
-  if (isHttpPollingActive.value) return "WebSocket 不可用，HTTP 轮询同步中（15s 间隔）";
+  if (isHttpPollingActive.value) return "WebSocket 不可用，正在通过 HTTP 检查更新";
   if (!store.isLogged) return "访客模式 · 数据已加载";
   if (wsConnectingOrOpen) return "WebSocket 连接中...";
   return "网络不可用";

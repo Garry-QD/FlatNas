@@ -18,7 +18,7 @@ declare global {
   }
 }
 
-const APP_LOCAL_PREFIXES = ["/assets", "/favicon.ico", "/default-wallpaper.svg", "/rain-texture.png"];
+const APP_LOCAL_PREFIXES = ["/assets", "/favicon.ico", "/default-wallpaper.svg"];
 const BACKEND_PREFIXES = ["/api", "/backgrounds", "/mobile_backgrounds", "/icon-cache", "/music", "/public", "/proxy"];
 
 const isBlank = (value: unknown) => String(value ?? "").trim() === "";
@@ -39,8 +39,6 @@ const isSpecialUrl = (value: string) =>
   value.startsWith("data:") || value.startsWith("blob:") || value.startsWith("mailto:") || value.startsWith("tel:");
 
 const trimTrailingSlash = (value: string) => value.replace(/\/+$/, "");
-
-const trimLeadingSlash = (value: string) => value.replace(/^\/+/, "");
 
 const matchesPrefix = (value: string, prefix: string) => value === prefix || value.startsWith(`${prefix}/`) || value.startsWith(`${prefix}?`) || value.startsWith(`${prefix}#`);
 

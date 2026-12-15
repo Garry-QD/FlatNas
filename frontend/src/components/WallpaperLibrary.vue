@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, watch, onBeforeUnmount } from "vue";
+import { ref, computed, watch, onBeforeUnmount } from "vue";
 import { useMainStore } from "../stores/main";
+import type { AppConfig } from "@/types";
 import { VueDraggable } from "vue-draggable-plus";
-import { cacheImage, getCachedImage } from "@/utils/imageCache";
+import { wallpaperHash, readWallpaper, wallpaperPaused } from "@/utils/wallpaper";
 import { v4 as uuidv4 } from "uuid";
 import { acquireObjectUrl, releaseObjectUrl } from "@/utils/objectUrlRuntime";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
@@ -40,7 +41,6 @@ const loading = ref(false);
 const uploading = ref(false);
 const fileInput = ref<HTMLInputElement | null>(null);
 const wallpaperPreviewErrors = ref<Record<string, string>>({});
-let removeErrorTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Confirm Modal State
 const showConfirmModal = ref(false);
@@ -101,7 +101,7 @@ const getWallpaperDisplayUrl = (name: string, type: "pc" | "mobile") =>
   store.getAssetUrl(getWallpaperPath(name, type));
 
 const selectWallpaper = (name: string, type: "pc" | "mobile") => {
-  if (setWallpaper(name, type)) {
+  if (!getWallpaperPreviewError(name, type) && setWallpaper(name, type)) {
     const url = getWallpaperDisplayUrl(name, type);
     emit("select", { url, type });
     emit("update:show", false);
@@ -133,21 +133,13 @@ const setWallpaper = (name: string, type: "pc" | "mobile") => {
   return true;
 };
 
-const prependWallpaperToList = (name: string, type: "pc" | "mobile") => {
-  if (!name || name === DEFAULT_WALLPAPER) return;
+const orderWithWallpaper = (name: string, type: "pc" | "mobile") => {
   const currentList = type === "pc" ? wallpapers.value : mobileWallpapers.value;
-  const nextList = [
+  return [
     DEFAULT_WALLPAPER,
     name,
     ...currentList.filter((item) => item !== DEFAULT_WALLPAPER && item !== name),
   ];
-  if (type === "pc") {
-    wallpapers.value = nextList;
-    store.appConfig.pcWallpaperOrder = nextList;
-  } else {
-    mobileWallpapers.value = nextList;
-    store.appConfig.mobileWallpaperOrder = nextList;
-  }
 };
 
 const inferImageExtension = (blob: Blob, urlHint: string) => {
@@ -192,26 +184,6 @@ const handleWallpaperPreviewError = (
     ...wallpaperPreviewErrors.value,
     [getWallpaperErrorKey(name, type)]: attemptedUrl,
   };
-  
-  if (name !== DEFAULT_WALLPAPER) {
-    if (removeErrorTimer) clearTimeout(removeErrorTimer);
-    removeErrorTimer = setTimeout(() => {
-      const list = type === "pc" ? wallpapers.value : mobileWallpapers.value;
-      const index = list.indexOf(name);
-      if (index > -1) {
-        list.splice(index, 1);
-        if (type === "pc") {
-          wallpapers.value = [...wallpapers.value];
-          store.appConfig.pcWallpaperOrder = [...wallpapers.value];
-        } else {
-          mobileWallpapers.value = [...mobileWallpapers.value];
-          store.appConfig.mobileWallpaperOrder = [...mobileWallpapers.value];
-        }
-        store.markDirty();
-      }
-      removeErrorTimer = null;
-    }, 1000);
-  }
 };
 
 const draggableList = computed({
@@ -326,37 +298,29 @@ const handleDelete = (name: string, type: "pc" | "mobile") => {
   showConfirmModal.value = true;
 };
 
-const executeDelete = async (name: string, type: "pc" | "mobile") => {
-  // Check if active wallpaper is being deleted
-  const url = getWallpaperPath(name, type);
-  const currentBg = stripTransientQueryParams(
-    type === "pc" ? store.appConfig.background : store.appConfig.mobileBackground,
-  );
+const brokenNames = computed(() => {
+  const type = activeTab.value;
+  if (type === "api") return [];
+  return (type === "pc" ? wallpapers.value : mobileWallpapers.value)
+    .filter(name => name !== DEFAULT_WALLPAPER && getWallpaperPreviewError(name, type));
+});
 
-  if (url === currentBg) {
-    // Reset to default
-    const defaultUrl = getWallpaperPath(DEFAULT_WALLPAPER, type);
-    if (type === "pc") {
-      store.appConfig.background = defaultUrl;
-      // 删除当前壁纸并回退到默认时，同时停用 API 自动更新避免立即被覆盖
-      if (store.appConfig.wallpaperConfig?.enabled) {
-        store.appConfig.wallpaperConfig = {
-          ...store.appConfig.wallpaperConfig,
-          enabled: false,
-        };
-      }
-    } else {
-      store.appConfig.mobileBackground = defaultUrl;
-      if (store.appConfig.mobileWallpaperConfig?.enabled) {
-        store.appConfig.mobileWallpaperConfig = {
-          ...store.appConfig.mobileWallpaperConfig,
-          enabled: false,
-        };
-      }
+const cleanBroken = () => {
+  const type = activeTab.value;
+  if (type === "api") return;
+  const names = [...brokenNames.value];
+  confirmMessage.value = "确定从壁纸库永久删除这 " + names.length + " 张失效壁纸吗？";
+  confirmAction.value = async () => {
+    for (const name of names) {
+      if (getWallpaperPreviewError(name, type)) await executeDelete(name, type, false);
     }
-    store.markDirty();
-  }
+    await fetchWallpapers();
+    store.refreshResources();
+  };
+  showConfirmModal.value = true;
+};
 
+const executeDelete = async (name: string, type: "pc" | "mobile", refresh = true) => {
   const base =
     type === "pc"
       ? store.appConfig.wallpaperApiPcDeleteBase || "/api/backgrounds"
@@ -370,14 +334,27 @@ const executeDelete = async (name: string, type: "pc" | "mobile") => {
       headers: store.getHeaders(),
     });
 
-    if (res.ok) {
+    if (!res.ok) throw new Error(String(res.status));
+    const current = type === "pc" ? store.appConfig.background : store.appConfig.mobileBackground;
+    if (getWallpaperPath(name, type) === stripTransientQueryParams(current)) {
+      setWallpaper(DEFAULT_WALLPAPER, type);
+    }
+    clearWallpaperPreviewError(name, type);
+    if (type === "pc") {
+      wallpapers.value = wallpapers.value.filter(item => item !== name);
+      store.appConfig.pcWallpaperOrder = [...wallpapers.value];
+    } else {
+      mobileWallpapers.value = mobileWallpapers.value.filter(item => item !== name);
+      store.appConfig.mobileWallpaperOrder = [...mobileWallpapers.value];
+    }
+    store.markDirty();
+    await store.saveData();
+    if (refresh) {
       await fetchWallpapers();
       store.refreshResources();
-    } else {
-      alert("删除失败");
     }
-  } catch (e) {
-    console.error(e);
+  } catch {
+    alert("删除或保存失败，请刷新后重试");
   }
 };
 
@@ -435,391 +412,177 @@ const lockButtonLabel = computed(() =>
 );
 
 const customApiUrl = ref("");
-const currentGeneratorUrl = ref("");
+type Device = "pc" | "mobile";
+const apiDevice = ref<Device>("pc");
+const autoUpdate = ref(false);
+const apiMessage = ref("");
 const resolvingUrl = ref(false);
+const applyingApi = ref(false);
 const previewBlob = ref<Blob | null>(null);
-const previewResolvedUrl = ref("");
 const previewDisplayUrl = ref("");
-const previewSourceUrl = ref("");
-const previewRequestId = ref(0);
-const previewObjectUrl = ref("");
 const previewKey = "wallpaper-preview";
+let requestId = 0;
 
 const presetApis = [
   {
     name: "Bing 每日壁纸",
     url: "https://bing.biturl.top/?resolution=1920&format=image&index=0&mkt=zh-CN",
-    autoUpdate: true,
   },
-  { name: "随机风景 (Picsum)", url: "https://picsum.photos/1920/1080", autoUpdate: false },
-  { name: "随机二次元 (PC)", url: "https://www.loliapi.com/acg/pc/", autoUpdate: false },
-  { name: "随机二次元 (PE)", url: "https://www.loliapi.com/acg/pe/", autoUpdate: false },
+  { name: "随机风景 (Picsum)", url: "https://picsum.photos/1920/1080" },
+  { name: "随机二次元 (PC)", url: "https://www.loliapi.com/acg/pc/" },
+  { name: "随机二次元 (PE)", url: "https://www.loliapi.com/acg/pe/" },
 ];
 
-const setPreviewUrl = (url: string) => {
-  if (previewObjectUrl.value) {
-    releaseObjectUrl(previewKey, true);
-    previewObjectUrl.value = "";
-  }
-  previewDisplayUrl.value = url;
-  if (url.startsWith("blob:")) {
-    previewObjectUrl.value = url;
-  }
-};
+const savedApi = (type: Device) => type === "pc"
+  ? store.appConfig.wallpaperConfig : store.appConfig.mobileWallpaperConfig;
 
-const setPreviewBlob = (blob: Blob) => {
-  const url = acquireObjectUrl(previewKey, blob);
-  previewBlob.value = blob;
-  setPreviewUrl(url);
+const sourceFor = (type: Device) => {
+  const config = savedApi(type);
+  const current = type === "pc" ? store.appConfig.background : store.appConfig.mobileBackground;
+  return config?.sourceUrl || [config?.url, current].find(url => url && /^https?:\/\//i.test(url)) || "";
 };
 
 const cleanupPreview = () => {
-  if (previewObjectUrl.value) {
-    releaseObjectUrl(previewKey, true);
-    previewObjectUrl.value = "";
-  }
+  requestId++;
+  resolvingUrl.value = false;
+  apiMessage.value = "";
+  if (previewBlob.value) releaseObjectUrl(previewKey, true);
   previewBlob.value = null;
-  previewResolvedUrl.value = "";
   previewDisplayUrl.value = "";
 };
 
-watch(customApiUrl, (nextUrl) => {
-  const normalized = nextUrl.trim();
-  if (!normalized) {
-    currentGeneratorUrl.value = "";
-    previewSourceUrl.value = "";
-    cleanupPreview();
+watch(customApiUrl, cleanupPreview, { flush: "sync" });
+
+const hydrate = (type: Device) => {
+  apiDevice.value = type;
+  cleanupPreview();
+  customApiUrl.value = sourceFor(type);
+  autoUpdate.value = !!savedApi(type)?.enabled;
+  const path = savedApi(type)?.imagePath;
+  if (path) previewDisplayUrl.value = store.getAssetUrl(path);
+};
+
+watch(() => props.show, visible => {
+  if (!visible) return cleanupPreview();
+  void fetchWallpapers();
+  const pc = savedApi("pc")?.lastUpdated || 0;
+  const mobile = savedApi("mobile")?.lastUpdated || 0;
+  hydrate(mobile > pc || (!sourceFor("pc") && sourceFor("mobile")) ? "mobile" : "pc");
+}, { immediate: true });
+
+const fetchPreviewImage = async () => {
+  const source = customApiUrl.value.trim();
+  cleanupPreview();
+  if (!source) return;
+  if (!/^https?:\/\//i.test(source)) {
+    apiMessage.value = "请输入有效的 HTTP 或 HTTPS 地址";
     return;
   }
-  if (normalized !== previewSourceUrl.value) {
-    currentGeneratorUrl.value = "";
-    cleanupPreview();
-  }
-});
-
-watch(
-  () => props.show,
-  (visible) => {
-    if (visible) {
-      fetchWallpapers();
-      return;
-    }
-    cleanupPreview();
-  },
-);
-
-const fetchPreviewImage = async (url: string, options?: { forceRefresh?: boolean }) => {
-  const normalizedUrl = url.trim();
-  if (!normalizedUrl) return;
-  const forceRefresh = !!options?.forceRefresh;
-  const cleanSourceUrl = stripTransientQueryParams(normalizedUrl);
-  const requestUrl = forceRefresh
-    ? `${cleanSourceUrl}${cleanSourceUrl.includes("?") ? "&" : "?"}v=${Date.now()}`
-    : cleanSourceUrl;
-  currentGeneratorUrl.value = normalizedUrl;
-  previewSourceUrl.value = normalizedUrl;
-  const requestId = ++previewRequestId.value;
+  const id = requestId;
   resolvingUrl.value = true;
-  cleanupPreview();
-
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    if (!forceRefresh) {
-      const cachedBlob = await getCachedImage(cleanSourceUrl);
-      if (requestId !== previewRequestId.value) return;
-      if (cachedBlob) {
-        previewResolvedUrl.value = cleanSourceUrl;
-        setPreviewBlob(cachedBlob);
-        resolvingUrl.value = false;
-        return;
+    const res = await fetch("/api/wallpaper/proxy?url=" + encodeURIComponent(source) + "&uuid=" + uuidv4(), {
+      headers: authHeadersOnly(), signal: controller.signal, cache: "no-store",
+    });
+    const blob = await readWallpaper(res);
+    if (id !== requestId) return;
+    previewBlob.value = blob;
+    previewDisplayUrl.value = acquireObjectUrl(previewKey, blob);
+    return blob;
+  } catch (e) {
+    if (id === requestId) apiMessage.value = controller.signal.aborted ? "请求超时，请重试"
+      : e instanceof TypeError ? "网络错误，请检查网络连接" : (e as Error).message;
+  } finally {
+    clearTimeout(timeout);
+    if (id === requestId) resolvingUrl.value = false;
+  }
+};
+
+const usePreset = (url: string) => {
+  customApiUrl.value = url;
+  void fetchPreviewImage();
+};
+
+const applyCustomApi = async (type: Device, apply = true) => {
+  const sourceUrl = customApiUrl.value.trim();
+  if (!sourceUrl || applyingApi.value || resolvingUrl.value) return;
+  applyingApi.value = true;
+  apiMessage.value = "";
+  try {
+    const previous = savedApi(type);
+    const current = type === "pc" ? store.appConfig.background : store.appConfig.mobileBackground;
+    const reuse = apply && sourceUrl === previous?.sourceUrl && previous.imagePath === current
+      && !!current && !previewBlob.value;
+    let backgroundPath = reuse ? current : "";
+    let hash = reuse ? previous?.imageHash : "";
+    let uploadedFilename = "";
+    if (!reuse) {
+      const blob = previewBlob.value || await fetchPreviewImage();
+      if (!blob) return;
+      const id = requestId;
+      hash = await wallpaperHash(blob);
+      if (apply && hash && hash === previous?.imageHash && previous.imagePath === current && current) {
+        backgroundPath = current;
+      } else {
+        const form = new FormData();
+        form.append("files", blob, "blob_" + Date.now() + "." + inferImageExtension(blob, sourceUrl));
+        const endpoint = type === "pc" ? store.appConfig.wallpaperApiPcUpload || "/api/backgrounds/upload"
+          : store.appConfig.wallpaperApiMobileUpload || "/api/mobile_backgrounds/upload";
+        const res = await fetch(endpoint, { method: "POST", headers: authHeadersOnly(), body: form });
+        if (!res.ok) throw new Error("壁纸上传失败 (HTTP " + res.status + ")");
+        const data = await res.json();
+        const file = data.files?.[0];
+        if (!data.success || !file?.path) throw new Error("上传失败，未收到图片路径");
+        backgroundPath = file.path;
+        uploadedFilename = file.filename;
+      }
+      if (id !== requestId) return;
+    }
+    const patch: Partial<AppConfig> = {};
+    if (apply) {
+      const config = { type: "api" as const, url: sourceUrl, sourceUrl, enabled: autoUpdate.value,
+        imagePath: backgroundPath, imageHash: hash, lastUpdated: Date.now() };
+      if (type === "pc") {
+        patch.background = backgroundPath;
+        patch.wallpaperConfig = config;
+      } else {
+        patch.mobileBackground = backgroundPath;
+        patch.mobileWallpaperConfig = config;
       }
     }
-  } catch (e) {
-    console.warn("Cache lookup failed", e);
-  }
-
-  // 2. Try Proxy (Preferred for consistency)
-  try {
-    const uuid = uuidv4();
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000); // 10s timeout
-
-    const res = await fetch(
-      `/api/wallpaper/proxy?url=${encodeURIComponent(requestUrl)}&uuid=${uuid}`,
-      {
-        signal: controller.signal,
-        headers: authHeadersOnly(),
-      },
-    );
-    clearTimeout(timeoutId);
-
-    if (requestId !== previewRequestId.value) return;
-    if (res.ok) {
-      const blob = await res.blob();
-      await cacheImage(cleanSourceUrl, blob, res.headers.get("ETag") || undefined);
-      previewResolvedUrl.value = requestUrl;
-      setPreviewBlob(blob);
-      resolvingUrl.value = false;
+    if (uploadedFilename) {
+      patch[type === "pc" ? "pcWallpaperOrder" : "mobileWallpaperOrder"] = orderWithWallpaper(uploadedFilename, type);
+    }
+    const result = await store.saveData(true, false, patch);
+    if (result !== "saved" && !(result === "no_change" && !apply && !store.isSaving)) {
+      apiMessage.value = result === "conflict" ? "设置已在其他设备更改，请刷新后重试" : "未能保存壁纸设置，请稍后重试";
       return;
     }
-  } catch (e) {
-    console.warn("Proxy fetch failed, falling back to direct URL", e);
-  }
-
-  // 3. Fallback to Direct URL (Resolve Redirects)
-  try {
-    const res = await fetch("/api/wallpaper/resolve", {
-      method: "POST",
-      headers: store.getHeaders(),
-      body: JSON.stringify({ url: requestUrl }),
-    });
-    if (requestId !== previewRequestId.value) return;
-    const resolvedUrl = res.ok ? (await res.json()).url : requestUrl;
-    previewResolvedUrl.value = resolvedUrl;
-    try {
-      const proxyRes = await fetch(
-        `/api/wallpaper/proxy?url=${encodeURIComponent(resolvedUrl)}&uuid=${requestId}`,
-        { headers: authHeadersOnly() },
-      );
-      if (requestId !== previewRequestId.value) return;
-      if (proxyRes.ok) {
-        const blob = await proxyRes.blob();
-        setPreviewBlob(blob);
-        return;
-      }
-    } catch (e) {
-      console.warn("Resolve proxy fetch failed, using URL preview", e);
-    }
-    previewBlob.value = null;
-    setPreviewUrl(resolvedUrl);
-  } catch {
-    if (requestId !== previewRequestId.value) return;
-    previewBlob.value = null;
-    previewResolvedUrl.value = requestUrl;
-    setPreviewUrl(requestUrl);
-  } finally {
-    if (requestId === previewRequestId.value) {
-      resolvingUrl.value = false;
-    }
-  }
-};
-
-const usePreset = async (url: string) => {
-  customApiUrl.value = url;
-  await fetchPreviewImage(url);
-};
-
-const handleRefresh = () => {
-  const url = customApiUrl.value.trim() || currentGeneratorUrl.value;
-  if (url) {
-    fetchPreviewImage(stripTransientQueryParams(url), { forceRefresh: true });
-  }
-};
-
-const applyingApi = ref(false);
-
-const applyCustomApi = async (type: "pc" | "mobile", apply: boolean = true) => {
-  const sourceUrl = customApiUrl.value.trim() || currentGeneratorUrl.value;
-  if (!sourceUrl) return;
-
-  applyingApi.value = true;
-  try {
-    let backgroundPath = "";
-    let uploadedFilename = "";
-
-    const getPreviewBlob = async () => {
-      if (resolvingUrl.value) {
-        for (let i = 0; i < 20 && resolvingUrl.value; i += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-      }
-      const tryDirectFetch = async (url: string) => {
-        try {
-          const res = await fetch(url, { cache: "no-store" });
-          if (!res.ok) return null;
-          const blob = await res.blob();
-          setPreviewBlob(blob);
-          return blob;
-        } catch {
-          return null;
-        }
-      };
-      if (previewBlob.value) return previewBlob.value;
-      if (!previewResolvedUrl.value && !previewDisplayUrl.value && sourceUrl) {
-        await fetchPreviewImage(sourceUrl);
-      }
-      if (previewBlob.value) return previewBlob.value;
-      const urlToFetch =
-        previewResolvedUrl.value ||
-        stripTransientQueryParams(currentGeneratorUrl.value) ||
-        stripTransientQueryParams(sourceUrl);
-      if (urlToFetch) {
-        const proxyRes = await fetch(
-          `/api/wallpaper/proxy?url=${encodeURIComponent(urlToFetch)}&uuid=apply`,
-          { headers: authHeadersOnly() },
-        );
-        if (proxyRes.ok) {
-          const blob = await proxyRes.blob();
-          previewResolvedUrl.value = urlToFetch;
-          setPreviewBlob(blob);
-          return blob;
-        }
-        const directBlob = await tryDirectFetch(urlToFetch);
-        if (directBlob) return directBlob;
-      }
-      if (urlToFetch && urlToFetch.startsWith("http")) {
-        const separator = urlToFetch.includes("?") ? "&" : "?";
-        const timestampedUrl = `${urlToFetch}${separator}v=${Date.now()}`;
-        const res = await fetch("/api/wallpaper/resolve", {
-          method: "POST",
-          headers: store.getHeaders(),
-          body: JSON.stringify({ url: timestampedUrl }),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          previewResolvedUrl.value = data.url;
-          const proxyRes = await fetch(
-            `/api/wallpaper/proxy?url=${encodeURIComponent(data.url)}&uuid=apply-resolve`,
-            { headers: authHeadersOnly() },
-          );
-          if (proxyRes.ok) {
-            const blob = await proxyRes.blob();
-            setPreviewBlob(blob);
-            return blob;
-          }
-          const directBlob = await tryDirectFetch(data.url);
-          if (directBlob) return directBlob;
-        }
-      }
-      if (customApiUrl.value.startsWith("blob:")) {
-        const blob = await fetch(customApiUrl.value).then((r) => r.blob());
-        setPreviewBlob(blob);
-        return blob;
-      }
-      return null;
-    };
-
-    const blob = await getPreviewBlob();
-
-    if (blob) {
-      if (apply && type === "pc") {
-        document.body.style.backgroundImage = `url(${previewDisplayUrl.value || sourceUrl})`;
-      }
-
-      const formData = new FormData();
-      // Generate filename based on type and timestamp
-      const ext = inferImageExtension(
-        blob,
-        previewResolvedUrl.value || currentGeneratorUrl.value || sourceUrl,
-      );
-      const filename = `blob_${Date.now()}.${ext}`;
-      formData.append("files", blob, filename);
-      
-      const endpoint = type === "pc" 
-        ? (store.appConfig.wallpaperApiPcUpload || "/api/backgrounds/upload")
-        : (store.appConfig.wallpaperApiMobileUpload || "/api/mobile_backgrounds/upload");
-
-      const uploadRes = await fetch(endpoint, {
-        method: "POST",
-        headers: authHeadersOnly(),
-        body: formData,
-      });
-      
-      if (uploadRes.ok) {
-        const uploadData = await uploadRes.json();
-        if (uploadData.success && uploadData.files && uploadData.files.length > 0) {
-          backgroundPath = uploadData.files[0].path;
-          uploadedFilename = uploadData.files[0].filename || "";
-        } else {
-          throw new Error("Upload failed: No path returned");
-        }
-      } else {
-        throw new Error("Upload failed: " + uploadRes.statusText);
-      }
-    } else {
-      throw new Error("No preview image available");
-    }
-
-    // Now apply configuration
+    if (patch.pcWallpaperOrder) wallpapers.value = patch.pcWallpaperOrder;
+    if (patch.mobileWallpaperOrder) mobileWallpapers.value = patch.mobileWallpaperOrder;
     if (apply) {
-      const preset = presetApis.find(
-        (p) => p.url === currentGeneratorUrl.value || p.url === sourceUrl,
-      );
-      const enableScheduler = preset ? preset.autoUpdate : false;
-      const urlToSave = enableScheduler ? (currentGeneratorUrl.value || sourceUrl) : backgroundPath;
-
-      const config = {
-        type: "api" as const,
-        url: urlToSave,
-        enabled: !!enableScheduler,
-        lastUpdated: Date.now(),
-      };
-
-      if (type === "pc") {
-        store.appConfig.background = backgroundPath; // Use the server path
-        store.appConfig.wallpaperConfig = config;
-      } else { 
-        store.appConfig.mobileBackground = backgroundPath;
-        store.appConfig.mobileWallpaperConfig = config;
+      apiDevice.value = type;
+      // On HTTP LAN origins Web Crypto may be unavailable. Reuse the uploaded
+      // file until the user requests another preview, even without a digest.
+      if (!hash) {
+        cleanupPreview();
+        previewDisplayUrl.value = store.getAssetUrl(backgroundPath);
       }
-      // 记录 API 自动设置的路径，使 useWallpaperRotation 能识别用户后续是否手动切换
-      if (enableScheduler && backgroundPath) {
-        try {
-          const key =
-            type === "pc"
-              ? "flatnas_wallpaper_last_api_path_pc"
-              : "flatnas_wallpaper_last_api_path_mobile";
-          localStorage.setItem(key, backgroundPath);
-        } catch {
-          // ignore
-        }
-      }
-      if (uploadedFilename) {
-        prependWallpaperToList(uploadedFilename, type);
-      }
-      store.refreshResources();
-      store.markDirty();
-      alert("设置成功");
-    } else {
-      if (uploadedFilename) {
-        prependWallpaperToList(uploadedFilename, type);
-      }
-      await fetchWallpapers();
-      if (uploadedFilename) {
-        prependWallpaperToList(uploadedFilename, type);
-      }
-      store.refreshResources();
-      activeTab.value = type;
-      alert(type === "pc" ? "已保存到 PC 壁纸库" : "已保存到手机壁纸库");
     }
+    store.refreshResources();
+    if (!apply) activeTab.value = type;
+    apiMessage.value = apply ? "已应用并保存" : "已保存到壁纸库";
   } catch (e) {
-    console.error(e);
-    alert("请求出错，请检查网络");
-    // Fallback logic as requested: "Failure -> Default icon"
-    if (type === "pc") {
-      store.appConfig.background = `/${DEFAULT_WALLPAPER}`;
-    }
+    apiMessage.value = e instanceof TypeError ? "网络错误，请检查网络连接" :
+      (e as Error).message.startsWith("Save failed") ? "保存失败，原壁纸已保留" : (e as Error).message;
   } finally {
     applyingApi.value = false;
   }
 };
 
-onMounted(() => {
-  fetchWallpapers();
-  if (store.appConfig.background?.startsWith("http")) {
-    previewSourceUrl.value = store.appConfig.background;
-    customApiUrl.value = store.appConfig.background;
-    previewResolvedUrl.value = store.appConfig.background;
-    setPreviewUrl(store.appConfig.background);
-  }
-});
-
-onBeforeUnmount(() => {
-  if (removeErrorTimer) {
-    clearTimeout(removeErrorTimer);
-    removeErrorTimer = null;
-  }
-  cleanupPreview();
-});
+onBeforeUnmount(cleanupPreview);
 </script>
 
 <template>
@@ -1037,6 +800,9 @@ onBeforeUnmount(() => {
               }}</span>
             </button>
 
+            <button v-if="brokenNames.length" class="text-xs text-red-600" @click="cleanBroken">
+              清理失效壁纸 ({{ brokenNames.length }})
+            </button>
             <button
               @click="fetchWallpapers"
               class="px-3 py-1.5 rounded-lg text-xs font-medium text-gray-600 hover:bg-gray-100 transition-colors flex items-center gap-1"
@@ -1064,18 +830,6 @@ onBeforeUnmount(() => {
 
         <!-- Content -->
         <div class="flex-1 overflow-y-auto p-6 bg-gray-50">
-          <!-- Resolving/Loading overlay for API tab -->
-          <div
-            v-if="resolvingUrl"
-            class="absolute inset-x-0 top-[120px] bottom-0 z-50 bg-white/60 backdrop-blur-[2px] flex flex-col items-center justify-center text-blue-600 gap-3"
-          >
-            <div
-              class="w-10 h-10 border-4 border-blue-100 border-t-blue-500 rounded-full animate-spin"
-            ></div>
-            <span class="text-sm font-bold bg-white/80 px-4 py-1.5 rounded-full shadow-sm"
-              >正在通过代理获取并优化壁纸一致性...</span
-            >
-          </div>
 
           <div
             v-if="loading"
@@ -1130,8 +884,7 @@ onBeforeUnmount(() => {
               >
                 <span class="text-2xl">⚠️</span>
                 <span class="text-xs font-medium">图片已失效</span>
-                <span class="text-[10px] opacity-70">将自动移除</span>
-                <div class="w-4 h-4 border-2 border-red-300 border-t-red-500 rounded-full animate-spin"></div>
+                <span class="text-[10px]">请检查网络后刷新</span>
               </div>
 
               <!-- Mask Overlay for index 0 (Removed for better preview clarity) -->
@@ -1195,15 +948,14 @@ onBeforeUnmount(() => {
           <!-- API Management -->
           <div v-if="activeTab === 'api'" class="space-y-6 p-1">
             <div class="bg-blue-50 text-blue-800 p-4 rounded-xl text-sm leading-relaxed">
-              <ul class="list-disc list-inside space-y-1">
-                <li>在此处可以直接输入图片的 URL 地址，或使用第三方随机壁纸 API。</li>
-                <li>
-                  支持 <b>JSON 格式 API</b>（如 Unsplash/Bing），系统会自动解析并提取图片链接。
-                </li>
-                <li>支持 <b>局域网/自建 API</b>（如 http://192.168.x.x），不再受内网访问限制。</li>
-              </ul>
-              <div class="mt-2 text-xs opacity-80">
-                设置后，每次刷新页面可能会根据 API 返回不同的图片（取决于 API 行为）。
+              支持直接返回图片的 HTTP / HTTPS 地址。打开自动更新后，登录时每天获取一次新图，手动切换本地壁纸会关闭对应端的自动更新。
+              <div v-if="wallpaperPaused" role="status">自动更新已暂停，24 小时后重试</div>
+              <div class="mt-2 flex flex-wrap gap-2">
+                <button v-for="device in (['pc', 'mobile'] as const)" :key="device"
+                  class="rounded-lg px-3 py-1" :class="apiDevice === device ? 'bg-blue-600 text-white' : 'bg-white'"
+                  :disabled="applyingApi" @click="hydrate(device)">
+                  {{ device === 'pc' ? 'PC' : '手机' }} · 自动更新{{ savedApi(device)?.enabled ? '已开启' : '已关闭' }}
+                </button>
               </div>
             </div>
 
@@ -1392,15 +1144,16 @@ onBeforeUnmount(() => {
                   >
                   <div class="flex gap-2">
                     <input
-                      v-model="customApiUrl"
+                      v-model="customApiUrl" :disabled="applyingApi"
                       class="flex-1 px-4 py-3 border border-gray-200 rounded-lg text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-100 outline-none transition-all"
                       placeholder="https://example.com/image.jpg 或 随机图片API"
                     />
+                    <button v-if="customApiUrl" title="清空地址" :disabled="applyingApi" @click="customApiUrl = ''">✕</button>
                     <button
-                      @click="handleRefresh"
+                      @click="fetchPreviewImage"
                       class="px-3 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-lg border border-gray-200 transition-colors disabled:opacity-50"
-                      title="刷新预览 (追加时间戳)"
-                      :disabled="resolvingUrl"
+                      :title="customApiUrl.trim() ? '刷新预览' : '请先输入 API 地址'"
+                      :disabled="!customApiUrl.trim() || resolvingUrl || applyingApi"
                     >
                       <span v-if="resolvingUrl" class="inline-block animate-spin">🔄</span>
                       <span v-else>🔄</span>
@@ -1408,11 +1161,18 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
+                <label class="flex items-center gap-2 text-sm text-gray-700">
+                  <input type="checkbox" data-role="auto-update" v-model="autoUpdate" :disabled="applyingApi" />
+                  自动更新（应用到所选设备后生效）
+                </label>
+                <p v-if="apiMessage || resolvingUrl" role="status" class="text-sm text-blue-700">
+                  {{ resolvingUrl ? "正在获取壁纸…" : apiMessage }}
+                </p>
                 <div class="flex flex-wrap gap-2">
                   <button
                     v-for="api in presetApis"
                     :key="api.name"
-                    @click="usePreset(api.url)"
+                    :disabled="applyingApi" @click="usePreset(api.url)"
                     class="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs rounded-lg transition-colors"
                   >
                     {{ api.name }}

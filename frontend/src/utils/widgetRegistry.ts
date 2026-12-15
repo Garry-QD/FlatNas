@@ -277,7 +277,7 @@ export function createCanvasWidgetConfig(options: CreateCanvasWidgetOptions): Wi
     }),
     ...existingCards.map((card) => {
       const spec = card.layouts?.[deviceKey];
-      const defaults = getDefaultCardGridSize(group, appConfig, safeCols, deviceKey);
+      const defaults = getDefaultCardGridSize(group, appConfig, safeCols);
       return {
         i: getCardGridKey(card.id),
         kind: "card" as const,

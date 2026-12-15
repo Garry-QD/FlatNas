@@ -1,4 +1,10 @@
 {
+  "ambient": {
+    "loading": "正在取得高德天氣實況…",
+    "missing": "請在「開放中心 → 天氣配置」中設定高德地圖 Key。",
+    "unavailable": "暫時無法取得高德定位或天氣實況。",
+    "egress": "依伺服器網路出口定位"
+  },
   "title": "設定",
   "tabs": {
     "style": "外觀佈局",
@@ -100,7 +106,7 @@
     "dayMode": "白晝模式",
     "dayModeDesc": "白天 6:00-18:00，夜間 18:00-6:00 自動調整遮罩為",
     "weatherEffect": "環境天氣效果",
-    "weatherEffectDesc": "雨天自動開啟背景雨效",
+    "weatherEffectDesc": "依 IP 定位，每小時讀取高德天氣實況，僅在雨、雪、霧天顯示全螢幕特效。渲染會占用 CPU 和 GPU，手機和平板耗電量會增加。",
     "setAsWallpaper": "設為桌布",
     "topBarLayout": "頂部欄佈局",
     "standardLayout": "標準佈局",
@@ -601,7 +607,7 @@
     "dayModeSection": "白晝模式",
     "dayModeDescFull": "白天 6:00-18:00，夜間 18:00-6:00 自動調整遮罩為",
     "weatherEffectSection": "環境天氣效果",
-    "weatherEffectDescFull": "雨天自動開啟背景雨效",
+    "weatherEffectDescFull": "依 IP 定位，每小時讀取高德天氣實況，僅在雨、雪、霧天顯示全螢幕特效。渲染會占用 CPU 和 GPU，手機和平板耗電量會增加。",
     "bgImageLabel": "背景圖片",
     "uploadMusicBtn": "上傳音樂",
     "refreshingList": "重新整理中...",

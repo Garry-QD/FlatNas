@@ -12,17 +12,16 @@ import {
   type AsyncComponentLoader,
 } from "vue";
 import { VueDraggable } from "vue-draggable-plus";
-import { useStorage, useWindowSize, useIntervalFn } from "@vueuse/core";
+import { useStorage, useWindowSize } from "@vueuse/core";
 import { useMainStore } from "../stores/main";
 import { useWallpaperRotation } from "../composables/useWallpaperRotation";
+import { useAmbientWeather } from "@/composables/useAmbientWeather";
 import { useDevice } from "../composables/useDevice";
 import { useIconPreloader } from "../composables/useIconPreloader";
 import { useResumeRefresh } from "../composables/useResumeRefresh";
 import {
   FREE_CANVAS_GROUP_ID,
-  calcGridDropCoords,
   getDefaultCardGridSize,
-  type CanvasGridItem,
 } from "../utils/gridLayout";
 import {
   GRID_WIDGET_TYPE_SET,
@@ -36,6 +35,8 @@ import OverlayMotion from "@/components/base/OverlayMotion.vue";
 import { isInternalNetwork, getNetworkConfig, computeEffectiveNetworkMode } from "@/utils/network";
 import DOMPurify from "dompurify";
 import CanvasSection from "./CanvasSection.vue";
+import { useCanvasDrag } from "@/composables/useCanvasDrag";
+import { useCanvasHistory } from "@/composables/useCanvasHistory";
 import AddCanvasItemModal from "./AddCanvasItemModal.vue";
 const CHUNK_RELOAD_KEY = "flatnas:chunk-reload-at";
 const loadAsync = <T extends Component>(loader: AsyncComponentLoader<T>) =>
@@ -75,7 +76,7 @@ const MiniPlayer = loadAsync(() => import("./MiniPlayer.vue"));
 const AppSidebar = loadAsync(() => import("./AppSidebar.vue"));
 
 const store = useMainStore();
-const { apiUpdateError, resetError } = useWallpaperRotation();
+const { apiUpdateError } = useWallpaperRotation();
 const { deviceKey, isMobile } = useDevice(toRef(store.appConfig, "deviceMode"));
 const { width, height } = useWindowSize();
 const isHeaderRowLayout = computed(() => width.value >= 1280);
@@ -100,253 +101,8 @@ const effectiveMobileBackgroundMask = computed(() => {
   return base;
 });
 
-const weatherText = ref("");
-const weatherLoading = ref(false);
-const weatherEffectEnabled = computed(() => !!store.appConfig.weatherEffectEnabled);
-const isRainWeather = computed(() => /雨|雷/.test(weatherText.value || ""));
-const isFogWeather = computed(() => /雾|霾/.test(weatherText.value || ""));
-const showFogEffect = computed(() => weatherEffectEnabled.value && isFogWeather.value);
-const showRainEffect = computed(() => weatherEffectEnabled.value && isRainWeather.value);
-
-const getWeatherCity = () => {
-  try {
-    const cached = localStorage.getItem("flatnas_auto_city");
-    if (cached) {
-      const data = JSON.parse(cached);
-      if (data?.city) return data.city;
-    }
-  } catch {
-    return "Shanghai";
-  }
-  return "Shanghai";
-};
-
-const buildWeatherUrl = (city: string) => {
-  if (store.appConfig.weatherApiUrl) {
-    let url = store.appConfig.weatherApiUrl;
-    if (url.includes("{city}")) {
-      url = url.replace("{city}", encodeURIComponent(city));
-    }
-    return url;
-  }
-  const source = store.appConfig.weatherSource || "uapi";
-  const key = store.appConfig.amapKey || "";
-  const projectId = store.appConfig.qweatherProjectId || "";
-  const keyId = store.appConfig.qweatherKeyId || "";
-  const privateKey = store.appConfig.qweatherPrivateKey || "";
-  let url = `/api/weather?city=${encodeURIComponent(city)}&source=${source}&key=${encodeURIComponent(key)}`;
-  if (source === "qweather") {
-    url += `&projectId=${encodeURIComponent(projectId)}&keyId=${encodeURIComponent(keyId)}&privateKey=${encodeURIComponent(privateKey)}`;
-  }
-  return url;
-};
-
-const fetchWeatherForEffect = async () => {
-  if (!weatherEffectEnabled.value || weatherLoading.value) return;
-  weatherLoading.value = true;
-  const city = getWeatherCity();
-  try {
-    const res = await fetch(buildWeatherUrl(city));
-    if (!res.ok) throw new Error("weather");
-    const data = await res.json();
-    if (data?.data?.text) {
-      weatherText.value = data.data.text;
-    } else if (data?.text) {
-      weatherText.value = data.text;
-    } else if (data?.weather) {
-      weatherText.value = data.weather;
-    } else {
-      weatherText.value = "";
-    }
-  } catch {
-    weatherText.value = "";
-  } finally {
-    weatherLoading.value = false;
-  }
-};
-
-type RainRenderer = { stop: () => void; resize: () => void };
-const rainCanvasRef = ref<HTMLCanvasElement | null>(null);
-const rainRenderer = ref<RainRenderer | null>(null);
-
-const createRainRenderer = (canvas: HTMLCanvasElement): RainRenderer | null => {
-  const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: false });
-  if (!gl) return null;
-
-  const vertexSource = `
-    attribute vec3 a_position;
-    uniform float u_time;
-    uniform float u_speed;
-    varying float v_alpha;
-    void main() {
-      float z = a_position.z;
-      float speed = mix(0.4, 1.2, z) * u_speed;
-      float y = fract(a_position.y - u_time * speed);
-      float x = a_position.x * 2.0 - 1.0;
-      float py = y * 2.0 - 1.0;
-      float depth = mix(0.6, 1.0, z);
-      gl_Position = vec4(x * depth, py * depth, 0.0, 1.0);
-      gl_PointSize = mix(1.0, 4.0, z);
-      v_alpha = mix(0.2, 0.8, z);
-    }
-  `;
-
-  const fragmentSource = `
-    precision mediump float;
-    varying float v_alpha;
-    void main() {
-      vec2 uv = gl_PointCoord;
-      float body = smoothstep(0.0, 0.25, uv.y) * (1.0 - smoothstep(0.75, 1.0, uv.y));
-      float width = smoothstep(0.5, 0.0, abs(uv.x - 0.5));
-      float alpha = body * width * v_alpha;
-      gl_FragColor = vec4(0.7, 0.85, 1.0, alpha);
-    }
-  `;
-
-  const compileShader = (type: number, source: string) => {
-    const shader = gl.createShader(type);
-    if (!shader) return null;
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      gl.deleteShader(shader);
-      return null;
-    }
-    return shader;
-  };
-
-  const vertexShader = compileShader(gl.VERTEX_SHADER, vertexSource);
-  const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fragmentSource);
-  if (!vertexShader || !fragmentShader) return null;
-
-  const program = gl.createProgram();
-  if (!program) return null;
-  gl.attachShader(program, vertexShader);
-  gl.attachShader(program, fragmentShader);
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-
-  const positionLoc = gl.getAttribLocation(program, "a_position");
-  const timeLoc = gl.getUniformLocation(program, "u_time");
-  const speedLoc = gl.getUniformLocation(program, "u_speed");
-
-  const count = 1200;
-  const positions = new Float32Array(count * 3);
-  for (let i = 0; i < count; i++) {
-    positions[i * 3] = Math.random();
-    positions[i * 3 + 1] = Math.random();
-    positions[i * 3 + 2] = Math.random();
-  }
-
-  const buffer = gl.createBuffer();
-  if (!buffer) return null;
-  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-  gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
-
-  gl.enable(gl.BLEND);
-  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.clearColor(0, 0, 0, 0);
-
-  let running = true;
-  let frame = 0;
-  const start = performance.now();
-
-  const resize = () => {
-    const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-    const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    gl.viewport(0, 0, canvas.width, canvas.height);
-  };
-
-  const render = (now: number) => {
-    if (!running) return;
-    const t = (now - start) / 1000;
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    gl.useProgram(program);
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.enableVertexAttribArray(positionLoc);
-    gl.vertexAttribPointer(positionLoc, 3, gl.FLOAT, false, 0, 0);
-    if (timeLoc) gl.uniform1f(timeLoc, t);
-    if (speedLoc) gl.uniform1f(speedLoc, 0.6);
-    gl.drawArrays(gl.POINTS, 0, count);
-    frame = requestAnimationFrame(render);
-  };
-
-  resize();
-  frame = requestAnimationFrame(render);
-
-  const stop = () => {
-    running = false;
-    cancelAnimationFrame(frame);
-  };
-
-  return { stop, resize };
-};
-
-const initRain = async () => {
-  if (!showRainEffect.value || rainRenderer.value) return;
-  await nextTick();
-  const canvas = rainCanvasRef.value;
-  if (!canvas) return;
-  const renderer = createRainRenderer(canvas);
-  if (!renderer) return;
-  rainRenderer.value = renderer;
-  renderer.resize();
-};
-
-const stopRain = () => {
-  rainRenderer.value?.stop();
-  rainRenderer.value = null;
-};
-
-let weatherTimer: ReturnType<typeof setInterval> | null = null;
-
-watch(
-  () => weatherEffectEnabled.value,
-  (enabled) => {
-    if (enabled) {
-      fetchWeatherForEffect();
-      if (weatherTimer) clearInterval(weatherTimer);
-      weatherTimer = setInterval(fetchWeatherForEffect, 2 * 60 * 60 * 1000);
-    } else {
-      if (weatherTimer) clearInterval(weatherTimer);
-      weatherTimer = null;
-      weatherText.value = "";
-      stopRain();
-    }
-  },
-  { immediate: true },
-);
-
-watch(
-  () => [
-    store.appConfig.weatherSource,
-    store.appConfig.weatherApiUrl,
-    store.appConfig.amapKey,
-    store.appConfig.qweatherProjectId,
-    store.appConfig.qweatherKeyId,
-    store.appConfig.qweatherPrivateKey,
-  ],
-  () => {
-    if (weatherEffectEnabled.value) fetchWeatherForEffect();
-  },
-);
-
-watch([showRainEffect, () => rainCanvasRef.value], ([show]) => {
-  if (show) {
-    initRain();
-  } else {
-    stopRain();
-  }
-});
-
-watch([width, height], () => {
-  rainRenderer.value?.resize();
-});
+const AmbientWeather = loadAsync(() => import("./AmbientWeather.vue"));
+const { effect: weatherEffect, status: weatherStatus } = useAmbientWeather();
 
 const empireBackgroundUrl = `data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23d4af37' fill-opacity='0.1'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E`;
 
@@ -363,9 +119,9 @@ const toggleEditMode = async () => {
   if (isEditMode.value) {
     isEditMode.value = false;
     try {
-      await store.saveData(true);
+      await saveCanvas(true);
     } finally {
-      store.layoutEditInProgress = false;
+      store.layoutEditInProgress = isEditMode.value;
     }
   } else {
     store.layoutEditInProgress = true;
@@ -405,14 +161,15 @@ watch(
   { immediate: true, deep: true },
 );
 
+let editingBeforeGroupSettings = false;
 watch(showGroupSettingsModal, (val) => {
-  const wasEditing = isEditMode.value;
-  isEditMode.value = val;
   if (val) {
+    editingBeforeGroupSettings = isEditMode.value;
     store.layoutEditInProgress = true;
-  } else if (wasEditing) {
-    store.markDirty();
-    store.layoutEditInProgress = false;
+    isEditMode.value = true;
+  } else {
+    isEditMode.value = editingBeforeGroupSettings;
+    void saveCanvas(true).finally(() => { store.layoutEditInProgress = isEditMode.value; });
   }
 });
 const isLanMode = ref(false);
@@ -507,7 +264,6 @@ const effectiveEngine = computed({
   },
 });
 const searchText = ref("");
-const searchInputRef = ref<HTMLInputElement | null>(null);
 
 const hexToRgb = (hex: string) => {
   let h = hex.trim();
@@ -716,7 +472,9 @@ const rowHeight = computed(() =>
   deviceKey.value === "mobile" ? 120 : deviceKey.value === "tablet" ? 130 : 140,
 );
 const gridScale = 2;
-const gridMargin = computed<[number, number]>(() => (isMobile.value ? [12, 12] : [24, 24]));
+const gridMargin = computed<[number, number]>(() =>
+  isMobile.value ? [12, 12] : isHandheld.value ? [16, 16] : [24, 24],
+);
 
 const boardMinHeightPx = computed(() => {
   if (deviceKey.value !== "desktop") return undefined;
@@ -803,7 +561,7 @@ const displayGroups = computed(() => {
 
 const freeCanvasMinHeightPx = computed(() => {
   if (deviceKey.value !== "desktop") return undefined;
-  if (isEditMode.value || displayGroups.value.length === 0) return boardMinHeightPx.value;
+  if (displayGroups.value.length === 0) return boardMinHeightPx.value;
   return undefined;
 });
 
@@ -882,181 +640,21 @@ onUnmounted(() => {
 });
 
 // --- Unified Canvas Section & Cross-Section Drag Handlers ---
-const sectionGridElMap = new Map<string, HTMLElement>();
-const registerSectionGridEl = (sectionId: string, el: HTMLElement | null) => {
-  if (el) sectionGridElMap.set(sectionId, el);
-  else sectionGridElMap.delete(sectionId);
-};
+const { free, named, start: onItemDragPointerDown, cancel: resetCrossDragState, targetId, draggingKey, preview } =
+  useCanvasDrag(isEditMode, activeResizeKey, deviceKey, gridScale);
+const { undo, redo, travel, save: saveCanvas, status: saveStatus, failed: saveFailed } = useCanvasHistory(isEditMode);
 
 const getSectionTitleById = (sectionId: string) => {
   if (sectionId === FREE_CANVAS_GROUP_ID) return "自由画布";
   return store.groups.find((g) => g.id === sectionId)?.title || "目标分组";
 };
 
-const crossDragState = ref<{
-  active: boolean;
-  moved: boolean;
-  itemKey: string;
-  kind: "widget" | "card";
-  entityId: string;
-  title: string;
-  w: number;
-  h: number;
-  sourceSectionId: string;
-  hoveredTargetSectionId: string | null;
-  pointerX: number;
-  pointerY: number;
-  startX: number;
-  startY: number;
-}>({
-  active: false,
-  moved: false,
-  itemKey: "",
-  kind: "card",
-  entityId: "",
-  title: "",
-  w: 1,
-  h: 1,
-  sourceSectionId: FREE_CANVAS_GROUP_ID,
-  hoveredTargetSectionId: null,
-  pointerX: 0,
-  pointerY: 0,
-  startX: 0,
-  startY: 0,
-});
-
-const resetCrossDragState = () => {
-  crossDragState.value = {
-    active: false,
-    moved: false,
-    itemKey: "",
-    kind: "card",
-    entityId: "",
-    title: "",
-    w: 1,
-    h: 1,
-    sourceSectionId: FREE_CANVAS_GROUP_ID,
-    hoveredTargetSectionId: null,
-    pointerX: 0,
-    pointerY: 0,
-    startX: 0,
-    startY: 0,
-  };
-};
-
-const hitTestSectionId = (clientX: number, clientY: number): string | null => {
-  const sections = document.querySelectorAll<HTMLElement>("[data-canvas-section-id]");
-  for (const el of sections) {
-    const rect = el.getBoundingClientRect();
-    if (
-      clientX >= rect.left &&
-      clientX <= rect.right &&
-      clientY >= rect.top &&
-      clientY <= rect.bottom
-    ) {
-      return el.dataset.canvasSectionId || null;
-    }
-  }
-  return null;
-};
-
-const onItemDragPointerDown = (e: PointerEvent, item: CanvasGridItem) => {
-  if (!isEditMode.value) return;
-  const label =
-    item.kind === "card"
-      ? item.card?.title || "卡片"
-      : (item.widget?.data?.title as string | undefined) || item.widget?.type || "组件";
-  crossDragState.value = {
-    active: true,
-    moved: false,
-    itemKey: item.i,
-    kind: item.kind,
-    entityId: item.entityId,
-    title: label,
-    w: item.w,
-    h: item.h,
-    sourceSectionId: item.sectionId,
-    hoveredTargetSectionId: null,
-    pointerX: e.clientX,
-    pointerY: e.clientY,
-    startX: e.clientX,
-    startY: e.clientY,
-  };
-};
-
-const onGlobalCanvasPointerMove = (e: PointerEvent) => {
-  const st = crossDragState.value;
-  if (!st.active) return;
-  st.pointerX = e.clientX;
-  st.pointerY = e.clientY;
-  if (!st.moved) {
-    const dx = e.clientX - st.startX;
-    const dy = e.clientY - st.startY;
-    if (dx * dx + dy * dy <= 36) return;
-    st.moved = true;
-  }
-  const hitId = hitTestSectionId(e.clientX, e.clientY);
-  st.hoveredTargetSectionId = hitId && hitId !== st.sourceSectionId ? hitId : null;
-};
-
-const onGlobalCanvasPointerUp = () => {
-  const st = crossDragState.value;
-  if (!st.active) return;
-  const targetId = st.moved ? st.hoveredTargetSectionId : null;
-  if (targetId && targetId !== st.sourceSectionId) {
-    const targetGroup = store.groups.find((g) => g.id === targetId);
-    let dropX = 0;
-    let dropY = 0;
-    if (targetGroup?.collapsed) {
-      store.updateGroup(targetId, { collapsed: false });
-      dropX = 0;
-      dropY = 9999;
-    } else {
-      const targetGridEl = sectionGridElMap.get(targetId);
-      if (targetGridEl) {
-        const rect = targetGridEl.getBoundingClientRect();
-        const coords = calcGridDropCoords(
-          st.pointerX,
-          st.pointerY,
-          rect,
-          widgetColNum.value,
-          rowHeight.value,
-          gridMargin.value,
-          st.w,
-          gridScale,
-        );
-        dropX = coords.x;
-        dropY = coords.y;
-      }
-    }
-
-    if (st.kind === "card") {
-      store.moveItemToGroup(st.entityId, targetId, {
-        x: dropX,
-        y: dropY,
-        w: st.w,
-        h: st.h,
-        deviceKey: deviceKey.value as "desktop" | "tablet" | "mobile",
-      });
-    } else {
-      store.moveWidgetToGroup(st.entityId, targetId, {
-        x: dropX,
-        y: dropY,
-        w: st.w,
-        h: st.h,
-        deviceKey: deviceKey.value as "desktop" | "tablet" | "mobile",
-      });
-    }
-    store.markDirty();
-  }
-  resetCrossDragState();
-};
-
 const toggleSectionCollapse = (sectionId: string) => {
   const group = store.groups.find((g) => g.id === sectionId);
   if (!group) return;
   store.updateGroup(sectionId, { collapsed: !group.collapsed });
-  store.markDirty();
+  // During editing the history watcher owns the save. Guests only toggle locally.
+  if (store.isLogged && !isEditMode.value) void saveCanvas();
 };
 
 const openAddCanvasModal = (sectionId: string = FREE_CANVAS_GROUP_ID) => {
@@ -1143,36 +741,48 @@ const devtoolsClickTimer = ref<number | null>(null);
 const closeResizeSelector = () => {
   activeResizeKey.value = null;
 };
+watch([width, deviceKey], closeResizeSelector);
+const onCanvasScroll = () => {
+  if (!isHandheld.value) closeResizeSelector();
+};
 
 const onDocResizePointerDownCapture = (e: PointerEvent) => {
   if (!activeResizeKey.value) return;
   const target = e.target as HTMLElement | null;
   if (target?.closest?.("[data-size-selector-popover], .widget-drag-handle")) return;
+  // The press that dismisses the selector must not start a second gesture.
+  if (target?.closest?.("[data-grid-key]") && !target.closest("button")) e.stopPropagation();
   closeResizeSelector();
 };
 
 const onDocKeyDown = (e: KeyboardEvent) => {
-  if (e.key === "Escape" && activeResizeKey.value) {
+  if (e.key === "Escape") {
+    resetCrossDragState();
     closeResizeSelector();
+    return;
+  }
+  if (!isEditMode.value || !(e.ctrlKey || e.metaKey) || e.altKey ||
+    showGroupSettingsModal.value || showSettingsModal.value || showEditModal.value ||
+    (e.target as HTMLElement)?.closest?.("input, textarea, select, [contenteditable]")) return;
+  const key = e.key.toLowerCase();
+  if (key === "z" || key === "y") {
+    e.preventDefault();
+    resetCrossDragState();
+    closeResizeSelector();
+    travel(key === "y" || e.shiftKey);
   }
 };
 
 onMounted(() => {
   document.addEventListener("pointerdown", onDocResizePointerDownCapture, true);
   document.addEventListener("keydown", onDocKeyDown);
-  window.addEventListener("scroll", closeResizeSelector, true);
-  window.addEventListener("pointermove", onGlobalCanvasPointerMove);
-  window.addEventListener("pointerup", onGlobalCanvasPointerUp);
-  window.addEventListener("pointercancel", onGlobalCanvasPointerUp);
+  window.addEventListener("scroll", onCanvasScroll, true);
 });
 
 onUnmounted(() => {
   document.removeEventListener("pointerdown", onDocResizePointerDownCapture, true);
   document.removeEventListener("keydown", onDocKeyDown);
-  window.removeEventListener("scroll", closeResizeSelector, true);
-  window.removeEventListener("pointermove", onGlobalCanvasPointerMove);
-  window.removeEventListener("pointerup", onGlobalCanvasPointerUp);
-  window.removeEventListener("pointercancel", onGlobalCanvasPointerUp);
+  window.removeEventListener("scroll", onCanvasScroll, true);
 });
 
 const toggleDevTools = () => {
@@ -1313,16 +923,6 @@ onMounted(() => {
   void checkLatency();
   void fetchIp(true);
   ipInterval = window.setInterval(() => void fetchIp(true), 3600000);
-  const ensureSearchFocus = () => {
-    nextTick(() => {
-      if (searchInputRef.value) {
-        searchInputRef.value.focus();
-      } else {
-        setTimeout(ensureSearchFocus, 200);
-      }
-    });
-  };
-  ensureSearchFocus();
 });
 
 let gridPostInitReady = false;
@@ -1358,11 +958,9 @@ watch(
     const items = store.items;
     const widgets = store.widgets;
     iconPreloader.preloadIcons(items, widgets).then(() => {
-      if (showEditModal.value || store.layoutEditInProgress) return;
-      const replaced = iconPreloader.applyCachedIcons(items, widgets);
-      if (replaced > 0) {
-        store.markDirty();
-      }
+      if (!store.isLogged || showEditModal.value || store.layoutEditInProgress) return;
+      const replaced = iconPreloader.applyCachedIcons(store.items, store.widgets);
+      if (replaced > 0) void saveCanvas();
     });
   },
   { immediate: true },
@@ -1406,7 +1004,6 @@ const handleSave = async (payload: { item: NavItem; groupId?: string }) => {
       targetGroup,
       store.appConfig,
       widgetColNum.value,
-      deviceKey.value as "desktop" | "tablet" | "mobile",
     );
     store.addItem(
       {
@@ -1425,46 +1022,6 @@ const handleSave = async (payload: { item: NavItem; groupId?: string }) => {
     throw new Error(`保存失败：${result === "conflict" ? "发生版本冲突" : "未授权或登录已过期"}`);
   }
 };
-
-// --- Heartbeat / Polling Mechanism for Layout ---
-// Active (Edit Mode): Stop polling to prevent interference.
-// Inactive (View Mode): Poll to keep in sync.
-const { pause: pausePolling, resume: resumePolling } = useIntervalFn(
-  async () => {
-    if (
-      store.isLogged &&
-      !isEditMode.value &&
-      !showSettingsModal.value &&
-      !showGroupSettingsModal.value &&
-      !showEditModal.value &&
-      !showLoginModal.value &&
-      !showAddCanvasModal.value
-    ) {
-      await store.fetchData();
-    }
-  },
-  30000,
-  { immediate: false },
-);
-
-const shouldPausePolling = computed(
-  () =>
-    isEditMode.value ||
-    showSettingsModal.value ||
-    showGroupSettingsModal.value ||
-    showEditModal.value ||
-    showLoginModal.value ||
-    showAddCanvasModal.value,
-);
-
-watch(
-  shouldPausePolling,
-  (active) => {
-    if (active) pausePolling();
-    else resumePolling();
-  },
-  { immediate: true },
-);
 
 // const deleteItem = (id: string) => {
 //   openDeleteConfirm(id)
@@ -1915,9 +1472,8 @@ const fetchContainerStatuses = async () => {
           });
         });
 
-        if (needsSave) {
-          store.markDirty();
-        }
+        // Only a repaired binding changes the configuration, never a stats pulse.
+        if (needsSave && store.isLogged) void saveCanvas();
 
         liveContainers.forEach((c) => {
           let stats = c.stats;
@@ -2046,13 +1602,6 @@ const openEditOrLogin = () => {
 //   const val = (e.target as HTMLElement).innerText
 //   store.updateGroupTitle(id, val)
 // }
-
-const onGroupItemsChange = (groupId: string, newItems: NavItem[]) => {
-  const group = store.groups.find((g) => g.id === groupId);
-  if (group) {
-    group.items = newItems;
-  }
-};
 
 const openBackupUrl = (url: string | { url: string }) => {
   const target = typeof url === "string" ? url : url.url;
@@ -2362,10 +1911,8 @@ const checkMove = () => {
   return true;
 };
 
-const onGroupDragEnd = (evt: any) => {
-  const oldIndex = evt.oldIndex as number;
-  const newIndex = evt.newIndex as number;
-  if (oldIndex !== newIndex) {
+const onGroupDragEnd = ({ oldIndex, newIndex }: { oldIndex?: number; newIndex?: number }) => {
+  if (oldIndex != null && newIndex != null && oldIndex !== newIndex) {
     store.reorderNamedGroups(oldIndex, newIndex);
     store.markDirty();
   }
@@ -2413,21 +1960,6 @@ const displayIp = computed(() => {
   if (hasWanIp.value) return ipInfo.value.wanIp;
   if (hasLanIp.value) return ipInfo.value.lanIp;
   return "加载中...";
-});
-
-const isIpv6 = computed(() => {
-  const ip = String(displayIp.value || "");
-  return ip.includes(":");
-});
-
-const ipTypeLabel = computed(() => {
-  if (!hasWanIp.value && hasLanIp.value) return "内网 IP";
-  return isIpv6.value ? "IPv6" : "外网 IP";
-});
-
-const showClientIp = computed(() => {
-  if (!ipInfo.value.clientIp) return false;
-  return ipInfo.value.clientIp !== ipInfo.value.wanIp;
 });
 
 const copiedToast = ref("");
@@ -2658,8 +2190,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (daylightTimer) clearInterval(daylightTimer);
-  if (weatherTimer) clearInterval(weatherTimer);
-  stopRain();
 });
 </script>
 
@@ -2687,7 +2217,7 @@ onUnmounted(() => {
         </svg>
         <span class="truncate">{{ apiUpdateError }}</span>
         <button
-          @click="resetError"
+          @click="apiUpdateError = ''"
           class="shrink-0 ml-2 w-5 h-5 flex items-center justify-center rounded-full hover:bg-white/20 transition-colors"
         >
           ×
@@ -2746,25 +2276,6 @@ onUnmounted(() => {
         }"
       ></div>
 
-      <!-- 纹理平移图层 -->
-      <div
-        v-if="showRainEffect"
-        class="absolute inset-[-20px] bg-cover bg-center bg-no-repeat animate-texture-pan pointer-events-none"
-        :style="{ backgroundImage: `url('${store.getAssetUrl('/rain-texture.png')}')`, opacity: 0.15 }"
-      ></div>
-
-      <!-- 深度雾层 -->
-      <div
-        v-if="showFogEffect"
-        class="absolute inset-0 bg-gradient-to-b from-black/30 to-black/60 animate-fog-fade pointer-events-none"
-      ></div>
-
-      <canvas
-        ref="rainCanvasRef"
-        class="absolute inset-0 pointer-events-none transition-opacity"
-        :class="showRainEffect ? 'opacity-70' : 'opacity-0'"
-      ></canvas>
-
       <!-- Desktop Mask Layer -->
       <div
         class="absolute inset-0 transition-all duration-300"
@@ -2784,6 +2295,8 @@ onUnmounted(() => {
       ></div>
     </div>
 
+    <AmbientWeather v-if="weatherEffect" :key="weatherEffect" :effect="weatherEffect" />
+
     <AppSidebar
       v-if="isSidebarEnabled"
       v-model:collapsed="sidebarCollapsed"
@@ -2796,6 +2309,7 @@ onUnmounted(() => {
     <div
       class="flex-1 w-full p-4 md:p-8 transition-all pb-[calc(2rem+env(safe-area-inset-bottom))] md:pb-[calc(2.5rem+env(safe-area-inset-bottom))] relative z-10"
       ref="mainContainerRef"
+      :class="{ 'touch-dashboard': isHandheld }"
       :style="{
         backgroundColor:
           store.appConfig.background || store.appConfig.solidBackgroundColor
@@ -2820,13 +2334,13 @@ onUnmounted(() => {
           :class="isWebPaginationMode ? 'mb-4' : 'mb-4'"
         >
           <div
-            class="flex flex-col sm:flex-row items-center gap-2 sm:gap-4 flex-shrink-0 relative z-[60] transition-all duration-500"
+          class="dashboard-title flex flex-col sm:flex-row items-center gap-2 sm:gap-4 flex-shrink-0 relative z-[60] transition-all duration-500"
             :style="{ order: isHeaderRowLayout && store.appConfig.titleAlign === 'right' ? 2 : 0 }"
           >
             <h1
               class="font-bold transition-all duration-300 whitespace-nowrap"
               :style="{
-                fontSize: store.appConfig.titleSize + 'px',
+                fontSize: isHandheld ? 'min(' + store.appConfig.titleSize + 'px, 8vw, 36px)' : store.appConfig.titleSize + 'px',
                 color: store.appConfig.titleColor,
                 textShadow: store.appConfig.background ? '0 2px 8px rgba(0,0,0,0.5)' : 'none',
               }"
@@ -2834,11 +2348,11 @@ onUnmounted(() => {
               {{ store.appConfig.customTitle }}
             </h1>
             <div
-              class="items-center bg-white/90 backdrop-blur border border-gray-200 shadow-sm rounded-full p-1 gap-1 h-8"
+              class="dashboard-actions items-center bg-white/90 backdrop-blur border border-gray-200 shadow-sm rounded-full p-1 gap-1 h-8"
               :class="store.appConfig.hideHeaderOnMobile ? 'hidden xl:flex' : 'flex'"
             >
               <button
-                @click="openSettings"
+                data-testid="settings" aria-label="设置" @click="openSettings"
                 class="xl:hidden w-6 h-6 rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 flex items-center justify-center transition-all"
               >
                 <svg
@@ -2856,7 +2370,7 @@ onUnmounted(() => {
               </button>
               <button
                 v-if="store.isLogged"
-                @click="toggleEditMode"
+                data-testid="toggle-edit-mode" @click="toggleEditMode"
                 class="xl:hidden px-3 h-6 rounded-full text-[10px] font-bold transition-all"
                 :class="
                   isEditMode
@@ -2867,7 +2381,7 @@ onUnmounted(() => {
                 {{ isEditMode ? "完成" : "编辑" }}
               </button>
               <button
-                v-if="store.isLogged && isEditMode"
+                v-if="store.isLogged && isEditMode && !isHandheld"
                 @click="openAddCanvasModal(FREE_CANVAS_GROUP_ID)"
                 class="xl:hidden px-2.5 h-6 rounded-full text-[10px] font-bold bg-blue-500 text-white hover:bg-blue-600 transition-all"
               >
@@ -2910,7 +2424,7 @@ onUnmounted(() => {
                   <span :class="effectiveIsLan ? 'text-green-700' : 'text-blue-700'">{{
                     effectiveIsLan ? "内网" : "外网"
                   }}</span
-                  ><span class="text-gray-400 border-l pl-2 ml-1">{{
+                  ><span class="latency text-gray-400 border-l pl-2 ml-1">{{
                     latency >= 0 ? `${latency}ms` : "--"
                   }}</span></template
                 >
@@ -2947,7 +2461,6 @@ onUnmounted(() => {
               action="."
             >
               <input
-                ref="searchInputRef"
                 id="main-search-input"
                 name="q"
                 v-model="searchText"
@@ -2957,7 +2470,7 @@ onUnmounted(() => {
                 role="searchbox"
                 aria-label="搜索框"
                 autocomplete="off"
-                autofocus
+                :autofocus="!isHandheld"
                 class="h-full pl-6 pr-4 rounded-full bg-transparent border-0 outline-none flatnas-search-input"
                 :style="{ width: 'calc(100% - 33.75%)' }"
                 :placeholder="
@@ -2988,7 +2501,7 @@ onUnmounted(() => {
               class="mr-auto xl:mr-0 pointer-events-auto"
             />
             <button
-              @click="openSettings"
+              data-testid="settings" @click="openSettings"
               class="hidden xl:flex pointer-events-auto rounded-full text-white items-center justify-center backdrop-blur transition-all w-8 h-8 xl:w-10 xl:h-10 bg-transparent xl:bg-white/20 xl:hover:bg-white/40 border-0 xl:border xl:border-white/20 shadow-none xl:shadow-sm"
             >
               <svg
@@ -3006,7 +2519,7 @@ onUnmounted(() => {
             </button>
             <button
               v-if="store.isLogged"
-              @click="toggleEditMode"
+              data-testid="toggle-edit-mode" @click="toggleEditMode"
               class="hidden xl:block pointer-events-auto rounded-lg text-sm font-medium transition-all"
               :class="
                 isEditMode
@@ -3060,7 +2573,7 @@ onUnmounted(() => {
         >
           <!-- Top Free Canvas Section (Ungrouped Cards & Widgets) -->
           <CanvasSection
-            v-if="showFreeCanvasSection"
+            v-if="showFreeCanvasSection" ref="free"
             :section-id="FREE_CANVAS_GROUP_ID"
             title="自由画布"
             :group="freeCanvasGroup"
@@ -3078,9 +2591,8 @@ onUnmounted(() => {
             :search-text="searchText"
             :min-height-px="freeCanvasMinHeightPx"
             :active-resize-key="activeResizeKey"
-            :is-drop-target="crossDragState.moved && crossDragState.hoveredTargetSectionId === FREE_CANVAS_GROUP_ID"
-            :dragged-item-key="crossDragState.moved ? crossDragState.itemKey : null"
-            :is-cross-dragging-out="crossDragState.moved && !!crossDragState.hoveredTargetSectionId && crossDragState.sourceSectionId === FREE_CANVAS_GROUP_ID"
+            :is-drop-target="targetId === FREE_CANVAS_GROUP_ID"
+            :dragged-item-key="draggingKey"
             :get-container-status="getContainerStatus"
             :is-item-updating="isItemUpdating"
             :process-icon="processIcon"
@@ -3102,6 +2614,7 @@ onUnmounted(() => {
             @delete-card="openDeleteConfirm"
             @remove-widget="handleRemoveWidgetFromCanvas"
             @card-click="handleCardClick"
+            @edit-card="openEditModal"
             @card-contextmenu="handleContextMenu"
             @card-contextmenu-pointerdown="handleContextMenuPointerDown"
             @card-pointerdown="onCardPointerDown"
@@ -3112,7 +2625,6 @@ onUnmounted(() => {
             @card-touchend="onCardTouchEnd"
             @open-backup="openBackupUrl"
             @item-drag-pointerdown="onItemDragPointerDown"
-            @register-grid-el="registerSectionGridEl"
           />
 
           <Transition name="fade">
@@ -3149,7 +2661,7 @@ onUnmounted(() => {
             :style="{ gap: (store.appConfig.groupGap ?? 30) + 'px' }"
           >
             <CanvasSection
-              v-for="entry in displayGroups"
+              v-for="entry in displayGroups" ref="named"
               :key="entry.group.id"
               v-show="!isWebPaginationMode || entry.group.id === activePaginationGroupId"
               :section-id="entry.group.id"
@@ -3167,9 +2679,8 @@ onUnmounted(() => {
               :effective-is-lan="effectiveIsLan"
               :search-text="searchText"
               :active-resize-key="activeResizeKey"
-              :is-drop-target="crossDragState.moved && crossDragState.hoveredTargetSectionId === entry.group.id"
-              :dragged-item-key="crossDragState.moved ? crossDragState.itemKey : null"
-              :is-cross-dragging-out="crossDragState.moved && !!crossDragState.hoveredTargetSectionId && crossDragState.sourceSectionId === entry.group.id"
+              :is-drop-target="targetId === entry.group.id"
+              :dragged-item-key="draggingKey"
               :get-container-status="getContainerStatus"
               :is-item-updating="isItemUpdating"
               :process-icon="processIcon"
@@ -3194,6 +2705,7 @@ onUnmounted(() => {
               @delete-card="openDeleteConfirm"
               @remove-widget="handleRemoveWidgetFromCanvas"
               @card-click="handleCardClick"
+              @edit-card="openEditModal"
               @card-contextmenu="handleContextMenu"
               @card-contextmenu-pointerdown="handleContextMenuPointerDown"
               @card-pointerdown="onCardPointerDown"
@@ -3204,7 +2716,6 @@ onUnmounted(() => {
               @card-touchend="onCardTouchEnd"
               @open-backup="openBackupUrl"
               @item-drag-pointerdown="onItemDragPointerDown"
-              @register-grid-el="registerSectionGridEl"
             />
           </VueDraggable>
         </div>
@@ -3325,6 +2836,8 @@ onUnmounted(() => {
       v-if="showGroupSettingsModal"
       v-model:show="showGroupSettingsModal"
       :groupId="activeGroupId"
+      :process-icon="processIcon"
+      :format-bytes="formatBytes"
     />
 
     <EditModal
@@ -3334,7 +2847,7 @@ onUnmounted(() => {
       :groupId="currentGroupId"
       :onSave="handleSave"
     />
-    <SettingsModal v-if="showSettingsModal" v-model:show="showSettingsModal" />
+    <SettingsModal v-if="showSettingsModal" v-model:show="showSettingsModal" :weather-status="weatherStatus" />
     <LoginModal v-if="showLoginModal" v-model:show="showLoginModal" />
     <AddCanvasItemModal
       v-if="showAddCanvasModal"
@@ -3346,17 +2859,28 @@ onUnmounted(() => {
       @add-section="() => store.addGroup()"
     />
 
-    <!-- Floating Cross-Section Drag Indicator -->
-    <div
-      v-if="crossDragState.moved && crossDragState.hoveredTargetSectionId"
-      class="fixed z-[150] pointer-events-none px-3 py-1.5 rounded-full bg-blue-600/95 text-white text-xs font-bold shadow-xl backdrop-blur-md border border-white/25"
-      :style="{
-        left: crossDragState.pointerX + 14 + 'px',
-        top: crossDragState.pointerY + 14 + 'px',
-      }"
-    >
-      移动到「{{ getSectionTitleById(crossDragState.hoveredTargetSectionId) }}」
-    </div>
+    <Teleport to="body">
+      <div v-if="preview" class="fixed pointer-events-none rounded-2xl border-2 border-dashed z-[9999]"
+        data-drop-preview
+        :class="preview.outside ? 'bg-red-400/20 border-red-400' : 'bg-blue-400/20 border-blue-400'"
+        :style="{ left: preview.left+'px', top: preview.top+'px', width: preview.width+'px', height: preview.height+'px' }">
+        <span v-if="preview.hint || targetId" class="rounded-lg bg-blue-600 text-xs text-white px-2 py-1 whitespace-nowrap">
+          {{ targetId ? '移动到「'+getSectionTitleById(targetId)+'」' : preview.hint }}
+        </span>
+      </div>
+      <div v-if="isEditMode || saveFailed"
+        v-show="!isHandheld || !(activeResizeKey || draggingKey || showEditModal || showAddCanvasModal || showSettingsModal || showGroupSettingsModal || showDeleteConfirm || showLoginModal)"
+        :class="{ 'touch-toolbar': isHandheld }"
+        class="fixed z-[90] bottom-5 left-1/2 -translate-x-1/2 flex items-center gap-3 rounded-full bg-slate-900/95 px-4 py-2 shadow-xl text-xs text-white whitespace-nowrap">
+        <template v-if="isEditMode">
+          <button v-if="isHandheld" class="bg-white/15 rounded-full" @click="openAddCanvasModal()">＋ 添加</button>
+          <button title="撤销 (Ctrl+Z)" :disabled="!undo.length || !!draggingKey" class="disabled:opacity-40" @click="travel()">↶ 撤销</button>
+          <button title="重做 (Ctrl+Shift+Z)" :disabled="!redo.length || !!draggingKey" class="disabled:opacity-40" @click="travel(true)">↷ 重做</button>
+        </template>
+        <button data-save-status :disabled="!saveFailed" :class="saveFailed ? 'text-red-300' : 'text-slate-300'" @click="saveCanvas(true)">{{ saveStatus }}</button>
+        <button v-if="isHandheld && isEditMode" class="bg-blue-600 rounded-full font-bold" @click="toggleEditMode">完成</button>
+      </div>
+    </Teleport>
 
     <!-- Context Menu -->
     <OverlayMotion
@@ -3554,6 +3078,61 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.touch-dashboard {
+  min-width: 0;
+  padding-top: max(12px, env(safe-area-inset-top));
+  padding-inline: max(10px, env(safe-area-inset-left)) max(10px, env(safe-area-inset-right));
+}
+.touch-dashboard .flatnas-header-container { gap: 14px; }
+.touch-dashboard .dashboard-title { max-width: 100%; min-width: 0; }
+.touch-dashboard h1 {
+  max-width: min(60vw, 20rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 44px;
+}
+.touch-dashboard .dashboard-actions {
+  max-width: 100%;
+  height: auto;
+  flex-wrap: wrap;
+  justify-content: center;
+  border-radius: 24px;
+  white-space: nowrap;
+}
+.touch-dashboard .dashboard-actions > * {
+  height: 38px;
+  min-width: 38px;
+  padding-inline: 9px;
+  font-size: 12px;
+}
+.touch-dashboard .dashboard-actions > div { gap: 5px; }
+.touch-dashboard .flatnas-search-input { min-width: 0; padding-inline: 14px 6px; font-size: 16px; }
+.touch-dashboard .flatnas-search-select { max-width: 100%; padding-inline: 8px; }
+.touch-toolbar {
+  bottom: calc(10px + env(safe-area-inset-bottom));
+  max-width: calc(100% - 12px);
+  gap: 2px;
+  padding: 6px;
+  font-size: 13px;
+}
+.touch-toolbar button { height: 44px; min-width: 48px; padding-inline: 11px; }
+.touch-toolbar [data-save-status] { font-size: 12px; white-space: normal; line-height: 1.2; }
+@media (max-width: 900px) {
+  .touch-dashboard .dashboard-title { flex-direction: column; gap: 8px; }
+}
+@media (min-width: 1280px) {
+  .touch-dashboard { padding-top: calc(46px + env(safe-area-inset-top)); }
+  .touch-dashboard .flatnas-header-container { padding-inline: 16px; }
+}
+@media (min-width: 640px) and (max-height: 500px) {
+  .touch-dashboard .dashboard-title { flex-direction: row; }
+  .touch-dashboard h1 { max-width: 25vw; }
+  .touch-dashboard .flatnas-header-container { gap: 8px; }
+}
+@media (max-width: 410px) {
+  .touch-dashboard .latency { display: none; }
+  .touch-toolbar button { padding-inline: 6px; }
+}
 .ghost {
   opacity: 0.4;
   background: rgba(255, 255, 255, 0.5);
@@ -3592,41 +3171,6 @@ onUnmounted(() => {
 .fade-leave-to {
   opacity: 0;
   transform: translateY(6px);
-}
-
-.weather-texture-layer {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240' viewBox='0 0 240 240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' seed='2'/%3E%3C/filter%3E%3Crect width='240' height='240' filter='url(%23n)' opacity='0.25'/%3E%3C/svg%3E");
-  background-size: 240px 240px;
-  mix-blend-mode: screen;
-  animation: weather-texture-pan 18s linear infinite;
-}
-
-.weather-fog-layer {
-  background-image:
-    radial-gradient(circle at 20% 30%, rgba(200, 220, 255, 0.35), transparent 55%),
-    radial-gradient(circle at 70% 60%, rgba(180, 210, 255, 0.4), transparent 60%),
-    linear-gradient(180deg, rgba(255, 255, 255, 0.2), rgba(120, 140, 170, 0.35));
-  filter: blur(12px);
-  animation: weather-fog-drift 22s ease-in-out infinite;
-}
-
-@keyframes weather-texture-pan {
-  0% {
-    background-position: 0 0;
-  }
-  100% {
-    background-position: 240px 240px;
-  }
-}
-
-@keyframes weather-fog-drift {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-  }
-  50% {
-    transform: translate3d(-3%, 2%, 0);
-  }
 }
 
 :deep(path[class*="fill-sky-100"]),
@@ -3774,20 +3318,5 @@ onUnmounted(() => {
 /* Docker Status Bars */
 .empire-theme :deep(.bg-gray-200) {
   background-color: rgba(255, 255, 255, 0.1) !important;
-}
-/* Weather Animations */
-.animate-texture-pan {
-  animation: texturePan 15s linear infinite;
-}
-.animate-fog-fade {
-  animation: fogFade 8s ease-in-out infinite alternate;
-}
-@keyframes texturePan {
-  0% { background-position: 0 0; }
-  100% { background-position: 100% 100%; }
-}
-@keyframes fogFade {
-  0% { opacity: 0.3; }
-  100% { opacity: 0.7; }
 }
 </style>

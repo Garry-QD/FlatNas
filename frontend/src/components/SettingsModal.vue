@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, computed, watch } from "vue";
 import { useI18n } from "vue-i18n";
+import type { AmbientStatus } from "@/composables/useAmbientWeather";
 import { useMainStore } from "../stores/main";
 import { useI18nStore, type SupportedLocale } from "@/stores/i18n";
 import type { WidgetConfig, NavGroup, NavItem } from "@/types";
-import IconUploader from "./IconUploader.vue";
+import SettingsShell from "./SettingsShell.vue";
 import WallpaperLibrary from "./WallpaperLibrary.vue";
 import PasswordConfirmModal from "./PasswordConfirmModal.vue";
 import DockerManageModal from "./DockerManageModal.vue";
@@ -12,13 +13,18 @@ import SystemStatusWidget from "./SystemStatusWidget.vue";
 import PortScanSettings from "./PortScanSettings.vue";
 import ScriptManager from "./ScriptManager.vue";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
-import { DEFAULT_NETWORK_RULES, NETWORK_PRESET_RULES } from "@/utils/network";
 import { toApiUrl } from "@/utils/runtimeUrls";
 import { normalizeIncomingWidgets } from "@/utils/widgetUtils";
 import { stripForceNetworkMode } from "@/utils/storeHelpers";
 
 const { t } = useI18n();
-const props = defineProps<{ show: boolean }>();
+const props = defineProps<{ show: boolean; weatherStatus?: AmbientStatus }>();
+const weatherLabel = computed(() => {
+  const status = props.weatherStatus;
+  if (!status) return "";
+  if (typeof status === "string") return t("settings.ambient." + status);
+  return [status.egress && t("settings.ambient.egress"), status.city, status.text].filter(Boolean).join(" · ");
+});
 const emit = defineEmits(["update:show"]);
 const store = useMainStore();
 const i18nStore = useI18nStore();
@@ -43,11 +49,12 @@ const LOCALE_FLAGS: Record<SupportedLocale, string> = {
   "es-ES": "🇪🇸",
 };
 
-// 自动保存所有设置修改
+const isImporting = ref(false);
+// Do not send an imported server snapshot back as a local edit.
 watch(
   [() => store.widgets, () => store.appConfig],
   () => {
-    if (props.show) {
+    if (props.show && !isImporting.value) {
       store.saveData();
     }
   },
@@ -56,6 +63,18 @@ watch(
 
 const handleEscapeKey = (e: KeyboardEvent) => {
   if (e.key === "Escape" && props.show) {
+    if (showWallpaperLibrary.value) {
+      showWallpaperLibrary.value = false;
+      e.stopPropagation();
+      return;
+    }
+    if (showPasswordConfirm.value || showDeleteWidgetConfirm.value ||
+        showMultiUserWarning.value || showRenameModal.value || isImporting.value) return;
+    if (showDockerManageModal.value) {
+      showDockerManageModal.value = false;
+      e.stopPropagation();
+      return;
+    }
     e.stopPropagation();
     emit("update:show", false);
   }
@@ -68,6 +87,7 @@ onMounted(() => {
 onUnmounted(() => {
   store.unlockServerSync();
   document.removeEventListener("keydown", handleEscapeKey);
+  onMouseUp();
 });
 
 const DEFAULT_LATENCY_THRESHOLD_MS = 200;
@@ -147,75 +167,6 @@ const resetLatencyThreshold = async () => {
     latencyThresholdAppliedToast.value = "";
     latencyThresholdToastTimer = null;
   }, 1200);
-};
-
-const mergeLegacyInternalDomainsToRules = () => {
-  const legacy = String(store.appConfig.internalDomains || "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const existing = String(store.appConfig.networkRules || "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  if (legacy.length === 0) return;
-
-  const mapped = legacy.map((line) => {
-    if (line.includes(":")) return line;
-    if (/^\d{1,3}(\.\d{1,3}){0,3}\.?$/.test(line)) return `ip:${line}`;
-    return `domain_suffix:${line}`;
-  });
-
-  const merged = Array.from(new Set([...existing, ...mapped]));
-  store.appConfig.networkRules = merged.join("\n");
-};
-
-const applyDefaultNetworkRules = async () => {
-  mergeLegacyInternalDomainsToRules();
-  const existing = String(store.appConfig.networkRules || "").trim();
-  store.appConfig.networkRules = existing
-    ? `${existing}\n${DEFAULT_NETWORK_RULES}`
-    : DEFAULT_NETWORK_RULES;
-  store.markDirty();
-};
-
-const resetNetworkRules = async () => {
-  store.appConfig.networkRules = DEFAULT_NETWORK_RULES;
-  store.markDirty();
-};
-
-const toggleWhitelistLatencyMode = async () => {
-  store.forceNetworkMode = store.forceNetworkMode === "latency" ? "auto" : "latency";
-};
-
-const ensureNetworkPresets = () => {
-  if (!store.appConfig.networkPresets) {
-    store.appConfig.networkPresets = {
-      tailscale: false,
-      zerotier: false,
-      frp: false,
-      cloudflareTunnel: false,
-      ngrok: false,
-    };
-  }
-};
-
-const presetMeta: Record<string, { label: string; desc: string }> = {
-  tailscale: { label: "Tailscale", desc: "自动识别 .ts.net 与 100.64.x.x" },
-  zerotier: { label: "ZeroTier", desc: "自动识别 .zerotier.net" },
-  frp: { label: "FRP", desc: "启用后可叠加你的自定义 FRP 域名规则" },
-  cloudflareTunnel: { label: "Cloudflare Tunnel", desc: "识别 trycloudflare 域名" },
-  ngrok: { label: "ngrok", desc: "识别 ngrok 域名" },
-};
-
-const presetKeys = Object.keys(NETWORK_PRESET_RULES);
-
-const toggleNetworkPreset = async (key: string) => {
-  ensureNetworkPresets();
-  const current = !!store.appConfig.networkPresets?.[key as keyof NonNullable<typeof store.appConfig.networkPresets>];
-  store.appConfig.networkPresets![key as keyof NonNullable<typeof store.appConfig.networkPresets>] = !current;
-  store.markDirty();
 };
 
 const showWallpaperLibrary = ref(false);
@@ -314,23 +265,24 @@ const handleWallpaperSelect = (payload: { url: string; type: string } | string) 
 };
 
 const activeTab = ref("style");
-const handleNavWheel = (e: WheelEvent) => {
-  if (window.innerWidth < 768) {
-    const container = e.currentTarget as HTMLElement;
-    container.scrollLeft += e.deltaY;
-  }
-};
+
+const footerFields = [
+  { key: "footerHeight", label: "footerHeight", placeholder: "0" },
+  { key: "footerWidth", label: "footerContentWidth", placeholder: "1280" },
+  { key: "footerMarginBottom", label: "footerMarginBottom", placeholder: "0" },
+  { key: "footerFontSize", label: "footerFontSize", placeholder: "12" },
+] as const;
+const dockerPresets = [
+  { label: "", value: "" },
+  { label: "Linux Sock", value: "unix:///var/run/docker.sock" },
+  { label: "Win Pipe", value: "npipe:////./pipe/docker_engine" },
+];
 
 const dockerWidget = computed(() => store.widgets.find((w) => w.type === "docker"));
 const systemStatusWidget = computed(() => store.widgets.find((w) => w.type === "system-status"));
 const musicWidget = computed(() => store.widgets.find((w) => w.type === "music"));
 
-// Debug Active Tab
-watch(activeTab, (val) => {
-  console.log("Active Tab Changed:", val);
-});
 
-const iconSrc = ref("/ICON.PNG");
 
 // Ensure Docker Widget Exists
 onMounted(async () => {
@@ -608,6 +560,20 @@ const ensureDockerConfigRecord = (): WidgetConfig => {
   return w;
 };
 
+const setDockerOption = (key: "autoUpdate" | "autoUpdateKeepImages" | "autoUpdateMinFreeGB" | "lanHost", value: boolean | number | string) => {
+  const widget = ensureDockerConfigRecord();
+  widget.data![key] = value;
+  store.markDirty();
+};
+
+const toggleHostWidget = (event: Event) => {
+  if ((event.target as HTMLInputElement).checked) enableSystemStatusWidget();
+  else if (systemStatusWidget.value) {
+    systemStatusWidget.value.enable = false;
+    store.markDirty();
+  }
+};
+
 const toggleDockerMock = (checked: boolean) => {
   const w = ensureDockerConfigRecord();
   w.data!.useMock = checked;
@@ -781,13 +747,6 @@ const handleChangePassword = () => {
   }, t('settings.messages.confirmPassword'));
 };
 
-const handleUltrawideChange = (e: Event) => {
-  const checked = (e.target as HTMLInputElement).checked;
-  if (checked) {
-    alert(t('settings.messages.ultrawideTip'));
-  }
-};
-
 // Admin User Management
 const userList = ref<string[]>([]);
 const newUser = ref("");
@@ -840,17 +799,6 @@ const handleUploadLicense = async () => {
   }
 };
 
-// Watch for tab change to load users
-watch(
-  activeTab,
-  (val) => {
-    if (val === "account" && canManageUsers.value) {
-      loadUsers();
-    }
-  },
-  { immediate: true },
-);
-
 const toggleAuthMode = async () => {
   const currentMode = store.systemConfig.authMode;
   const newMode = currentMode === "single" ? "multi" : "single";
@@ -882,7 +830,6 @@ onMounted(() => {
 const versionLabel = ref("");
 const versions = ref<{ id: string; label: string; createdAt: number; size: number }[]>([]);
 const loadingVersions = ref(false);
-const isImporting = ref(false);
 /** 上传阶段 | 导入完成后后台补图标 */
 const importOverlayMode = ref<"upload" | "icons">("upload");
 const importProgress = ref(0);
@@ -896,44 +843,6 @@ const findNavItemByIdInStore = (id: string): NavItem | null => {
   return null;
 };
 
-// 文件传输：缩略图管理
-const isRegeneratingThumbs = ref(false);
-const thumbRegenerationStats = ref<{ processed: number; generated: number; errors: string[] } | null>(null);
-
-const regenerateAllThumbs = async () => {
-  if (!confirm(t('settings.messages.confirmRegenerateThumbs'))) return;
-  
-  isRegeneratingThumbs.value = true;
-  thumbRegenerationStats.value = null;
-  
-  try {
-    const token = localStorage.getItem("flat-nas-token");
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (token) headers["Authorization"] = `Bearer ${token}`;
-    
-    const response = await fetch("/api/transfer/regenerate-thumbs", {
-      method: "POST",
-      headers,
-    });
-    
-    if (response.ok) {
-      const stats = await response.json();
-      thumbRegenerationStats.value = {
-        processed: stats.processed || 0,
-        generated: stats.generated || 0,
-        errors: stats.errors || [],
-      };
-    } else {
-      alert(t('settings.messages.thumbRegenFailed'));
-    }
-  } catch (err) {
-    console.error("Failed to regenerate thumbnails:", err);
-    alert(t('settings.messages.thumbRegenFailed'));
-  } finally {
-    isRegeneratingThumbs.value = false;
-  }
-};
-
 const fetchVersions = async () => {
   try {
     loadingVersions.value = true;
@@ -944,6 +853,8 @@ const fetchVersions = async () => {
     if (!r.ok) return;
     const j = await r.json();
     versions.value = j.versions || [];
+  } catch (error) {
+    console.warn("[SettingsModal] Failed to load versions", error);
   } finally {
     loadingVersions.value = false;
   }
@@ -1012,15 +923,6 @@ const deleteVersion = async (id: string) => {
     console.error("[SettingsModal][DeleteVersion]", e);
   }
 };
-
-onMounted(() => {
-  if (hasAdminAccess.value && store.systemConfig.authMode === "single") {
-    fetchVersions();
-  } else if (store.isLogged) {
-    // 非单用户模式下，也允许查看自己的版本
-    fetchVersions();
-  }
-});
 
 const getWebhookUrl = () => {
   return toApiUrl("/api/webhook/lucky/stun");
@@ -1145,9 +1047,6 @@ const onMobileSystemStatusDisplayChange = (e: Event) => {
 
 const handleExport = async () => {
   try {
-    // 强制立即保存，确保后端数据也是最新的
-    store.markDirty();
-
     const backupData = {
       items: store.items,
       widgets: store.widgets,
@@ -1240,6 +1139,15 @@ const handleFileChange = (event: Event) => {
     try {
       const content = e.target?.result as string;
       let data = JSON.parse(content);
+
+      // Finish pending edits before constructing an import from the current layout.
+      if (store.isSaving || store.conflictState.show) throw new Error("Settings are busy");
+      if (store.hasPendingSave || store.hasUnsavedChanges) {
+        const saved = await store.saveData(true);
+        if ((saved !== "saved" && saved !== "no_change") || store.hasUnsavedChanges || store.isSaving) {
+          throw new Error("Could not save pending settings");
+        }
+      }
 
       // SunPanel format support
       if (Array.isArray(data.icons)) {
@@ -1345,18 +1253,17 @@ const handleFileChange = (event: Event) => {
       importProgress.value = 0;
       importTotal.value = 0;
 
-      const token = localStorage.getItem("flat-nas-token");
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (token) headers["Authorization"] = `Bearer ${token}`;
-
+      // Use the current device's revision, never an old backup's revision.
+      data.version = store.dataVersion;
       const r = await fetch("/api/data/import", {
         method: "POST",
-        headers,
+        headers: store.getHeaders(),
         body: JSON.stringify(data),
       });
       if (!r.ok) throw new Error("import_post_failed:" + r.status);
 
-      await store.fetchData();
+      // The modal blocks automatic updates. Apply this import before icon lookup.
+      await store.fetchData(true);
 
       if (sunPanelItemsNeedingIcons.length > 0) {
         importOverlayMode.value = "icons";
@@ -1568,19 +1475,6 @@ const removeWidget = (id: string) => {
   showDeleteWidgetConfirm.value = true;
 };
 
-// Wallpaper Library Logic
-// Wallpaper logic moved to WallpaperLibrary.vue
-// Keeping minimal code if needed, or remove completely if unused.
-// Since we removed the UI that uses these functions, we can remove the functions too.
-// However, to be safe and clean, I will remove the unused refs and functions.
-
-/* Removed: wallpapers, loadingWallpapers, fetchWallpapers, deleteWallpaper, uploadWallpaperInput, triggerWallpaperUpload, handleWallpaperUpload */
-/* Removed: mobileWallpapers, loadingMobileWallpapers, fetchMobileWallpapers, deleteMobileWallpaper, uploadMobileWallpaperInput, triggerMobileWallpaperUpload, handleMobileWallpaperUpload */
-
-onMounted(() => {
-  // Removed wallpaper fetches
-});
-
 // Dragging Logic
 const modalPosition = ref({ x: 0, y: 0 });
 const isDragging = ref(false);
@@ -1588,6 +1482,7 @@ const dragStart = { x: 0, y: 0 };
 const initialModalPosition = { x: 0, y: 0 };
 
 const onMouseDown = (e: MouseEvent) => {
+  if (window.innerWidth < 760 || e.button !== 0) return;
   // Prevent dragging if clicking on interactive elements
   if ((e.target as HTMLElement).closest("button, input, textarea, a, .no-drag")) return;
 
@@ -1605,8 +1500,10 @@ const onMouseMove = (e: MouseEvent) => {
   if (!isDragging.value) return;
   const dx = e.clientX - dragStart.x;
   const dy = e.clientY - dragStart.y;
-  modalPosition.value.x = initialModalPosition.x + dx;
-  modalPosition.value.y = initialModalPosition.y + dy;
+  const maxX = Math.max(0, (window.innerWidth - 480) / 2);
+  const maxY = Math.max(0, (window.innerHeight - 380) / 2);
+  modalPosition.value.x = Math.max(-maxX, Math.min(maxX, initialModalPosition.x + dx));
+  modalPosition.value.y = Math.max(-maxY, Math.min(maxY, initialModalPosition.y + dy));
 };
 
 const onMouseUp = () => {
@@ -1615,58 +1512,19 @@ const onMouseUp = () => {
   window.removeEventListener("mouseup", onMouseUp);
 };
 
-// Nav Dragging Logic
-const navRef = ref<HTMLElement | null>(null);
-const isNavDragging = ref(false);
-const navStartX = ref(0);
-const navScrollLeft = ref(0);
-
-const onNavMouseDown = (e: MouseEvent) => {
-  if (!navRef.value) return;
-  isNavDragging.value = true;
-  navStartX.value = e.pageX - navRef.value.offsetLeft;
-  navScrollLeft.value = navRef.value.scrollLeft;
+const onSectionChange = (section: string) => {
+  if (section === "versions" && store.isLogged) void fetchVersions();
+  if (section === "users" && canManageUsers.value) void loadUsers();
+  if (section !== "profile") showPassword.value = false;
 };
-
-const onNavMouseMove = (e: MouseEvent) => {
-  if (!isNavDragging.value || !navRef.value) return;
-  e.preventDefault();
-  const x = e.pageX - navRef.value.offsetLeft;
-  const walk = (x - navStartX.value) * 2;
-  navRef.value.scrollLeft = navScrollLeft.value - walk;
-};
-
-const onNavMouseUp = () => {
-  isNavDragging.value = false;
-};
-
-watch(
-  () => props.show,
-  (val) => {
-    if (val && activeTab.value === "account" && store.isLogged) {
-      if (canManageUsers.value) {
-        loadUsers();
-      }
-      if (store.systemConfig.authMode === "single" || !canManageUsers.value) {
-        fetchVersions();
-      }
-    }
-  },
-);
-
-watch(activeTab, (val) => {
-  if (val === "account" && store.isLogged && (store.systemConfig.authMode === "single" || !canManageUsers.value)) {
-    fetchVersions();
-  }
-});
 </script>
 
 <template>
   <OverlayMotion
     :show="show"
     :z-index="50"
-    overlay-class="bg-black/30 backdrop-blur-sm p-3"
-    panel-class="w-full max-w-3xl"
+    overlay-class="pref-overlay"
+    panel-class="pref-panel"
   >
     <div
       v-if="isImporting"
@@ -1701,2172 +1559,1285 @@ watch(activeTab, (val) => {
       </div>
     </div>
 
-    <div
-      class="backdrop-blur-xl rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col md:flex-row h-[600px] md:h-[480px] relative"
-      :class="isNightDaylightMode ? 'night-settings bg-slate-900/60 text-slate-100 border border-white/10' : 'bg-white/90'"
+    <SettingsShell
+      v-model="activeTab" :night="isNightDaylightMode" :manage-users="canManageUsers"
       :style="{ transform: `translate(${modalPosition.x}px, ${modalPosition.y}px)` }"
-      @wheel.stop
+      @drag="onMouseDown" @close="close" @section-change="onSectionChange" v-slot="{ section }"
     >
-      <button
-        @click="close"
-        class="absolute top-4 right-4 bg-red-100 hover:bg-red-200 text-red-500 hover:text-red-900 z-10 w-7 h-7 rounded-full flex items-center justify-center shadow-sm transition-colors"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          class="h-4 w-4"
-          fill="none"
-          viewBox="0 0 24 24"
-          stroke="currentColor"
-          stroke-width="2.5"
-        >
-          <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </button>
+      <div v-if="activeTab === 'style'" class="pref-form">
+        <template v-if="section === 'basic'">
+          <div class="pref-wall" :style="{ backgroundColor: store.appConfig.solidBackgroundColor }">
+            <img v-if="store.appConfig.background" alt="" :src="store.getAssetUrl(store.appConfig.background)"
+              :style="{ filter: 'blur(' + (store.appConfig.backgroundBlur ?? 0) + 'px)' }" />
+            <div class="pref-wall-tint" :style="{ opacity: store.appConfig.backgroundMask ?? 0 }"></div>
+            <button type="button" class="pref-wall-open" :aria-label="$t('settings.sections.backgroundImage')" @click="showWallpaperLibrary = true"></button>
+            <strong>{{ $t('settings.sections.backgroundImage') }}</strong>
+            <div class="pref-actions">
+              <button v-if="store.appConfig.background" @click="store.appConfig.background = ''; store.markDirty()">
+                {{ $t('settings.sections.clearBackground') }}
+              </button>
+              <button @click="showWallpaperLibrary = true">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m3 17 6-6 4 4 3-3 5 5M15 8h.1"/></svg>
+                {{ $t('settings.sections.manageWallpaperLibrary') }}
+              </button>
+            </div>
+          </div>
+          <label class="pref-row wide">
+            <span>{{ $t('settings.sections.siteTitle') }}</span>
+            <input type="text" v-model="store.appConfig.customTitle" />
+          </label>
+          <div class="pref-row wide">
+            <label for="pref-solid">{{ $t('settings.sections.solidColor') }}</label>
+            <div class="pref-actions">
+              <input type="color" v-model="solidBackgroundColorProxy" :aria-label="$t('settings.sections.solidColor')" />
+              <input type="text" class="hex" id="pref-solid" placeholder="#f3f4f6"
+                v-model="store.appConfig.solidBackgroundColor" @change="store.markDirty()" />
+              <button @click="store.appConfig.solidBackgroundColor = ''; store.markDirty()"
+                :title="$t('settings.extraSections.clearSolidBg')">{{ $t('common.common.reset') }}</button>
+              <button @click="setSolidColorAsWallpaper">{{ $t('settings.sections.setAsWallpaper') }}</button>
+            </div>
+          </div>
+          <div class="pref-row">
+            <label for="pref-day">{{ $t('settings.sections.dayMode') }}
+              <small>{{ $t('settings.sections.dayModeDesc') }} {{ daylightMaskPercent }}%</small>
+            </label>
+            <div class="pref-actions">
+              <input type="number" min="0" max="100" step="1" v-model.number="daylightMaskPercent"
+                :aria-label="$t('settings.sections.nightMask')" /> %
+              <input type="checkbox" id="pref-day" v-model="store.appConfig.daylightModeEnabled" @change="store.markDirty()" />
+            </div>
+          </div>
+          <label class="pref-row">
+            <span>
+              {{ $t('settings.sections.weatherEffect') }}
+              <small id="weather-effect-description">{{ $t('settings.sections.weatherEffectDesc') }}</small>
+              <small v-if="store.appConfig.weatherEffectEnabled && weatherStatus" role="status" class="weather-status">
+                {{ weatherLabel }}
+              </small>
+            </span>
+            <input type="checkbox" v-model="store.appConfig.weatherEffectEnabled"
+              :aria-label="$t('settings.sections.weatherEffect')" aria-describedby="weather-effect-description"
+              @change="store.markDirty()" />
+          </label>
+        </template>
 
-      <div
-        class="w-full md:w-1/4 bg-transparent border-b md:border-b-0 md:border-r border-gray-100 p-3 flex flex-col md:flex-col shrink-0 cursor-move glass-panel"
-        @mousedown="onMouseDown"
-      >
-        <h3 class="text-xl font-bold text-gray-900 mb-3 md:mb-4 px-2">{{ $t('settings.title') }}</h3>
-        <nav
-          ref="navRef"
-          class="flex flex-row md:flex-col gap-1 md:gap-0 md:space-y-0.5 overflow-x-auto md:overflow-visible pb-1 md:pb-0 no-drag cursor-grab active:cursor-grabbing overscroll-contain"
-          @mousedown="onNavMouseDown"
-          @mousemove="onNavMouseMove"
-          @mouseup="onNavMouseUp"
-          @mouseleave="onNavMouseUp"
-          @wheel.stop.passive="handleNavWheel"
-        >
-          <button
-            @click="activeTab = 'style'"
-            :class="
-              activeTab === 'style'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.style') }}
-          </button>
+        <template v-else-if="section === 'layout'">
+          <div class="pref-row">
+            <span>{{ $t('settings.sections.topBarLayout') }}</span>
+            <div class="pref-choice">
+              <button v-for="align in (['left', 'right'] as const)" :key="align"
+                :aria-pressed="(store.appConfig.titleAlign ?? 'left') === align"
+                @click="store.appConfig.titleAlign = align">
+                {{ $t(align === 'left' ? 'settings.sections.standardLayout' : 'settings.sections.invertedLayout') }}
+              </button>
+            </div>
+          </div>
+          <label class="pref-row">
+            {{ $t('settings.sections.hideHeaderOnMobile') }}
+            <input type="checkbox" v-model="store.appConfig.hideHeaderOnMobile" />
+          </label>
+          <label class="pref-row">
+            {{ $t('settings.sections.titleSizeLabel') }}
+            <span class="pref-slider"><input type="range" min="20" max="80" v-model.number="store.appConfig.titleSize" />
+              <output>{{ store.appConfig.titleSize }} px</output></span>
+          </label>
+          <div class="pref-row">
+            <label for="pref-title-color">{{ $t('settings.sections.titleColorLabel') }}</label>
+            <div class="pref-actions">
+              <input id="pref-title-color" type="color" v-model="store.appConfig.titleColor" />
+              <button @click="store.appConfig.titleColor = '#ffffff'">{{ $t('common.common.reset') }}</button>
+            </div>
+          </div>
+          <div class="pref-row">
+            <span>{{ $t('settings.sections.displayMode') }}</span>
+            <div class="pref-choice">
+              <button :aria-pressed="!store.appConfig.webGroupPagination" @click="store.appConfig.webGroupPagination = false">{{ $t('settings.sections.singleColumn') }}</button>
+              <button :aria-pressed="!!store.appConfig.webGroupPagination" @click="store.appConfig.webGroupPagination = true">{{ $t('settings.sections.pageByGroup') }}</button>
+            </div>
+          </div>
+          <label v-if="store.appConfig.webGroupPagination" class="pref-row">
+            {{ $t('settings.sections.disablePagination') }}
+            <input type="checkbox" v-model="store.appConfig.webGroupPaginationDisableFlip" />
+          </label>
+          <div class="pref-row">
+            <span>{{ $t('settings.sections.widgetAreaSize') }}</span>
+            <div class="pref-actions">
+              <input type="number" min="0.5" max="16" step="0.5" aria-label="组件区列数" v-model.number="store.appConfig.widgetAreaCols" />
+              ×
+              <input type="number" min="0.5" max="16" step="0.5" aria-label="组件区行数" v-model.number="store.appConfig.widgetAreaRows" />
+            </div>
+          </div>
+          <label class="pref-row">
+            {{ $t('settings.sections.groupVerticalGap') }}
+            <span class="pref-slider"><input type="range" min="0" max="100" step="5" v-model.number="store.appConfig.groupGap" />
+              <output>{{ store.appConfig.groupGap ?? 30 }} px</output></span>
+          </label>
+          <label class="pref-row">
+            {{ $t('settings.sections.mouseHoverEffect') }}
+            <select v-model="store.appConfig.mouseHoverEffect">
+              <option value="scale">{{ $t('settings.sections.hoverScale') }}</option>
+              <option value="lift">{{ $t('settings.sections.hoverLift') }}</option>
+              <option value="glow">{{ $t('settings.sections.hoverGlow') }}</option>
+              <option value="none">{{ $t('settings.sections.hoverNone') }}</option>
+            </select>
+          </label>
+        </template>
 
-          <button
-            @click="activeTab = 'docker'"
-            :class="
-              activeTab === 'docker'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
+        <template v-else>
+          <label class="pref-row">
+            {{ $t('settings.sections.showVisitorStats') }}
+            <input type="checkbox" v-model="store.appConfig.showFooterStats" />
+          </label>
+          <label v-for="field in footerFields" :key="field.key" class="pref-row">
+            <span>{{ $t('settings.sections.' + field.label) }}<small>{{ $t('settings.sections.' + field.label + 'Desc') }}</small></span>
+            <input type="number" v-model.number="store.appConfig[field.key]" :placeholder="field.placeholder" />
+          </label>
+          <label class="pref-stack">
+            {{ $t('settings.sections.customFooterHtml') }}
+            <textarea v-model="store.appConfig.footerHtml" rows="4" :placeholder="$t('settings.sections.customFooterHtmlPlaceholder')"></textarea>
+          </label>
+        </template>
+      </div>
+
+      <div v-if="activeTab === 'docker'" class="pref-form">
+        <template v-if="section === 'service'">
+          <div class="pref-summary">
+            <div>
+              <strong>{{ $t('settings.sections.containerManagement') }}</strong>
+              <small>已绑定 {{ boundDockerCardsCount }} 张卡片{{ dockerWidget?.data?.useMock ? ' · 模拟数据模式' : '' }}</small>
+            </div>
+            <button class="primary" @click="showDockerManageModal = true">
+              打开管理控制台
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 6h10v10M18 6 6 18"/></svg>
+            </button>
+          </div>
+          <label class="pref-row">
+            <span>{{ $t('settings.sections.dockerService') }}
+              <small>{{ $t(!hasAdminAccess ? 'settings.sections.dockerNote2' : isDockerSystemEnabled ? 'settings.sections.dockerEnabledDesc' : 'settings.extraSections.dockerServiceClosedDesc') }}</small>
+            </span>
+            <input type="checkbox" :checked="isDockerSystemEnabled" :disabled="isUpdatingDockerSystem || !hasAdminAccess"
+              :aria-label="$t('settings.extraSections.dockerServiceAriaLabel')"
+              @change="(e) => toggleDockerSystemEnabled((e.target as HTMLInputElement).checked)" />
+          </label>
+          <div class="pref-stack">
+            <label for="pref-host">Docker Host</label>
+            <input id="pref-host" v-model="dockerHostDraft" type="text" placeholder="留空自动探测"
+              :disabled="isSavingDockerHost || !hasAdminAccess" @keydown.enter="saveDockerHostConfig()" />
+            <div class="pref-actions">
+              <button v-for="preset in dockerPresets" :key="preset.value" :title="preset.value"
+                :disabled="isSavingDockerHost || !hasAdminAccess" @click="saveDockerHostConfig(preset.value)">
+                {{ preset.label || $t('common.common.auto') }}
+              </button>
+              <button class="primary push" :disabled="isSavingDockerHost || !hasAdminAccess" @click="saveDockerHostConfig()">
+                {{ isSavingDockerHost ? "保存中…" : "保存并测试" }}
+              </button>
+            </div>
+          </div>
+          <div class="pref-row">
+            <span>{{ $t('settings.sections.checkConnection') }}</span>
+            <div class="pref-actions">
+              <button @click="exportDockerLogs" :disabled="isExportingDockerLogs || !isDockerSystemEnabled">
+                {{ $t(isExportingDockerLogs ? 'settings.sections.exporting' : 'settings.sections.exportLogs') }}
+              </button>
+              <button @click="checkDockerConnection" :disabled="!isDockerSystemEnabled || isUpdatingDockerSystem">
+                {{ $t('settings.sections.testConnection') }}
+              </button>
+            </div>
+          </div>
+          <label class="pref-row wide">
+            {{ $t('settings.extraSections.intranetHost') }}
+            <input type="text" :value="dockerWidget?.data?.lanHost"
+              :placeholder="$t('settings.extraSections.placeholderIntranetHost')"
+              @change="(e) => setDockerOption('lanHost', (e.target as HTMLInputElement).value)" />
+          </label>
+          <label class="pref-row">
+            {{ $t('settings.sections.dockerMock') }}
+            <input type="checkbox" :checked="!!dockerWidget?.data?.useMock"
+              @change="(e) => toggleDockerMock((e.target as HTMLInputElement).checked)" />
+          </label>
+        </template>
+        <template v-else-if="section === 'policy'">
+          <label class="pref-row">
+            {{ $t('settings.sections.autoUpdate') }}
+            <input type="checkbox" :checked="!!dockerWidget?.data?.autoUpdate"
+              @change="(e) => setDockerOption('autoUpdate', (e.target as HTMLInputElement).checked)" />
+          </label>
+          <label class="pref-row">
+            {{ $t('settings.extraSections.keepVersions') }}
+            <span class="pref-actions">
+              <input type="number" min="1" max="20" :disabled="!dockerWidget?.data?.autoUpdate"
+                :value="dockerWidget?.data?.autoUpdateKeepImages ?? 2"
+                @change="(e) => setDockerOption('autoUpdateKeepImages', Math.max(1, Math.min(20, Number((e.target as HTMLInputElement).value || 2))))" />
+              {{ $t('settings.extraSections.unitCount') }}
+            </span>
+          </label>
+          <label class="pref-row">
+            {{ $t('settings.extraSections.diskThreshold') }}
+            <span class="pref-actions">
+              <input type="number" min="0" step="0.5" :disabled="!dockerWidget?.data?.autoUpdate"
+                :value="dockerWidget?.data?.autoUpdateMinFreeGB ?? 5"
+                @change="(e) => setDockerOption('autoUpdateMinFreeGB', Math.max(0, Number((e.target as HTMLInputElement).value || 5)))" />
+              GB
+            </span>
+          </label>
+        </template>
+        <template v-else>
+          <label class="pref-row">
+            {{ $t('settings.sections.hostStatusWidget') }}
+            <input type="checkbox" :checked="!!systemStatusWidget?.enable"
+              @change="toggleHostWidget" />
+          </label>
+          <template v-if="systemStatusWidget?.enable">
+            <label class="pref-row">
+              {{ $t('settings.sections.publicAccessLabel') }}
+              <input type="checkbox" v-model="systemStatusWidget.isPublic" />
+            </label>
+            <label class="pref-row">
+              {{ $t('settings.sections.mobileDisplay') }}
+              <input type="checkbox" :checked="!systemStatusWidget.hideOnMobile" @change="onMobileSystemStatusDisplayChange" />
+            </label>
+            <label class="pref-row">
+              {{ $t('settings.sections.useMockData') }}
+              <input type="checkbox" :checked="!!systemStatusWidget.data?.useMock"
+                @change="(e) => toggleSystemStatusMock((e.target as HTMLInputElement).checked)" />
+            </label>
+            <div class="pref-host-preview"><SystemStatusWidget :widget="systemStatusWidget" /></div>
+          </template>
+        </template>
+      </div>
+
+      <div v-if="activeTab === 'network'" class="pref-secondary">
+
+
+        <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 space-y-3">
+          <div class="flex items-start gap-2">
+            <span
+              class="text-xs text-gray-500 font-medium border border-gray-200 rounded px-1.5 py-0.5 mt-0.5"
+              >注</span
+            >
+            <p class="text-xs text-gray-600 leading-relaxed">
+              {{ $t('settings.extraSections.domainWhitelistHint') }}
+            </p>
+          </div>
+
+          <div class="space-y-2">
+            <label class="block text-sm font-medium text-gray-700">{{ $t('settings.extraSections.domainWhitelist') }}</label>
+            <textarea
+              v-model="store.appConfig.internalDomains"
+              @change="store.markDirty()"
+              rows="5"
+              class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none font-mono"
+              :placeholder="$t('settings.extraSections.placeholderDomainWhitelist')"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="bg-gray-50 border border-gray-100 rounded-xl p-4">
+          <h5 class="text-sm font-medium text-gray-700 mb-3">{{ $t('settings.extraSections.whitelistLatencyMode') }}</h5>
+          <div class="flex items-center gap-3 mb-3">
+            <button
+              type="button"
+              @click="toggleWhitelistLatency"
+              class="px-3 py-1.5 rounded-lg text-xs font-bold transition-colors border whitespace-nowrap"
+              :class="
+                whitelistLatencyEnabled
+                  ? 'bg-blue-50 text-blue-600 border-blue-200 hover:bg-blue-100'
+                  : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
+              "
+            >
+              {{ whitelistLatencyEnabled ? $t('settings.extraSections.whitelistLatencyEnabled') : $t('settings.extraSections.enableWhitelistLatency') }}
+            </button>
+            <span class="text-[11px] text-gray-500">
+              {{ whitelistLatencyEnabled ? $t('settings.extraSections.whitelistLatencyDesc') : $t('settings.extraSections.whitelistLatencyDisabledDesc') }}
+            </span>
+          </div>
+          <div v-if="whitelistLatencyEnabled" class="flex items-center gap-2">
+            <input
+              :value="latencyThresholdDraft"
+              inputmode="numeric"
+              @input="onLatencyThresholdInput"
+              @blur="onLatencyThresholdBlur"
+              @keydown.enter.prevent="applyLatencyThreshold"
+              placeholder="20–30000"
+              class="w-32 px-3 py-2 border rounded-lg text-xs outline-none font-mono focus:border-gray-900"
+              :class="
+                latencyThresholdTouched && !latencyThresholdValidation.ok
+                  ? 'border-red-300'
+                  : 'border-gray-200'
+              "
+            />
+            <span class="text-xs text-gray-500">ms</span>
+            <button
+              type="button"
+              @click="applyLatencyThreshold"
+              :disabled="!latencyThresholdValidation.ok"
+              class="px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap"
+              :class="
+                latencyThresholdValidation.ok
+                  ? 'bg-blue-600 text-white hover:bg-blue-500'
+                  : 'bg-gray-200 text-gray-500 cursor-not-allowed'
+              "
+            >
+              {{ $t('settings.extraSections.confirmApplyDefaults') }}
+            </button>
+            <button
+              type="button"
+              @click="resetLatencyThreshold"
+              class="px-3 py-2 bg-white text-gray-600 border border-gray-200 rounded-lg text-xs font-bold hover:bg-gray-50 transition-colors whitespace-nowrap"
+            >
+              {{ $t('settings.extraSections.resetToDefault') }}
+            </button>
+            <div class="text-[10px] text-gray-400">
+              {{ $t('settings.extraSections.defaultLatency', { ms: DEFAULT_LATENCY_THRESHOLD_MS }) }}
+            </div>
+          </div>
+          <p
+            v-if="latencyThresholdTouched && !latencyThresholdValidation.ok"
+            class="mt-2 text-[11px] text-red-600"
           >
-            {{ $t('settings.tabs.docker') }}
-          </button>
-          <button
-            @click="activeTab = 'account'"
-            :class="
-              activeTab === 'account'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.account') }}
-          </button>
-          <button
-            @click="activeTab = 'network'"
-            :class="[
-              'px-3 py-1.5 text-sm transition-colors text-left flex items-center gap-1.5',
-              activeTab === 'network'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50',
-            ]"
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 rounded-lg"
-          >
-            {{ $t('settings.tabs.network') }}
-          </button>
-          <button
-            @click="activeTab = 'port-scan'"
-            :class="
-              activeTab === 'port-scan'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            端口扫描
-          </button>
-          <button
-            @click="activeTab = 'lucky-stun'"
-            :class="
-              activeTab === 'lucky-stun'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.luckyStun') }}
-          </button>
-          <button
-            @click="activeTab = 'about'"
-            :class="
-              activeTab === 'about'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-red-500 hover:bg-red-50 font-medium'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.about') }}
-          </button>
-          <button
-            @click="activeTab = 'language'"
-            :class="
-              activeTab === 'language'
-                ? 'selected-outline text-gray-900'
-                : 'border border-transparent text-gray-600 hover:bg-gray-50'
-            "
-            class="whitespace-nowrap md:whitespace-normal w-auto md:w-full shrink-0 text-left px-3 py-1.5 rounded-lg text-sm transition-colors"
-          >
-            {{ $t('settings.tabs.language') }}
-          </button>
-        </nav>
-        <div v-if="iconSrc" class="mt-auto px-3 pb-3 hidden md:flex justify-center">
-          <img :src="iconSrc" class="w-1/4 h-auto rounded-lg shadow-sm" alt="Custom Icon" />
+            {{ latencyThresholdValidation.error }}
+          </p>
+          <p v-else-if="latencyThresholdAppliedToast" class="mt-2 text-[11px] text-green-600">
+            {{ latencyThresholdAppliedToast }}
+          </p>
+          <p v-else class="mt-2 text-[11px] text-gray-500">
+            {{ $t('settings.extraSections.latencyThresholdDesc', { ms: DEFAULT_LATENCY_THRESHOLD_MS }) }}
+          </p>
         </div>
       </div>
 
-      <div class="flex-1 flex flex-col bg-transparent overflow-hidden glass-panel">
-        <div class="flex-1 p-3 overflow-y-auto overscroll-contain" @wheel.stop>
-          <div v-if="activeTab === 'style'" class="space-y-4">
-            <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
-              <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.sections.basicInfo') }}</h4>
-              <div class="space-y-2">
-                <div>
-                  <label class="text-sm font-medium text-gray-700 mb-1 block">{{ $t('settings.sections.siteTitle') }}</label>
-                  <input
-                    v-model="store.appConfig.customTitle"
-                    type="text"
-                    class="w-full px-2 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm"
-                  />
-                </div>
-                <div>
-                  <label class="text-sm font-medium text-gray-700 mb-1 block">{{ $t('settings.sections.backgroundImage') }}</label>
-                  <div class="border border-gray-200 rounded-xl p-2 bg-white/60">
-                    <IconUploader
-                      v-model="store.appConfig.background"
-                      @update:modelValue="store.markDirty()"
-                      :crop="false"
-                      :previewStyle="{
-                        filter: `blur(${store.appConfig.backgroundBlur ?? 0}px)`,
-                        transform: 'scale(1.1)',
-                      }"
-                      :overlayStyle="{
-                        backgroundColor: `rgba(0,0,0,${store.appConfig.backgroundMask ?? 0})`,
-                      }"
-                    />
-                    <div class="mt-2 flex justify-between items-center">
-                      <button
-                        v-if="store.appConfig.background"
-                        @click="
-                          store.appConfig.background = '';
-                          store.markDirty();
-                        "
-                        class="text-xs text-red-500 hover:text-red-600 px-2 py-1 rounded bg-red-50 hover:bg-red-100 transition-colors"
-                      >
-                        清除背景
-                      </button>
-                      <button
-                        @click="showWallpaperLibrary = true"
-                        class="text-xs text-blue-600 hover:text-blue-700 font-bold flex items-center gap-1 ml-auto px-2 py-1 rounded bg-blue-50 hover:bg-blue-100 transition-colors"
-                      >
-                        {{ $t('settings.sections.manageWallpaperLibrary') }}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <div class="space-y-2">
-                  <div class="flex items-center justify-between rounded-xl border border-gray-100 bg-white/70 px-3 py-2">
-                    <div class="flex flex-col">
-                      <span class="text-sm font-medium text-gray-700">{{ $t('settings.sections.dayMode') }}</span>
-                      <span class="text-[11px] text-gray-400"
-                        >{{ $t('settings.sections.dayModeDesc') }}
-                        {{ daylightMaskPercent }}%</span
-                      >
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <div
-                        class="flex items-center gap-1 px-2 py-1 rounded-lg border border-gray-200 bg-white/80 text-gray-700"
-                      >
-                        <input
-                          v-model.number="daylightMaskPercent"
-                          type="number"
-                          min="0"
-                          max="100"
-                          step="1"
-                          class="w-12 text-xs bg-transparent outline-none"
-                        />
-                        <span class="text-xs">%</span>
-                      </div>
-                      <label class="relative inline-flex items-center cursor-pointer">
-                        <input
-                          type="checkbox"
-                          class="sr-only peer"
-                          :checked="store.appConfig.daylightModeEnabled"
-                          @change="
-                            (e) => {
-                              store.appConfig.daylightModeEnabled = (
-                                e.target as HTMLInputElement
-                              ).checked;
-                              store.markDirty();
-                            }
-                          "
-                        />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-yellow-400"
-                        ></div>
-                      </label>
-                    </div>
-                  </div>
-                  <div class="flex items-center justify-between rounded-xl border border-gray-100 bg-white/70 px-3 py-2">
-                    <div class="flex flex-col">
-                      <span class="text-sm font-medium text-gray-700">{{ $t('settings.sections.weatherEffect') }}</span>
-                      <span class="text-[11px] text-gray-400">{{ $t('settings.sections.weatherEffectDesc') }}</span>
-                    </div>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        class="sr-only peer"
-                        :checked="store.appConfig.weatherEffectEnabled"
-                        @change="
-                          (e) => {
-                            store.appConfig.weatherEffectEnabled = (
-                              e.target as HTMLInputElement
-                            ).checked;
-                            store.markDirty();
-                          }
-                        "
-                      />
-                      <div
-                        class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                      ></div>
-                    </label>
-                  </div>
-                </div>
-                <div>
-                  <label class="text-sm font-medium text-gray-700 mb-1 block">{{ $t('settings.sections.solidColor') }}</label>
-                  <div class="flex items-center gap-2">
-                    <input
-                      type="color"
-                      v-model="solidBackgroundColorProxy"
-                      class="w-10 h-10 rounded cursor-pointer border-0 p-0"
-                    />
-                    <input
-                      v-model="store.appConfig.solidBackgroundColor"
-                      @change="store.markDirty()"
-                      type="text"
-                      placeholder="#f3f4f6"
-                      class="flex-1 px-2 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm"
-                    />
-                    <button
-                      @click="
-                        store.appConfig.solidBackgroundColor = '';
-                        store.markDirty();
-                      "
-                      class="px-3 h-8 rounded-lg bg-red-50 hover:bg-red-100 flex items-center justify-center text-red-500 transition-colors text-xs font-medium"
-                      :title="$t('settings.extraSections.clearSolidBg')"
-                    >
-                      {{ $t('settings.extraSections.resetBtn') }}
-                    </button>
-                    <button
-                      @click="setSolidColorAsWallpaper"
-                      class="px-3 h-8 rounded-lg bg-blue-50 hover:bg-blue-100 flex items-center justify-center text-blue-600 transition-colors text-xs font-medium"
-                      :title="$t('settings.sections.setAsWallpaper')"
-                    >
-                      {{ $t('settings.sections.setAsWallpaper') }}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
+      <div v-if="activeTab === 'port-scan'" class="pref-secondary">
+        <PortScanSettings />
+      </div>
 
-            <WallpaperLibrary v-model:show="showWallpaperLibrary" @select="handleWallpaperSelect" />
+      <div v-if="activeTab === 'lucky-stun'" class="pref-secondary">
 
-            <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
-              <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.sections.layout') }}</h4>
-              <div class="mb-2">
-                <h5 class="text-sm font-medium text-gray-700 mb-2">{{ $t('settings.sections.topBarLayout') }}</h5>
-                <div class="flex gap-2">
-                  <button
-                    @click="store.appConfig.titleAlign = 'left'"
-                    class="flex-1 p-2 border-2 rounded-xl flex items-center justify-center gap-2 transition-colors"
-                    :class="
-                      store.appConfig.titleAlign === 'left'
-                        ? 'selected-outline text-gray-900'
-                        : 'border-gray-200 text-gray-500 bg-white hover:bg-gray-50'
-                    "
-                  >
-                    <span class="text-sm">{{ $t('settings.sections.standardLayout') }}</span>
-                  </button>
-                  <button
-                    @click="store.appConfig.titleAlign = 'right'"
-                    class="flex-1 p-2 border-2 rounded-xl flex items-center justify-center gap-2 transition-colors"
-                    :class="
-                      store.appConfig.titleAlign === 'right'
-                        ? 'selected-outline text-gray-900'
-                        : 'border-gray-200 text-gray-500 bg-white hover:bg-gray-50'
-                    "
-                  >
-                    <span class="text-sm">{{ $t('settings.sections.invertedLayout') }}</span>
-                  </button>
-                  <button
-                    @click="
-                      store.appConfig.hideHeaderOnMobile = !store.appConfig.hideHeaderOnMobile
-                    "
-                    class="flex flex-1 p-2 border-2 rounded-xl items-center justify-center gap-2 transition-colors"
-                    :class="
-                      store.appConfig.hideHeaderOnMobile
-                        ? 'selected-outline text-gray-900'
-                        : 'border-gray-200 text-gray-500 bg-white hover:bg-gray-50'
-                    "
-                  >
-                    <span class="text-sm">{{ $t('settings.sections.hideHeaderOnMobile') }}</span>
-                  </button>
-                </div>
-              </div>
-              <div class="grid grid-cols-2 gap-4 mb-2">
-                <div>
-                  <h4 class="text-sm font-medium text-gray-700 mb-1">{{ $t('settings.sections.titleSizeLabel') }}</h4>
-                  <input
-                    type="range"
-                    v-model.number="store.appConfig.titleSize"
-                    min="20"
-                    max="80"
-                    class="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-                  />
-                </div>
-                <div>
-                  <h4 class="text-sm font-medium text-gray-700 mb-1">{{ $t('settings.sections.titleColorLabel') }}</h4>
-                  <div class="flex items-center gap-2">
-                    <input
-                      type="color"
-                      v-model="store.appConfig.titleColor"
-                      class="w-10 h-10 rounded cursor-pointer border-0 p-0"
-                    />
-                    <button
-                      @click="store.appConfig.titleColor = '#ffffff'"
-                      class="px-3 h-8 rounded-lg bg-red-50 hover:bg-red-100 flex items-center justify-center text-red-500 transition-colors text-xs font-medium"
-                      :title="$t('settings.extraSections.resetColor')"
-                    >
-                      {{ $t('settings.extraSections.resetBtn') }}
-                    </button>
-                  </div>
-                </div>
-              </div>
-              <div class="mb-2">
-                <h5 class="text-sm font-medium text-gray-700 mb-2">{{ $t('settings.sections.webLayout') }}</h5>
-                <div
-                  class="flex items-center justify-between border border-gray-200 rounded-xl p-3"
-                >
-                  <span class="text-sm font-bold text-gray-900">{{ $t('settings.sections.displayMode') }}</span>
-                  <div class="flex items-center gap-2">
-                    <div
-                      class="relative h-9 w-[180px] rounded-full bg-gray-100/90 p-1 flex items-center select-none shadow-inner focus-within:ring-2 focus-within:ring-green-300/60 focus-within:ring-offset-2 focus-within:ring-offset-white/60"
-                    >
-                      <div
-                        class="absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-full bg-green-500 shadow-sm shadow-green-500/25 transition-transform duration-200"
-                        :class="
-                          store.appConfig.webGroupPagination
-                            ? 'translate-x-[calc(100%+4px)]'
-                            : 'translate-x-0'
-                        "
-                      ></div>
-                      <button
-                        type="button"
-                        class="relative z-10 w-1/2 h-full text-xs font-bold rounded-full transition-colors focus-visible:outline-none"
-                        :class="
-                          store.appConfig.webGroupPagination
-                            ? 'text-gray-600 hover:text-gray-800'
-                            : 'text-white'
-                        "
-                        @click="store.appConfig.webGroupPagination = false"
-                      >
-                        {{ $t('settings.sections.singleColumn') }}
-                      </button>
-                      <button
-                        type="button"
-                        class="relative z-10 w-1/2 h-full text-xs font-bold rounded-full transition-colors focus-visible:outline-none"
-                        :class="
-                          store.appConfig.webGroupPagination
-                            ? 'text-white'
-                            : 'text-gray-600 hover:text-gray-800'
-                        "
-                        @click="store.appConfig.webGroupPagination = true"
-                      >
-                        {{ $t('settings.sections.pageByGroup') }}
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      class="h-9 px-3 rounded-xl text-xs font-bold border transition-colors focus-visible:outline-none"
-                      :disabled="!store.appConfig.webGroupPagination"
-                      :class="
-                        !store.appConfig.webGroupPagination
-                          ? 'bg-gray-50 text-gray-300 border-gray-100 cursor-not-allowed'
-                          : store.appConfig.webGroupPaginationDisableFlip
-                            ? 'bg-red-500 text-white border-red-500 hover:bg-red-600'
-                            : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                      "
-                      @click="
-                        store.appConfig.webGroupPaginationDisableFlip =
-                          !store.appConfig.webGroupPaginationDisableFlip
-                      "
-                    >
-                      {{ $t('settings.sections.disablePagination') }}
-                    </button>
-                  </div>
-                </div>
-              </div>
 
-              <div class="grid grid-cols-2 gap-4 mt-4">
-                <div>
-                  <h4 class="text-sm font-medium text-gray-700 mb-1">{{ $t('settings.sections.widgetAreaSize') }}</h4>
-                  <div class="flex items-center gap-2">
-                    <input
-                      type="number"
-                      v-model.number="store.appConfig.widgetAreaCols"
-                      min="0.5"
-                      step="0.5"
-                      max="16"
-                      class="w-20 px-2 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm bg-white"
-                    />
-                    <span class="text-xs text-gray-400 select-none">×</span>
-                    <input
-                      type="number"
-                      v-model.number="store.appConfig.widgetAreaRows"
-                      min="0.5"
-                      step="0.5"
-                      max="16"
-                      class="w-20 px-2 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm bg-white"
-                    />
-                    <span class="ml-auto text-xs text-gray-500 w-14 text-right"
-                      >{{ store.appConfig.widgetAreaCols ?? 4 }}×{{
-                        store.appConfig.widgetAreaRows ?? 4
-                      }}</span
-                    >
-                  </div>
-                </div>
-                <div>
-                  <h4 class="text-sm font-medium text-gray-700 mb-1">{{ $t('settings.sections.groupVerticalGap') }}</h4>
-                  <div class="flex items-center gap-2">
-                    <input
-                      type="range"
-                      v-model.number="store.appConfig.groupGap"
-                      min="0"
-                      max="100"
-                      step="5"
-                      class="flex-1 h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-blue-400"
-                    />
-                    <span class="text-xs text-gray-500 w-6">{{
-                      store.appConfig.groupGap ?? 30
-                    }}</span>
-                  </div>
-                </div>
-                <div>
-                  <h4 class="text-sm font-medium text-gray-700 mb-1">{{ $t('settings.sections.mouseHoverEffect') }}</h4>
-                  <select
-                    v-model="store.appConfig.mouseHoverEffect"
-                    class="w-full px-3 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm bg-white"
-                  >
-                    <option value="scale">{{ $t('settings.sections.hoverScale') }}</option>
-                    <option value="lift">{{ $t('settings.sections.hoverLift') }}</option>
-                    <option value="glow">{{ $t('settings.sections.hoverGlow') }}</option>
-                    <option value="none">{{ $t('settings.sections.hoverNone') }}</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
-              <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.sections.footerSettings') }}</h4>
-              <div class="space-y-2">
-                <div class="flex items-center justify-between">
-                  <label class="text-sm font-medium text-gray-700">{{ $t('settings.sections.showVisitorStats') }}</label>
-                  <label class="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      v-model="store.appConfig.showFooterStats"
-                      class="sr-only peer"
-                    />
-                    <div
-                      class="w-11 h-6 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-blue-600"
-                    ></div>
-                  </label>
-                </div>
-                <div class="grid grid-cols-2 gap-4">
-                  <div>
-                    <label class="text-sm font-medium text-gray-700 mb-1 block"
-                      >{{ $t('settings.sections.footerHeight') }}</label
-                    >
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.sections.footerHeightDesc') }}</div>
-                    <input
-                      type="number"
-                      v-model="store.appConfig.footerHeight"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm"
-                      placeholder="0"
-                    />
-                  </div>
-                  <div>
-                    <label class="text-sm font-medium text-gray-700 mb-1 block"
-                      >{{ $t('settings.sections.footerContentWidth') }}</label
-                    >
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.sections.footerContentWidthDesc') }}</div>
-                    <input
-                      type="number"
-                      v-model="store.appConfig.footerWidth"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm"
-                      placeholder="1280"
-                    />
-                  </div>
-                </div>
-                <div class="grid grid-cols-2 gap-4">
-                  <div>
-                    <label class="text-sm font-medium text-gray-700 mb-1 block"
-                      >{{ $t('settings.sections.footerMarginBottom') }}</label
-                    >
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.sections.footerMarginBottomDesc') }}</div>
-                    <input
-                      type="number"
-                      v-model="store.appConfig.footerMarginBottom"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm"
-                      placeholder="0"
-                    />
-                  </div>
-                  <div>
-                    <label class="text-sm font-medium text-gray-700 mb-1 block"
-                      >{{ $t('settings.sections.footerFontSize') }}</label
-                    >
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.sections.footerFontSizeDesc') }}</div>
-                    <input
-                      type="number"
-                      v-model="store.appConfig.footerFontSize"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm"
-                      placeholder="12"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label class="text-sm font-medium text-gray-700 mb-1 block"
-                    >{{ $t('settings.sections.customFooterHtml') }}</label
-                  >
-                  <textarea
-                    v-model="store.appConfig.footerHtml"
-                    rows="3"
-                    :placeholder="$t('settings.sections.customFooterHtmlPlaceholder')"
-                    class="w-full px-3 py-2 border border-gray-200 rounded-xl focus:border-gray-900 outline-none text-sm font-mono"
-                  ></textarea>
-                </div>
-              </div>
+        <div v-show="section === 'helper'" class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6 space-y-3">
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.browserHelperComms') }}</h4>
+              <p class="text-xs text-gray-500 mt-1">
+                {{ $t('settings.extraSections.browserHelperDesc') }}
+              </p>
             </div>
           </div>
 
-          <div v-if="activeTab === 'docker'" class="space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2 mb-4 mr-8">
-              <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                Docker 管理
-              </h4>
-              <div
-                v-if="dockerWidget || isDockerSystemEnabled"
-                class="flex items-center gap-2 text-xs mr-[10px]"
+          <template v-if="browserHelperHandshakeLink">
+            <a
+              :href="browserHelperHandshakeLink"
+              :data-flatnas-helper-link="browserHelperHandshakeLink"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="block w-full px-3 py-2 rounded-lg border border-gray-200 bg-white text-[11px] text-blue-600 break-all hover:border-blue-300 transition-colors"
+            >
+              {{ browserHelperHandshakeLink }}
+            </a>
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                @click="copyBrowserHelperHandshakeLink"
+                class="px-3 py-1.5 bg-gray-900 hover:bg-black text-white text-xs rounded-lg transition-colors"
               >
-                <button
-                  @click="showDockerManageModal = true"
-                  class="px-3 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors font-semibold shadow-sm"
-                >
-                  打开管理控制台
-                </button>
-                <button
-                  @click="exportDockerLogs"
-                  :disabled="isExportingDockerLogs || !isDockerSystemEnabled"
-                  class="text-gray-900 px-3 py-1.5 rounded-lg transition-colors font-bold disabled:opacity-60 glass-chip selectable-outline"
-                >
-                  {{ isExportingDockerLogs ? "导出中" : "导出日志" }}
-                </button>
-                <button
-                  @click="checkDockerConnection"
-                  :disabled="!isDockerSystemEnabled || isUpdatingDockerSystem"
-                  class="text-gray-900 px-3 py-1.5 rounded-lg transition-colors font-bold disabled:opacity-50 glass-chip selectable-outline"
-                >
-                  测试连接
-                </button>
-              </div>
+                复制握手链接
+              </button>
+              <button
+                @click="openBrowserHelperHandshakeLink"
+                class="px-3 py-1.5 bg-white border border-gray-200 hover:border-gray-300 text-gray-700 text-xs rounded-lg transition-colors"
+              >
+                打开握手页
+              </button>
+              <a
+                href="https://qdnas.icu/c/8/g/14"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg transition-colors inline-block"
+              >
+                下载浏览器助手
+              </a>
             </div>
+            <p class="text-[11px] text-gray-500">
+              {{ $t('settings.extraSections.helperNotDetected') }}
+            </p>
+          </template>
+          <p v-else class="text-[11px] text-amber-600">
+            {{ $t('settings.extraSections.noLoginToken') }}
+          </p>
+        </div>
 
-            <!-- 宽屏完整管理台入口 + Docker Host 快速调优卡片 -->
-            <div class="rounded-2xl border border-gray-200/80 bg-gray-50/80 p-4 space-y-3 mb-5">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div class="space-y-1">
-                  <div class="flex items-center gap-2">
-                    <span class="text-sm font-bold text-gray-900">Docker 容器管理中心</span>
-                    <span
-                      class="px-2 py-0.5 rounded-full text-[11px] font-medium"
-                      :class="
-                        dockerWidget?.data?.useMock
-                          ? 'bg-indigo-100 text-indigo-700'
-                          : isDockerSystemEnabled
-                            ? 'bg-emerald-100 text-emerald-700'
-                            : 'bg-gray-200 text-gray-600'
-                      "
-                    >
-                      {{
-                        dockerWidget?.data?.useMock
-                          ? "模拟数据模式"
-                          : isDockerSystemEnabled
-                            ? "Docker 服务已启用"
-                            : "Docker 服务已关闭"
-                      }}
-                    </span>
-                    <span class="px-2 py-0.5 rounded-full text-[11px] bg-blue-100 text-blue-700 font-medium">
-                      已绑定 {{ boundDockerCardsCount }} 张卡片
-                    </span>
-                  </div>
-                  <p class="text-xs text-gray-500">
-                    在宽屏弹窗中全面管理容器启停/升级重建、日志检索、详情检查、镜像清理、网络及桌面容器卡片绑定。
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  @click="showDockerManageModal = true"
-                  class="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shadow-sm transition-colors shrink-0"
-                >
-                  🐳 打开 Docker 管理台 ↗
-                </button>
-              </div>
 
-              <div class="pt-3 border-t border-gray-200/70 flex flex-wrap items-center gap-2">
-                <span class="text-xs font-medium text-gray-700 shrink-0">Docker Host:</span>
-                <input
-                  v-model="dockerHostDraft"
-                  type="text"
-                  placeholder="留空自动探测 (如 unix:///var/run/docker.sock 或 npipe:////./pipe/docker_engine)"
-                  class="flex-1 min-w-[200px] px-2.5 py-1.5 text-xs font-mono bg-white border border-gray-200 rounded-lg focus:border-blue-500 outline-none"
-                  @keydown.enter="saveDockerHostConfig()"
-                />
-                <div class="flex items-center gap-1 flex-wrap">
-                  <button
-                    type="button"
-                    @click="saveDockerHostConfig('')"
-                    :disabled="isSavingDockerHost || !hasAdminAccess"
-                    class="px-2 py-1 text-[11px] rounded bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 disabled:opacity-50"
-                  >
-                    自动
-                  </button>
-                  <button
-                    type="button"
-                    @click="saveDockerHostConfig('unix:///var/run/docker.sock')"
-                    :disabled="isSavingDockerHost || !hasAdminAccess"
-                    class="px-2 py-1 text-[11px] rounded bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 disabled:opacity-50"
-                  >
-                    Linux Sock
-                  </button>
-                  <button
-                    type="button"
-                    @click="saveDockerHostConfig('npipe:////./pipe/docker_engine')"
-                    :disabled="isSavingDockerHost || !hasAdminAccess"
-                    class="px-2 py-1 text-[11px] rounded bg-white border border-gray-200 hover:bg-gray-100 text-gray-600 disabled:opacity-50"
-                  >
-                    Win Pipe
-                  </button>
-                  <button
-                    type="button"
-                    @click="saveDockerHostConfig()"
-                    :disabled="isSavingDockerHost || !hasAdminAccess"
-                    class="px-2.5 py-1 text-xs font-medium rounded-lg bg-gray-900 text-white hover:bg-black disabled:opacity-50"
-                  >
-                    {{ isSavingDockerHost ? "保存中..." : "保存并测试" }}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div class="space-y-3 mb-6 pb-6 border-b border-gray-100">
-              <div class="flex items-center justify-between">
-                <div>
-                  <div class="text-sm font-bold text-gray-900">{{ $t('settings.sections.dockerService') }}</div>
-                  <p class="mt-1 text-xs text-gray-500">
-                    {{ $t('settings.sections.dockerServiceDesc', { windowsSocket: 'npipe:////./pipe/docker_engine', linuxSocket: 'unix:///var/run/docker.sock' }) }}
-                  </p>
-                </div>
-                <label class="relative inline-flex items-center cursor-pointer shrink-0">
-                  <input
-                    type="checkbox"
-                    :checked="isDockerSystemEnabled"
-                    :disabled="isUpdatingDockerSystem || !hasAdminAccess"
-                    :aria-label="$t('settings.extraSections.dockerServiceAriaLabel')"
-                    @change="(e) => toggleDockerSystemEnabled((e.target as HTMLInputElement).checked)"
-                    class="sr-only peer"
-                  />
-                  <div
-                    class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white peer-disabled:opacity-50 after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500 shrink-0"
-                  ></div>
-                  <span class="text-sm text-gray-700 ml-3 whitespace-nowrap">
-                    {{ isUpdatingDockerSystem ? $t('settings.sections.switching') : isDockerSystemEnabled ? $t('settings.sections.enabled') : $t('settings.sections.disabled') }}
-                  </span>
-                </label>
-              </div>
-
-              <div
-                class="rounded-xl border px-3 py-2 text-xs"
-                :class="
-                  isDockerSystemEnabled
-                    ? 'border-emerald-200 bg-emerald-50/70 text-emerald-700'
-                    : 'border-amber-200 bg-amber-50/70 text-amber-700'
+        <!-- Music Widget Settings -->
+        <div v-show="section === 'music'" id="music-settings" class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
+          <div class="flex items-center justify-between mb-4">
+            <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.musicSettings') }}</h4>
+            <label class="relative inline-flex items-center cursor-pointer">
+              <input
+                type="checkbox"
+                :checked="!!musicWidget"
+                @change="
+                  (e) => {
+                    if ((e.target as HTMLInputElement).checked) addMusicWidget();
+                    else if (musicWidget) {
+                      removeWidget(musicWidget.id);
+                    }
+                  }
                 "
-              >
-                <p>
-                  {{
-                    isDockerSystemEnabled
-                      ? $t('settings.sections.dockerEnabledDesc')
-                      : $t('settings.sections.dockerDisabledDesc')
-                  }}
-                </p>
-                <p class="mt-1 text-[11px] opacity-80">
-                  “Docker 服务”是系统级总开关，“显示 Docker 组件”只影响首页卡片显示，“模拟数据”只影响组件展示数据来源。
-                </p>
-                <p v-if="!hasAdminAccess" class="mt-1 text-[11px] opacity-80">
-                  {{ $t('settings.sections.dockerNote2') }}
-                </p>
-              </div>
-            </div>
-
-            <!-- Host Status Widget Section -->
-            <div class="space-y-3 mb-6 pb-6 border-b border-gray-100">
-              <div class="flex items-center justify-between">
-                <span class="text-sm font-bold text-gray-900">{{ $t('settings.sections.hostStatusWidget') }}</span>
-                <div class="flex items-center gap-4">
-                  <div
-                    v-if="systemStatusWidget && systemStatusWidget.enable"
-                    class="flex items-center gap-2 animate-fade-in"
-                  >
-                    <div class="flex items-center gap-2">
-                      <span class="text-xs text-gray-700 font-medium">{{ $t('settings.sections.publicAccessLabel') }}</span>
-                      <label class="relative inline-flex items-center cursor-pointer">
-                        <input
-                          type="checkbox"
-                          v-model="systemStatusWidget.isPublic"
-                          class="sr-only peer"
-                        />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-500"
-                        ></div>
-                      </label>
-                    </div>
-                    <div class="flex items-center gap-2">
-                      <span class="text-xs text-gray-700 font-medium">{{ $t('settings.sections.mobileDisplay') }}</span>
-                      <label class="relative inline-flex items-center cursor-pointer">
-                        <input
-                          type="checkbox"
-                          :checked="!systemStatusWidget.hideOnMobile"
-                          @change="onMobileSystemStatusDisplayChange"
-                          class="sr-only peer"
-                        />
-                        <div
-                          class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-orange-500"
-                        ></div>
-                      </label>
-                    </div>
-                  </div>
-                  <label class="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      :checked="systemStatusWidget?.enable"
-                      :aria-label="$t('settings.sections.enabled')"
-                      @change="
-                        (e) => {
-                          if ((e.target as HTMLInputElement).checked) enableSystemStatusWidget();
-                          else if (systemStatusWidget) {
-                            systemStatusWidget.enable = false;
-                            store.markDirty();
-                          }
-                        }
-                      "
-                      class="sr-only peer"
-                    />
-                    <div
-                      class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-green-500"
-                    ></div>
-                    <span class="text-sm text-gray-700 ml-3">{{ $t('settings.sections.enabled') }}</span>
-                  </label>
-                </div>
-              </div>
-
+                class="sr-only peer"
+              />
               <div
-                v-if="systemStatusWidget && systemStatusWidget.enable"
-                class="animate-fade-in space-y-3"
-              >
-                <div class="flex flex-wrap items-center gap-4 border-t border-gray-100 pt-3">
-                  <div class="flex items-center gap-2">
-                    <span class="text-xs text-gray-500">{{ $t('settings.sections.useMockData') }}</span>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                      <input
-                        type="checkbox"
-                        :checked="!!systemStatusWidget.data?.useMock"
-                        @change="
-                          (e) => toggleSystemStatusMock((e.target as HTMLInputElement).checked)
-                        "
-                        class="sr-only peer"
-                      />
-                      <div
-                        class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
-                      ></div>
-                    </label>
-                  </div>
-                </div>
-                <div class="h-40 w-full max-w-sm">
-                  <SystemStatusWidget :widget="systemStatusWidget" />
-                </div>
-              </div>
-            </div>
-
-            <!-- Docker 策略与参数（组件添加/移除统一在桌面编辑模式的「添加卡片与组件」操作） -->
-            <div class="space-y-3">
-              <div class="flex items-center justify-between">
-                <span class="text-sm font-bold text-gray-900">策略与连接参数</span>
-                <span class="text-[11px] text-gray-400">
-                  桌面组件请在编辑模式「添加卡片与组件」中添加或删除
-                </span>
-              </div>
-
-              <div class="flex flex-wrap items-center gap-4 border-t border-gray-100 pt-3">
-                <!-- 模拟数据 -->
-                <div class="flex items-center gap-2">
-                  <span class="text-xs text-gray-500">{{ $t('settings.sections.mockData') }}</span>
-                  <label class="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      :checked="!!dockerWidget?.data?.useMock"
-                      @change="(e) => toggleDockerMock((e.target as HTMLInputElement).checked)"
-                      class="sr-only peer"
-                    />
-                    <div
-                      class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
-                    ></div>
-                  </label>
-                </div>
-
-                <!-- 自动升级 -->
-                <div class="flex items-center gap-2">
-                  <span class="text-xs text-gray-500">{{ $t('settings.sections.autoUpdate') }}</span>
-                  <label class="relative inline-flex items-center cursor-pointer">
-                    <input
-                      type="checkbox"
-                      :checked="!!dockerWidget?.data?.autoUpdate"
-                      @change="
-                        (e) => {
-                          const w = ensureDockerConfigRecord();
-                          w.data!.autoUpdate = (e.target as HTMLInputElement).checked;
-                          store.markDirty();
-                        }
-                      "
-                      class="sr-only peer"
-                    />
-                    <div
-                      class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
-                    ></div>
-                  </label>
-                </div>
-
-                <!-- 升级配置 -->
-                <div class="flex items-center gap-2">
-                  <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.keepVersions') }}</span>
-                  <input
-                    type="number"
-                    min="1"
-                    max="20"
-                    :disabled="!dockerWidget?.data?.autoUpdate"
-                    :value="dockerWidget?.data?.autoUpdateKeepImages ?? 2"
-                    @change="
-                      (e) => {
-                        const w = ensureDockerConfigRecord();
-                        w.data!.autoUpdateKeepImages = Math.max(
-                          1,
-                          Math.min(20, Number((e.target as HTMLInputElement).value || 2)),
-                        );
-                        store.markDirty();
-                      }
-                    "
-                    class="w-16 px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none disabled:bg-gray-50 disabled:text-gray-400"
-                  />
-                  <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.unitCount') }}</span>
-                </div>
-
-                <div class="flex items-center gap-2">
-                  <span class="text-[10px] text-gray-500">{{ $t('settings.extraSections.diskThreshold') }}</span>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.5"
-                    :disabled="!dockerWidget?.data?.autoUpdate"
-                    :value="dockerWidget?.data?.autoUpdateMinFreeGB ?? 5"
-                    @change="
-                      (e) => {
-                        const w = ensureDockerConfigRecord();
-                        w.data!.autoUpdateMinFreeGB = Math.max(
-                          0,
-                          Number((e.target as HTMLInputElement).value || 5),
-                        );
-                        store.markDirty();
-                      }
-                    "
-                    class="w-20 px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none disabled:bg-gray-50 disabled:text-gray-400"
-                  />
-                  <span class="text-[10px] text-gray-500">GB</span>
-                </div>
-
-                <!-- 内网主机 -->
-                <div class="flex items-center gap-2">
-                  <span class="text-xs text-gray-700 font-medium">{{ $t('settings.extraSections.intranetHost') }}</span>
-                  <input
-                    :value="dockerWidget?.data?.lanHost"
-                    @change="
-                      (e) => {
-                        const w = ensureDockerConfigRecord();
-                        w.data!.lanHost = (e.target as HTMLInputElement).value;
-                        store.markDirty();
-                      }
-                    "
-                    type="text"
-                    :placeholder="$t('settings.extraSections.placeholderIntranetHost')"
-                    class="px-2 py-1 border border-gray-200 rounded text-xs focus:border-gray-900 outline-none"
-                  />
-                </div>
-              </div>
-            </div>
+                class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
+              ></div>
+            </label>
           </div>
 
-          <div v-if="activeTab === 'network'" class="p-4 space-y-4">
-            <div class="flex items-center gap-3 mb-4">
-              <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                {{ $t('settings.extraSections.networkDetectionSettings') }}
-              </h4>
+          <div v-if="musicWidget && musicWidget.data" class="space-y-3 animate-fade-in">
+            <div>
+              <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.extraSections.apiAddress') }}</label>
+              <input
+                v-model="musicWidget.data.apiUrl"
+                @change="store.markDirty()"
+                class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                :placeholder="$t('settings.extraSections.placeholderMusicApiUrl')"
+              />
             </div>
 
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 space-y-3">
-              <div class="flex items-start gap-2">
-                <span
-                  class="text-xs text-gray-500 font-medium border border-gray-200 rounded px-1.5 py-0.5 mt-0.5"
-                  >注</span
-                >
-                <p class="text-xs text-gray-600 leading-relaxed">
-                  {{ $t('settings.extraSections.domainWhitelistHint') }}
-                </p>
-              </div>
-
-              <div class="space-y-2">
-                <label class="block text-sm font-medium text-gray-700">{{ $t('settings.extraSections.domainWhitelist') }}</label>
-                <textarea
-                  v-model="store.appConfig.internalDomains"
-                  @change="store.markDirty()"
-                  rows="5"
-                  class="w-full px-3 py-2 border border-gray-200 rounded-lg text-xs focus:border-gray-900 outline-none font-mono"
-                  :placeholder="$t('settings.extraSections.placeholderDomainWhitelist')"
-                ></textarea>
-              </div>
-            </div>
-
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4">
-              <h5 class="text-sm font-medium text-gray-700 mb-3">{{ $t('settings.extraSections.whitelistLatencyMode') }}</h5>
-              <div class="flex items-center gap-3 mb-3">
-                <button
-                  type="button"
-                  @click="toggleWhitelistLatency"
-                  class="px-3 py-1.5 rounded-lg text-xs font-bold transition-colors border whitespace-nowrap"
-                  :class="
-                    whitelistLatencyEnabled
-                      ? 'bg-blue-50 text-blue-600 border-blue-200 hover:bg-blue-100'
-                      : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'
-                  "
-                >
-                  {{ whitelistLatencyEnabled ? $t('settings.extraSections.whitelistLatencyEnabled') : $t('settings.extraSections.enableWhitelistLatency') }}
-                </button>
-                <span class="text-[11px] text-gray-500">
-                  {{ whitelistLatencyEnabled ? $t('settings.extraSections.whitelistLatencyDesc') : $t('settings.extraSections.whitelistLatencyDisabledDesc') }}
-                </span>
-              </div>
-              <div v-if="whitelistLatencyEnabled" class="flex items-center gap-2">
-                <input
-                  :value="latencyThresholdDraft"
-                  inputmode="numeric"
-                  @input="onLatencyThresholdInput"
-                  @blur="onLatencyThresholdBlur"
-                  @keydown.enter.prevent="applyLatencyThreshold"
-                  placeholder="20–30000"
-                  class="w-32 px-3 py-2 border rounded-lg text-xs outline-none font-mono focus:border-gray-900"
-                  :class="
-                    latencyThresholdTouched && !latencyThresholdValidation.ok
-                      ? 'border-red-300'
-                      : 'border-gray-200'
-                  "
-                />
-                <span class="text-xs text-gray-500">ms</span>
-                <button
-                  type="button"
-                  @click="applyLatencyThreshold"
-                  :disabled="!latencyThresholdValidation.ok"
-                  class="px-3 py-2 rounded-lg text-xs font-bold transition-colors whitespace-nowrap"
-                  :class="
-                    latencyThresholdValidation.ok
-                      ? 'bg-blue-600 text-white hover:bg-blue-500'
-                      : 'bg-gray-200 text-gray-500 cursor-not-allowed'
-                  "
-                >
-                  {{ $t('settings.extraSections.confirmApplyDefaults') }}
-                </button>
-                <button
-                  type="button"
-                  @click="resetLatencyThreshold"
-                  class="px-3 py-2 bg-white text-gray-600 border border-gray-200 rounded-lg text-xs font-bold hover:bg-gray-50 transition-colors whitespace-nowrap"
-                >
-                  {{ $t('settings.extraSections.resetToDefault') }}
-                </button>
-                <div class="text-[10px] text-gray-400">
-                  {{ $t('settings.extraSections.defaultLatency', { ms: DEFAULT_LATENCY_THRESHOLD_MS }) }}
-                </div>
-              </div>
-              <p
-                v-if="latencyThresholdTouched && !latencyThresholdValidation.ok"
-                class="mt-2 text-[11px] text-red-600"
-              >
-                {{ latencyThresholdValidation.error }}
-              </p>
-              <p v-else-if="latencyThresholdAppliedToast" class="mt-2 text-[11px] text-green-600">
-                {{ latencyThresholdAppliedToast }}
-              </p>
-              <p v-else class="mt-2 text-[11px] text-gray-500">
-                {{ $t('settings.extraSections.latencyThresholdDesc', { ms: DEFAULT_LATENCY_THRESHOLD_MS }) }}
-              </p>
-            </div>
-          </div>
-
-          <div v-if="activeTab === 'port-scan'" class="p-4 space-y-4">
-            <PortScanSettings />
-          </div>
-
-          <div v-if="activeTab === 'lucky-stun'" class="p-4 space-y-4">
-            <div class="flex items-center gap-2 mb-4">
-              <h4 class="text-base font-bold text-gray-900 border-l-4 border-gray-900 pl-3">
-                {{ $t('settings.tabs.luckyStun') }}
-              </h4>
-            </div>
-
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6 space-y-3">
-              <div class="flex items-center justify-between gap-3">
-                <div>
-                  <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.browserHelperComms') }}</h4>
-                  <p class="text-xs text-gray-500 mt-1">
-                    {{ $t('settings.extraSections.browserHelperDesc') }}
-                  </p>
-                </div>
-              </div>
-
-              <template v-if="browserHelperHandshakeLink">
-                <a
-                  :href="browserHelperHandshakeLink"
-                  :data-flatnas-helper-link="browserHelperHandshakeLink"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="block w-full px-3 py-2 rounded-lg border border-gray-200 bg-white text-[11px] text-blue-600 break-all hover:border-blue-300 transition-colors"
-                >
-                  {{ browserHelperHandshakeLink }}
-                </a>
-                <div class="flex flex-wrap items-center gap-2">
-                  <button
-                    @click="copyBrowserHelperHandshakeLink"
-                    class="px-3 py-1.5 bg-gray-900 hover:bg-black text-white text-xs rounded-lg transition-colors"
-                  >
-                    复制握手链接
-                  </button>
-                  <button
-                    @click="openBrowserHelperHandshakeLink"
-                    class="px-3 py-1.5 bg-white border border-gray-200 hover:border-gray-300 text-gray-700 text-xs rounded-lg transition-colors"
-                  >
-                    打开握手页
-                  </button>
-                  <a
-                    href="https://qdnas.icu/c/8/g/14"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg transition-colors inline-block"
-                  >
-                    下载浏览器助手
-                  </a>
-                </div>
-                <p class="text-[11px] text-gray-500">
-                  {{ $t('settings.extraSections.helperNotDetected') }}
-                </p>
-              </template>
-              <p v-else class="text-[11px] text-amber-600">
-                {{ $t('settings.extraSections.noLoginToken') }}
-              </p>
-            </div>
-
-
-            <!-- Music Widget Settings -->
-            <div id="music-settings" class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
-              <div class="flex items-center justify-between mb-4">
-                <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.musicSettings') }}</h4>
-                <label class="relative inline-flex items-center cursor-pointer">
-                  <input
-                    type="checkbox"
-                    :checked="!!musicWidget"
-                    @change="
-                      (e) => {
-                        if ((e.target as HTMLInputElement).checked) addMusicWidget();
-                        else if (musicWidget) {
-                          removeWidget(musicWidget.id);
-                        }
-                      }
-                    "
-                    class="sr-only peer"
-                  />
-                  <div
-                    class="w-9 h-5 bg-gray-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-blue-600"
-                  ></div>
-                </label>
-              </div>
-
-              <div v-if="musicWidget && musicWidget.data" class="space-y-3 animate-fade-in">
-                <div>
-                  <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.extraSections.apiAddress') }}</label>
-                  <input
-                    v-model="musicWidget.data.apiUrl"
-                    @change="store.markDirty()"
-                    class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                    :placeholder="$t('settings.extraSections.placeholderMusicApiUrl')"
-                  />
-                </div>
-
-                <div class="grid grid-cols-2 gap-3">
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.sections.username') }}</label>
-                    <input
-                      v-model="musicWidget.data.username"
-                      @change="store.markDirty()"
-                      type="text"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                      :placeholder="$t('settings.extraSections.placeholderUsername')"
-                      autocomplete="off"
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.sections.password') }}</label>
-                    <input
-                      v-model="musicWidget.data.password"
-                      @change="store.markDirty()"
-                      type="password"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                      :placeholder="$t('settings.extraSections.placeholderPassword')"
-                      autocomplete="new-password"
-                    />
-                  </div>
-                </div>
-
-                <div class="flex items-center gap-2 mt-2">
-                  <button
-                    @click="testMusicAuth"
-                    class="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 text-white text-xs rounded transition-colors flex items-center gap-1"
-                    :disabled="isTestingMusicAuth"
-                  >
-                    <span v-if="isTestingMusicAuth" class="animate-spin text-xs">●</span>
-                    {{ isTestingMusicAuth ? $t('settings.extraSections.loggingIn') : $t('settings.extraSections.loginAndTest') }}
-                  </button>
-                  <span
-                    v-if="testMusicAuthResult"
-                    class="text-xs"
-                    :class="testMusicAuthResult.success ? 'text-gray-600' : 'text-gray-500'"
-                  >
-                    {{ testMusicAuthResult.message }}
-                  </span>
-                  <span class="text-[15px] text-gray-400"
-                    >{{ $t('settings.extraSections.musicSettingsTip') }}</span
-                  >
-                </div>
-
-                <div
-                  v-if="musicWidget.data.token"
-                  class="bg-white border border-gray-200 rounded-lg p-3"
-                >
-                  <div class="flex items-center gap-3">
-                    <img
-                      v-if="musicWidget.data.userProfile?.avatar"
-                      :src="getMusicAvatarUrl(musicWidget.data.userProfile.avatar)"
-                      class="w-10 h-10 rounded-full object-cover border border-gray-200 bg-white"
-                      alt="Avatar"
-                    />
-                    <div
-                      v-else
-                      class="w-10 h-10 rounded-full bg-gray-100 flex items-center justify-center text-gray-600 font-bold text-sm"
-                    >
-                      {{
-                        (
-                          musicWidget.data.userProfile?.displayName ||
-                          musicWidget.data.username ||
-                          "U"
-                        )
-                          .charAt(0)
-                          .toUpperCase()
-                      }}
-                    </div>
-
-                    <div class="flex-1 min-w-0">
-                      <div class="flex items-center gap-2">
-                        <span class="text-sm font-bold text-gray-900 truncate">
-                          {{
-                            musicWidget.data.userProfile?.displayName || musicWidget.data.username
-                          }}
-                        </span>
-                        <button
-                          @click="openRenameModal"
-                          class="text-xs text-gray-500 hover:text-gray-900 shrink-0"
-                          :disabled="isUpdatingProfile"
-                        >
-                          {{ $t('settings.extraSections.editProfile') }}
-                        </button>
-                      </div>
-                      <div class="text-[10px] text-gray-500 truncate">
-                        {{
-                          musicWidget.data.userProfile?.id
-                            ? `ID: ${musicWidget.data.userProfile.id}`
-                            : $t('settings.extraSections.notFetchedProfile')
-                        }}
-                      </div>
-                    </div>
-
-                    <button
-                      @click="
-                        () => {
-                          if (musicWidget && musicWidget.data) {
-                            musicWidget.data.token = '';
-                            musicWidget.data.userProfile = null;
-                            store.markDirty();
-                            testMusicAuthResult = null;
-                          }
-                        }
-                      "
-                      class="px-3 py-1.5 bg-gray-100 border border-gray-200 text-gray-600 rounded-lg text-xs font-bold hover:bg-gray-200 transition-colors"
-                    >
-                      {{ $t('settings.extraSections.logoutMusic') }}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label class="block text-xs font-bold text-gray-600 mb-2">{{ $t('settings.extraSections.componentSize') }}</label>
-                  <div class="flex items-center gap-4">
-                    <div class="flex gap-3">
-                      <label class="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="music-size"
-                          :checked="selectedMusicSize.cols === 1 && selectedMusicSize.rows === 1"
-                          @change="selectedMusicSize = { cols: 1, rows: 1 }"
-                          class="text-gray-900 accent-blue-400"
-                        />
-                        <span class="text-sm">{{ $t('settings.extraSections.mini') }}</span>
-                      </label>
-                      <label class="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="radio"
-                          name="music-size"
-                          :checked="selectedMusicSize.cols === 2 && selectedMusicSize.rows === 3"
-                          @change="selectedMusicSize = { cols: 2, rows: 3 }"
-                          class="text-gray-900 accent-blue-400"
-                        />
-                        <span class="text-sm">{{ $t('settings.extraSections.standard') }}</span>
-                      </label>
-                    </div>
-                    <button
-                      v-if="
-                        musicWidget.colSpan !== selectedMusicSize.cols ||
-                        musicWidget.rowSpan !== selectedMusicSize.rows
-                      "
-                      @click="setMusicSize(selectedMusicSize.cols, selectedMusicSize.rows)"
-                      class="px-3 py-1 bg-gray-900 text-white text-xs rounded hover:bg-gray-800 transition-colors animate-fade-in"
-                    >
-                      确定
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Custom CSS Section -->
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
-              <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.extraSections.customCss') }}</h4>
+            <div class="grid grid-cols-2 gap-3">
               <div>
-                <ScriptManager
-                  v-if="store.appConfig.customCssList"
-                  v-model="store.appConfig.customCssList"
-                  type="css"
-                  placeholder="/* 输入自定义 CSS 代码 */
+                <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.sections.username') }}</label>
+                <input
+                  v-model="musicWidget.data.username"
+                  @change="store.markDirty()"
+                  type="text"
+                  class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                  :placeholder="$t('settings.extraSections.placeholderUsername')"
+                  autocomplete="off"
+                />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.sections.password') }}</label>
+                <input
+                  v-model="musicWidget.data.password"
+                  @change="store.markDirty()"
+                  type="password"
+                  class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                  :placeholder="$t('settings.extraSections.placeholderPassword')"
+                  autocomplete="new-password"
+                />
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 mt-2">
+              <button
+                @click="testMusicAuth"
+                class="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 text-white text-xs rounded transition-colors flex items-center gap-1"
+                :disabled="isTestingMusicAuth"
+              >
+                <span v-if="isTestingMusicAuth" class="animate-spin text-xs">●</span>
+                {{ isTestingMusicAuth ? $t('settings.extraSections.loggingIn') : $t('settings.extraSections.loginAndTest') }}
+              </button>
+              <span
+                v-if="testMusicAuthResult"
+                class="text-xs"
+                :class="testMusicAuthResult.success ? 'text-gray-600' : 'text-gray-500'"
+              >
+                {{ testMusicAuthResult.message }}
+              </span>
+              <span class="text-[15px] text-gray-400"
+                >{{ $t('settings.extraSections.musicSettingsTip') }}</span
+              >
+            </div>
+
+            <div
+              v-if="musicWidget.data.token"
+              class="bg-white border border-gray-200 rounded-lg p-3"
+            >
+              <div class="flex items-center gap-3">
+                <img
+                  v-if="musicWidget.data.userProfile?.avatar"
+                  :src="getMusicAvatarUrl(musicWidget.data.userProfile.avatar)"
+                  class="w-10 h-10 rounded-full object-cover border border-gray-200 bg-white"
+                  alt="Avatar"
+                />
+                <div
+                  v-else
+                  class="w-10 h-10 rounded-full bg-gray-100 flex items-center justify-center text-gray-600 font-bold text-sm"
+                >
+                  {{
+                    (
+                      musicWidget.data.userProfile?.displayName ||
+                      musicWidget.data.username ||
+                      "U"
+                    )
+                      .charAt(0)
+                      .toUpperCase()
+                  }}
+                </div>
+
+                <div class="flex-1 min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-sm font-bold text-gray-900 truncate">
+                      {{
+                        musicWidget.data.userProfile?.displayName || musicWidget.data.username
+                      }}
+                    </span>
+                    <button
+                      @click="openRenameModal"
+                      class="text-xs text-gray-500 hover:text-gray-900 shrink-0"
+                      :disabled="isUpdatingProfile"
+                    >
+                      {{ $t('settings.extraSections.editProfile') }}
+                    </button>
+                  </div>
+                  <div class="text-[10px] text-gray-500 truncate">
+                    {{
+                      musicWidget.data.userProfile?.id
+                        ? `ID: ${musicWidget.data.userProfile.id}`
+                        : $t('settings.extraSections.notFetchedProfile')
+                    }}
+                  </div>
+                </div>
+
+                <button
+                  @click="
+                    () => {
+                      if (musicWidget && musicWidget.data) {
+                        musicWidget.data.token = '';
+                        musicWidget.data.userProfile = null;
+                        store.markDirty();
+                        testMusicAuthResult = null;
+                      }
+                    }
+                  "
+                  class="px-3 py-1.5 bg-gray-100 border border-gray-200 text-gray-600 rounded-lg text-xs font-bold hover:bg-gray-200 transition-colors"
+                >
+                  {{ $t('settings.extraSections.logoutMusic') }}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-bold text-gray-600 mb-2">{{ $t('settings.extraSections.componentSize') }}</label>
+              <div class="flex items-center gap-4">
+                <div class="flex gap-3">
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="music-size"
+                      :checked="selectedMusicSize.cols === 1 && selectedMusicSize.rows === 1"
+                      @change="selectedMusicSize = { cols: 1, rows: 1 }"
+                      class="text-gray-900 accent-blue-400"
+                    />
+                    <span class="text-sm">{{ $t('settings.extraSections.mini') }}</span>
+                  </label>
+                  <label class="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="radio"
+                      name="music-size"
+                      :checked="selectedMusicSize.cols === 2 && selectedMusicSize.rows === 3"
+                      @change="selectedMusicSize = { cols: 2, rows: 3 }"
+                      class="text-gray-900 accent-blue-400"
+                    />
+                    <span class="text-sm">{{ $t('settings.extraSections.standard') }}</span>
+                  </label>
+                </div>
+                <button
+                  v-if="
+                    musicWidget.colSpan !== selectedMusicSize.cols ||
+                    musicWidget.rowSpan !== selectedMusicSize.rows
+                  "
+                  @click="setMusicSize(selectedMusicSize.cols, selectedMusicSize.rows)"
+                  class="px-3 py-1 bg-gray-900 text-white text-xs rounded hover:bg-gray-800 transition-colors animate-fade-in"
+                >
+                  确定
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Custom CSS Section -->
+        <div v-show="section === 'scripts'" class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
+          <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.extraSections.customCss') }}</h4>
+          <div>
+            <ScriptManager
+              v-if="store.appConfig.customCssList"
+              v-model="store.appConfig.customCssList"
+              type="css"
+              placeholder="/* 输入自定义 CSS 代码 */
 .card-item {
   border-radius: 20px;
 }"
-                  @change="store.updateCustomScripts()"
-                />
-                <div class="text-xs text-gray-500 mt-2">
-                  {{ $t('settings.extraSections.customCssTip') }}
-                </div>
-                <div class="mt-3 rounded-xl border border-gray-100 bg-white/70">
-                  <div class="px-3 py-2 text-xs font-bold text-gray-700">{{ $t('settings.extraSections.styleVariableTable') }}</div>
-                  <div
-                    class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)] gap-y-2 gap-x-3 px-3 pb-3 text-xs"
-                  >
-                    <div class="text-[10px] font-semibold text-gray-400">{{ $t('settings.extraSections.styleVarName') }}</div>
-                    <div class="text-[10px] font-semibold text-gray-400">{{ $t('settings.extraSections.styleVarDesc') }}</div>
-                    <div class="text-[10px] font-semibold text-gray-400">{{ $t('settings.extraSections.styleVarValue') }}</div>
-                    <template v-for="row in styleVariableRows" :key="row.name">
-                      <div class="font-mono text-[11px] text-gray-700">{{ row.name }}</div>
-                      <div class="text-gray-500">{{ row.desc }}</div>
-                      <div class="font-mono text-[11px] text-gray-600">{{ row.value }}</div>
-                    </template>
-                  </div>
-                  <div
-                    class="flex items-center justify-between px-3 py-2 border-t border-gray-100 text-[10px] text-gray-500"
-                  >
-                    <span>{{ $t('settings.extraSections.styleVarContrast') }}{{ styleVariableStatus.contrast }}</span>
-                    <span>{{ $t('settings.extraSections.styleVarVisual') }}{{ styleVariableStatus.visual }}</span>
-                  </div>
-                </div>
+              @change="store.updateCustomScripts()"
+            />
+            <div class="text-xs text-gray-500 mt-2">
+              {{ $t('settings.extraSections.customCssTip') }}
+            </div>
+            <div class="mt-3 rounded-xl border border-gray-100 bg-white/70">
+              <div class="px-3 py-2 text-xs font-bold text-gray-700">{{ $t('settings.extraSections.styleVariableTable') }}</div>
+              <div
+                class="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)] gap-y-2 gap-x-3 px-3 pb-3 text-xs"
+              >
+                <div class="text-[10px] font-semibold text-gray-400">{{ $t('settings.extraSections.styleVarName') }}</div>
+                <div class="text-[10px] font-semibold text-gray-400">{{ $t('settings.extraSections.styleVarDesc') }}</div>
+                <div class="text-[10px] font-semibold text-gray-400">{{ $t('settings.extraSections.styleVarValue') }}</div>
+                <template v-for="row in styleVariableRows" :key="row.name">
+                  <div class="font-mono text-[11px] text-gray-700">{{ row.name }}</div>
+                  <div class="text-gray-500">{{ row.desc }}</div>
+                  <div class="font-mono text-[11px] text-gray-600">{{ row.value }}</div>
+                </template>
+              </div>
+              <div
+                class="flex items-center justify-between px-3 py-2 border-t border-gray-100 text-[10px] text-gray-500"
+              >
+                <span>{{ $t('settings.extraSections.styleVarContrast') }}{{ styleVariableStatus.contrast }}</span>
+                <span>{{ $t('settings.extraSections.styleVarVisual') }}{{ styleVariableStatus.visual }}</span>
               </div>
             </div>
+          </div>
+        </div>
 
-            <!-- Custom JS Section -->
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
-              <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.extraSections.customJs') }}</h4>
+        <!-- Custom JS Section -->
+        <div v-show="section === 'scripts'" class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
+          <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.extraSections.customJs') }}</h4>
 
-              <div
-                v-if="!store.appConfig.customJsDisclaimerAgreed"
-                class="p-4 bg-white rounded-lg border border-gray-200 shadow-sm"
+          <div
+            v-if="!store.appConfig.customJsDisclaimerAgreed"
+            class="p-4 bg-white rounded-lg border border-gray-200 shadow-sm"
+          >
+            <h5 class="font-bold text-gray-700 mb-2 flex items-center gap-2">{{ $t('settings.extraSections.jsDisclaimerTitle') }}</h5>
+            <div class="text-sm text-gray-600 mb-3 leading-relaxed">
+              {{ $t('settings.extraSections.jsDisclaimerDesc1') }}
+              <ul class="list-disc list-inside ml-2 mt-1 space-y-1 text-xs">
+                <li>{{ $t('settings.extraSections.jsDisclaimerXss') }}</li>
+                <li>{{ $t('settings.extraSections.jsDisclaimerCrash') }}</li>
+                <li>{{ $t('settings.extraSections.jsDisclaimerLeak') }}</li>
+              </ul>
+            </div>
+            <p class="text-sm text-gray-600 mb-4 font-bold">
+              {{ $t('settings.extraSections.jsDisclaimerDesc2') }}
+            </p>
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                v-model="store.appConfig.customJsDisclaimerAgreed"
+                class="w-4 h-4 text-gray-900 rounded border-gray-300 focus:ring-blue-400 accent-blue-400"
+              />
+              <span class="text-sm font-medium text-gray-700"
+                >{{ $t('settings.extraSections.jsDisclaimerAgree') }}</span
               >
-                <h5 class="font-bold text-gray-700 mb-2 flex items-center gap-2">{{ $t('settings.extraSections.jsDisclaimerTitle') }}</h5>
-                <div class="text-sm text-gray-600 mb-3 leading-relaxed">
-                  {{ $t('settings.extraSections.jsDisclaimerDesc1') }}
-                  <ul class="list-disc list-inside ml-2 mt-1 space-y-1 text-xs">
-                    <li>{{ $t('settings.extraSections.jsDisclaimerXss') }}</li>
-                    <li>{{ $t('settings.extraSections.jsDisclaimerCrash') }}</li>
-                    <li>{{ $t('settings.extraSections.jsDisclaimerLeak') }}</li>
-                  </ul>
-                </div>
-                <p class="text-sm text-gray-600 mb-4 font-bold">
-                  {{ $t('settings.extraSections.jsDisclaimerDesc2') }}
-                </p>
-                <label class="flex items-center gap-2 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    v-model="store.appConfig.customJsDisclaimerAgreed"
-                    class="w-4 h-4 text-gray-900 rounded border-gray-300 focus:ring-blue-400 accent-blue-400"
-                  />
-                  <span class="text-sm font-medium text-gray-700"
-                    >{{ $t('settings.extraSections.jsDisclaimerAgree') }}</span
-                  >
-                </label>
-              </div>
+            </label>
+          </div>
 
-              <div v-else>
-                <ScriptManager
-                  v-if="store.appConfig.customJsList"
-                  v-model="store.appConfig.customJsList"
-                  type="js"
-                  placeholder="// 输入自定义 JS 代码
+          <div v-else>
+            <ScriptManager
+              v-if="store.appConfig.customJsList"
+              v-model="store.appConfig.customJsList"
+              type="js"
+              placeholder="// 输入自定义 JS 代码
 console.log('Hello from Custom JS!');
 document.querySelector('.card-item').addEventListener('click', () => {
   alert('Clicked!');
 });"
-                  @change="store.updateCustomScripts()"
-                />
-                <div class="text-xs text-gray-500 mt-2 flex justify-between items-center">
-                  <span>{{ $t('settings.extraSections.customJsTip') }}</span>
-                  <button
-                    @click="store.appConfig.customJsDisclaimerAgreed = false"
-                    class="text-xs text-gray-500 hover:text-gray-600 underline"
-                  >
-                    撤销免责声明并禁用
-                  </button>
-                </div>
-              </div>
+              @change="store.updateCustomScripts()"
+            />
+            <div class="text-xs text-gray-500 mt-2 flex justify-between items-center">
+              <span>{{ $t('settings.extraSections.customJsTip') }}</span>
+              <button
+                @click="store.appConfig.customJsDisclaimerAgreed = false"
+                class="text-xs text-gray-500 hover:text-gray-600 underline"
+              >
+                撤销免责声明并禁用
+              </button>
             </div>
+          </div>
+        </div>
 
-            <!-- Weather Service Settings -->
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
-              <div class="flex items-center justify-between mb-4">
-                <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.weatherServiceSettings') }}</h4>
-              </div>
-              <div class="space-y-3">
-                <div>
-                  <label class="block text-xs font-bold text-gray-600 mb-2">{{ $t('settings.extraSections.weatherSourceSelect') }}</label>
-                  <div class="flex items-center gap-4 mb-3">
-                    <label class="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="radio"
-                        v-model="store.appConfig.weatherSource"
-                        value="uapi"
-                        class="text-gray-900 accent-blue-400"
-                      />
-                      <span class="text-sm">{{ $t('settings.extraSections.openMeteo') }}</span>
-                    </label>
-                    <label class="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="radio"
-                        v-model="store.appConfig.weatherSource"
-                        value="amap"
-                        class="text-gray-900 accent-blue-400"
-                      />
-                      <span class="text-sm">{{ $t('settings.extraSections.amapSource') }}</span>
-                    </label>
-                    <label class="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="radio"
-                        v-model="store.appConfig.weatherSource"
-                        value="qweather"
-                        class="text-gray-900 accent-blue-400"
-                      />
-                      <span class="text-sm">{{ $t('settings.extraSections.qweatherSource') }}</span>
-                    </label>
-                  </div>
-
-                  <!-- OpenMeteo Settings -->
-                  <div v-if="(!store.appConfig.weatherSource || store.appConfig.weatherSource === 'uapi')" class="animate-fade-in mt-2 mb-4 p-3 bg-blue-50 rounded-lg border border-blue-100">
-                    <p class="text-xs text-blue-700 mb-2">
-                      {{ $t('settings.extraSections.openMeteoDesc') }}
-                    </p>
-                    <div class="flex items-center gap-2">
-                      <button
-                        @click="testWeatherConnection('uapi')"
-                        class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded transition-colors flex items-center gap-1"
-                        :disabled="isTestingWeather"
-                      >
-                        <span v-if="isTestingWeather" class="animate-spin text-xs">●</span>
-                        {{ isTestingWeather ? $t('settings.extraSections.weatherTesting') : $t('settings.extraSections.weatherTestBtn') }}
-                      </button>
-                      <span
-                        v-if="testWeatherResult"
-                        class="text-xs"
-                        :class="testWeatherResult.success ? 'text-green-600' : 'text-red-500'"
-                      >
-                        {{ testWeatherResult.message }}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <div v-if="store.appConfig.weatherSource === 'amap'" class="animate-fade-in">
-                  <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.extraSections.amapApiKey') }}</label>
+        <!-- Weather Service Settings -->
+        <div v-show="section === 'weather'" class="bg-gray-50 border border-gray-100 rounded-xl p-4 mb-6">
+          <div class="flex items-center justify-between mb-4">
+            <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.weatherServiceSettings') }}</h4>
+          </div>
+          <div class="space-y-3">
+            <div>
+              <label class="block text-xs font-bold text-gray-600 mb-2">{{ $t('settings.extraSections.weatherSourceSelect') }}</label>
+              <div class="flex items-center gap-4 mb-3">
+                <label class="flex items-center gap-2 cursor-pointer">
                   <input
-                    v-model="store.appConfig.amapKey"
-                    class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                    :placeholder="$t('settings.extraSections.placeholderAmapKey')"
+                    type="radio"
+                    v-model="store.appConfig.weatherSource"
+                    value="uapi"
+                    class="text-gray-900 accent-blue-400"
                   />
-                  <div class="flex items-center justify-between mt-2">
-                    <p class="text-[10px] text-gray-500">
-                      {{ $t('settings.extraSections.applyForAmapKey') }}
-                    </p>
-                    <button
-                      @click="addAmapWeatherWidget"
-                      class="px-3 py-1 text-xs font-medium bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 transition-colors flex items-center gap-1"
-                    >
-                      <span>+</span> {{ $t('settings.extraSections.addWeatherComponentToDesktop') }}
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  v-if="store.appConfig.weatherSource === 'qweather'"
-                  class="animate-fade-in space-y-2"
-                >
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">Project ID</label>
-                    <input
-                      v-model="store.appConfig.qweatherProjectId"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                      placeholder="请输入 Project ID"
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">Key ID</label>
-                    <input
-                      v-model="store.appConfig.qweatherKeyId"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                      placeholder="请输入 Key ID"
-                    />
-                  </div>
-                  <div>
-                    <label class="block text-xs font-bold text-gray-600 mb-1">Private Key</label>
-                    <textarea
-                      v-model="store.appConfig.qweatherPrivateKey"
-                      class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none min-h-[80px]"
-                      placeholder="请输入 Private Key (需包含 -----BEGIN PRIVATE KEY----- 头尾)"
-                    ></textarea>
-                  </div>
-                  <p class="text-[10px] text-gray-500 mt-1">
-                    请前往
-                    <a
-                      href="https://console.qweather.com/"
-                      target="_blank"
-                      class="text-gray-600 underline hover:text-gray-900"
-                      >和风天气控制台</a
-                    >
-                    获取 JWT 凭证。
-                  </p>
-                  <div class="flex items-center gap-2 mt-2">
-                    <button
-                      @click="testWeatherConnection('qweather')"
-                      class="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 text-white text-xs rounded transition-colors flex items-center gap-1"
-                      :disabled="isTestingWeather"
-                    >
-                      <span v-if="isTestingWeather" class="animate-spin text-xs">●</span>
-                      {{ isTestingWeather ? "测试中..." : "测试连接" }}
-                    </button>
-                    <span
-                      v-if="testWeatherResult"
-                      class="text-xs"
-                      :class="testWeatherResult.success ? 'text-gray-600' : 'text-gray-500'"
-                    >
-                      {{ testWeatherResult.message }}
-                    </span>
-                  </div>
-                </div>
-
-                <div>
-                  <label class="block text-xs font-bold text-gray-600 mb-1">自定义天气源 URL</label>
+                  <span class="text-sm">{{ $t('settings.extraSections.openMeteo') }}</span>
+                </label>
+                <label class="flex items-center gap-2 cursor-pointer">
                   <input
-                    v-model="store.appConfig.weatherApiUrl"
-                    class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
-                    placeholder="默认使用内置源，输入 URL 以自定义"
+                    type="radio"
+                    v-model="store.appConfig.weatherSource"
+                    value="amap"
+                    class="text-gray-900 accent-blue-400"
                   />
-                  <p class="text-[10px] text-gray-500 mt-1">
-                    若填写，将直接请求该地址获取天气数据。返回格式需包含：
-                    <code>{ data: { temp, text, city, humidity, today: { min, max } } }</code>
-                  </p>
-                </div>
+                  <span class="text-sm">{{ $t('settings.extraSections.amapSource') }}</span>
+                </label>
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="radio"
+                    v-model="store.appConfig.weatherSource"
+                    value="qweather"
+                    class="text-gray-900 accent-blue-400"
+                  />
+                  <span class="text-sm">{{ $t('settings.extraSections.qweatherSource') }}</span>
+                </label>
               </div>
-            </div>
 
-            <!-- Webhook Settings -->
-            <div class="bg-gray-50 border border-gray-100 rounded-xl p-4">
-              <div class="flex items-center justify-between mb-4">
-                <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.webhookSettings') }}</h4>
-              </div>
-
-              <div class="mb-6">
-                <h5 class="font-bold text-gray-900 mb-2">{{ $t('settings.extraSections.webhookAddress') }}</h5>
-                <div class="flex items-center gap-2 bg-white/60 p-2 rounded border border-gray-200">
-                  <code class="text-xs text-gray-600 flex-1 break-all">{{ getWebhookUrl() }}</code>
-                  <button
-                    @click="copyWebhookUrl"
-                    class="text-xs bg-blue-100 text-blue-600 px-2 py-1 rounded hover:bg-blue-200 font-bold transition-colors"
-                  >
-                    复制
-                  </button>
-                </div>
-                <p class="text-xs text-gray-500 mt-2">
-                  请在 STUN 穿透配置中，将全局 Webhook 的地址设置为上述地址，并使用以下配置：
+              <!-- OpenMeteo Settings -->
+              <div v-if="(!store.appConfig.weatherSource || store.appConfig.weatherSource === 'uapi')" class="animate-fade-in mt-2 mb-4 p-3 bg-blue-50 rounded-lg border border-blue-100">
+                <p class="text-xs text-blue-700 mb-2">
+                  {{ $t('settings.extraSections.openMeteoDesc') }}
                 </p>
+                <div class="flex items-center gap-2">
+                  <button
+                    @click="testWeatherConnection('uapi')"
+                    class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded transition-colors flex items-center gap-1"
+                    :disabled="isTestingWeather"
+                  >
+                    <span v-if="isTestingWeather" class="animate-spin text-xs">●</span>
+                    {{ isTestingWeather ? $t('settings.extraSections.weatherTesting') : $t('settings.extraSections.weatherTestBtn') }}
+                  </button>
+                  <span
+                    v-if="testWeatherResult"
+                    class="text-xs"
+                    :class="testWeatherResult.success ? 'text-green-600' : 'text-red-500'"
+                  >
+                    {{ testWeatherResult.message }}
+                  </span>
+                </div>
+              </div>
+            </div>
 
-                <div class="mt-3 space-y-3 bg-white/60 p-3 rounded-lg border border-gray-200">
-                  <div>
-                    <div class="flex items-center gap-2 mb-1">
-                      <span class="text-xs font-bold text-gray-700">{{ $t('settings.extraSections.webhookHeader') }}</span>
-                    </div>
-                    <code
-                      class="block text-xs text-gray-600 font-mono bg-gray-50 p-1.5 rounded border border-gray-200"
-                      >Content-Type: application/json</code
-                    >
-                  </div>
-                  <div>
-                    <div class="flex items-center gap-2 mb-1">
-                      <span class="text-xs font-bold text-gray-700">{{ $t('settings.extraSections.webhookBody') }}</span>
-                    </div>
-                    <pre
-                      class="text-xs text-gray-600 font-mono bg-gray-50 p-1.5 rounded border border-gray-200 whitespace-pre"
-                    >
+            <div v-if="store.appConfig.weatherSource === 'amap'" class="animate-fade-in">
+              <label class="block text-xs font-bold text-gray-600 mb-1">{{ $t('settings.extraSections.amapApiKey') }}</label>
+              <input
+                v-model="store.appConfig.amapKey"
+                class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                :placeholder="$t('settings.extraSections.placeholderAmapKey')"
+              />
+              <div class="flex items-center justify-between mt-2">
+                <p class="text-[10px] text-gray-500">
+                  {{ $t('settings.extraSections.applyForAmapKey') }}
+                </p>
+                <button
+                  @click="addAmapWeatherWidget"
+                  class="px-3 py-1 text-xs font-medium bg-blue-50 text-blue-600 rounded-lg hover:bg-blue-100 transition-colors flex items-center gap-1"
+                >
+                  <span>+</span> {{ $t('settings.extraSections.addWeatherComponentToDesktop') }}
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="store.appConfig.weatherSource === 'qweather'"
+              class="animate-fade-in space-y-2"
+            >
+              <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">Project ID</label>
+                <input
+                  v-model="store.appConfig.qweatherProjectId"
+                  class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                  placeholder="请输入 Project ID"
+                />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">Key ID</label>
+                <input
+                  v-model="store.appConfig.qweatherKeyId"
+                  class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                  placeholder="请输入 Key ID"
+                />
+              </div>
+              <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">Private Key</label>
+                <textarea
+                  v-model="store.appConfig.qweatherPrivateKey"
+                  class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none min-h-[80px]"
+                  placeholder="请输入 Private Key (需包含 -----BEGIN PRIVATE KEY----- 头尾)"
+                ></textarea>
+              </div>
+              <p class="text-[10px] text-gray-500 mt-1">
+                请前往
+                <a
+                  href="https://console.qweather.com/"
+                  target="_blank"
+                  class="text-gray-600 underline hover:text-gray-900"
+                  >和风天气控制台</a
+                >
+                获取 JWT 凭证。
+              </p>
+              <div class="flex items-center gap-2 mt-2">
+                <button
+                  @click="testWeatherConnection('qweather')"
+                  class="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 text-white text-xs rounded transition-colors flex items-center gap-1"
+                  :disabled="isTestingWeather"
+                >
+                  <span v-if="isTestingWeather" class="animate-spin text-xs">●</span>
+                  {{ isTestingWeather ? "测试中..." : "测试连接" }}
+                </button>
+                <span
+                  v-if="testWeatherResult"
+                  class="text-xs"
+                  :class="testWeatherResult.success ? 'text-gray-600' : 'text-gray-500'"
+                >
+                  {{ testWeatherResult.message }}
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-bold text-gray-600 mb-1">自定义天气源 URL</label>
+              <input
+                v-model="store.appConfig.weatherApiUrl"
+                class="w-full px-3 py-2 border border-gray-200 rounded-lg text-sm focus:border-gray-900 outline-none"
+                placeholder="默认使用内置源，输入 URL 以自定义"
+              />
+              <p class="text-[10px] text-gray-500 mt-1">
+                若填写，将直接请求该地址获取天气数据。返回格式需包含：
+                <code>{ data: { temp, text, city, humidity, today: { min, max } } }</code>
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- Webhook Settings -->
+        <div v-show="section === 'webhook'" class="bg-gray-50 border border-gray-100 rounded-xl p-4">
+          <div class="flex items-center justify-between mb-4">
+            <h4 class="text-base font-bold text-gray-900">{{ $t('settings.extraSections.webhookSettings') }}</h4>
+          </div>
+
+          <div class="mb-6">
+            <h5 class="font-bold text-gray-900 mb-2">{{ $t('settings.extraSections.webhookAddress') }}</h5>
+            <div class="flex items-center gap-2 bg-white/60 p-2 rounded border border-gray-200">
+              <code class="text-xs text-gray-600 flex-1 break-all">{{ getWebhookUrl() }}</code>
+              <button
+                @click="copyWebhookUrl"
+                class="text-xs bg-blue-100 text-blue-600 px-2 py-1 rounded hover:bg-blue-200 font-bold transition-colors"
+              >
+                复制
+              </button>
+            </div>
+            <p class="text-xs text-gray-500 mt-2">
+              请在 STUN 穿透配置中，将全局 Webhook 的地址设置为上述地址，并使用以下配置：
+            </p>
+
+            <div class="mt-3 space-y-3 bg-white/60 p-3 rounded-lg border border-gray-200">
+              <div>
+                <div class="flex items-center gap-2 mb-1">
+                  <span class="text-xs font-bold text-gray-700">{{ $t('settings.extraSections.webhookHeader') }}</span>
+                </div>
+                <code
+                  class="block text-xs text-gray-600 font-mono bg-gray-50 p-1.5 rounded border border-gray-200"
+                  >Content-Type: application/json</code
+                >
+              </div>
+              <div>
+                <div class="flex items-center gap-2 mb-1">
+                  <span class="text-xs font-bold text-gray-700">{{ $t('settings.extraSections.webhookBody') }}</span>
+                </div>
+                <pre
+                  class="text-xs text-gray-600 font-mono bg-gray-50 p-1.5 rounded border border-gray-200 whitespace-pre"
+                >
 {
   "stun": "success",
   "ip": "#{ip}",
   "port": "#{port}"
 }</pre
-                    >
-                  </div>
-                </div>
-              </div>
-
-              <div class="space-y-3">
-                <h5 class="font-bold text-gray-900">{{ $t('settings.extraSections.latestStatus') }}</h5>
-                <div
-                  v-if="store.luckyStunData && store.luckyStunData.data"
-                  class="grid grid-cols-2 gap-3"
                 >
-                  <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.statusLabel') }}</div>
-                    <div
-                      class="font-bold"
-                      :class="
-                        store.luckyStunData.data.stun === 'success'
-                          ? 'text-gray-900'
-                          : 'text-gray-500'
-                      "
-                    >
-                      {{ store.luckyStunData.data.stun || "未知" }}
-                    </div>
-                  </div>
-                  <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.pubIp') }}</div>
-                    <div class="font-bold text-gray-900 font-mono break-all">
-                      {{ store.luckyStunData.data.ip || "-" }}
-                    </div>
-                  </div>
-                  <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.port') }}</div>
-                    <div class="font-bold text-gray-900">
-                      {{ store.luckyStunData.data.port || "-" }}
-                    </div>
-                  </div>
-                  <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
-                    <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.updateTime') }}</div>
-                    <div class="text-xs text-gray-900">
-                      {{ formatTime(store.luckyStunData.ts) }}
-                    </div>
-                  </div>
-                </div>
-                <div
-                  v-else
-                  class="text-center py-8 text-gray-400 text-sm bg-white rounded-xl border border-dashed border-gray-200"
-                >
-                  {{ $t('settings.extraSections.noWebhookData') }}
-                </div>
               </div>
-
-              <div class="flex justify-end mt-4">
-                <button
-                  @click="store.fetchLuckyStunData"
-                  class="text-sm text-gray-500 hover:text-gray-900 hover:underline flex items-center gap-1 font-bold transition-colors"
-                >
-                  <span>🔄</span> {{ $t('settings.extraSections.refreshData') }}
-                </button>
-              </div>
-            </div>
-
-          </div>
-
-          <div v-if="activeTab === 'account'" class="min-h-full flex flex-col justify-center">
-            <div v-if="!store.isLogged" class="text-center">
-              <h4 class="text-xl font-bold mb-6 text-gray-900">{{ $t('settings.extraSections.loginAsAdmin') }}</h4>
-              <input
-                v-model="passwordInput"
-                type="password"
-                :placeholder="$t('settings.extraSections.placeholderPasswordLogin')"
-                class="w-full max-w-xs px-4 py-3 border border-gray-200 rounded-xl mb-4 mx-auto text-center focus:border-gray-900 outline-none"
-                @keyup.enter="handleLogin"
-              />
-              <button
-                @click="handleLogin"
-                class="bg-gray-900 text-white px-10 py-3 rounded-xl font-bold hover:bg-gray-800 transition-colors"
-              >
-                登 录
-              </button>
-            </div>
-            <div v-else class="max-w-sm mx-auto w-full">
-              <div class="bg-gray-50 p-5 rounded-xl border border-gray-100 mb-6">
-                <h5 class="text-sm font-bold text-gray-900 mb-3">{{ $t('settings.extraSections.backupRestoreSection') }}</h5>
-                <div class="grid grid-cols-2 gap-3">
-                  <button
-                    @click="handleExport"
-                    class="col-span-2 bg-white text-gray-700 border border-gray-200 px-4 py-2 rounded-lg text-sm font-bold hover:bg-gray-50 transition-colors"
-                  >
-                    📤 导出配置
-                  </button>
-                  <button
-                    @click="triggerImport"
-                    class="col-span-2 bg-gray-900 text-white px-4 py-2 rounded-lg text-sm font-bold hover:bg-gray-800 transition-colors"
-                  >
-                    📥 导入配置
-                  </button>
-                  <button
-                    v-if="hasAdminAccess"
-                    @click="handleSaveAsDefault"
-                    class="bg-gray-800 text-white px-4 py-2 rounded-lg text-sm font-bold hover:bg-gray-900 transition-all"
-                  >
-                    {{ saveDefaultBtnText }}
-                  </button>
-                  <button
-                    @click="handleReset"
-                    class="bg-white text-gray-600 border border-gray-200 px-4 py-2 rounded-lg text-sm font-bold hover:bg-red-50 hover:text-red-600 hover:border-red-200 transition-colors"
-                  >
-                    🧹 恢复初始化
-                  </button>
-                  <button
-                    v-if="hasAdminAccess"
-                    type="button"
-                    data-testid="clean-icon-cache-btn"
-                    :disabled="isCleaningIconCache"
-                    @click="handleCleanIconCache"
-                    class="col-span-2 bg-white text-gray-700 border border-gray-200 px-4 py-2 rounded-lg text-sm font-bold hover:bg-amber-50 hover:text-amber-700 hover:border-amber-200 transition-colors disabled:opacity-50"
-                  >
-                    {{ isCleaningIconCache ? "⏳ 正在扫描图标缓存..." : "🗑️ 清理未使用图标缓存" }}
-                  </button>
-                  <input
-                    ref="fileInput"
-                    type="file"
-                    accept=".navbak,.json"
-                    class="hidden"
-                    @change="handleFileChange"
-                  />
-                </div>
-              </div>
-              <div
-                v-if="hasAdminAccess"
-                class="bg-gray-50 p-5 rounded-xl border border-gray-200 mb-6"
-              >
-                <h5 class="text-sm font-bold text-gray-900 mb-3">{{ $t('settings.extraSections.systemMode') }}</h5>
-                <div class="flex items-center justify-between">
-                  <span class="text-sm text-gray-700"
-                    >当前模式：{{
-                      store.systemConfig.authMode === "single" ? $t('settings.extraSections.singleUserMode') : $t('settings.extraSections.multiUserMode')
-                    }}</span
-                  >
-                  <button
-                    v-if="hasAdminAccess"
-                    @click="toggleAuthMode"
-                    class="px-4 py-2 rounded-lg text-sm font-bold text-white transition-all bg-gray-900 hover:bg-gray-800"
-                  >
-                    {{ $t('settings.extraSections.switchToMode', { mode: store.systemConfig.authMode === 'single' ? $t('settings.extraSections.multiUserMode') : $t('settings.extraSections.singleUserMode') }) }}
-                  </button>
-                  <span
-                    v-else
-                    class="px-4 py-2 rounded-lg text-sm font-bold text-gray-500 bg-gray-100"
-                  >
-                    仅管理员可切换
-                  </span>
-                </div>
-                <p class="text-xs text-gray-500 mt-2">
-                  {{
-                    store.systemConfig.authMode === "single"
-                      ? $t('settings.extraSections.singleModeHint')
-                      : $t('settings.extraSections.multiModeHint')
-                  }}
-                </p>
-                <p class="text-xs text-gray-500 mt-1">
-                  {{ $t('settings.extraSections.defaultPasswords') }}
-                </p>
-              </div>
-              <div class="bg-gray-50 p-5 rounded-xl border border-gray-200 mb-6">
-                <h5 class="text-sm font-bold text-gray-900 mb-3">{{ $t('settings.extraSections.configVersionsSection') }}</h5>
-                <div class="flex gap-2 items-center mb-2">
-                  <input
-                    v-model="versionLabel"
-                    :placeholder="$t('settings.extraSections.placeholderVersionLabel')"
-                    class="flex-1 px-3 py-2 rounded-lg border border-gray-300 text-sm focus:border-gray-900 outline-none"
-                  />
-                  <button
-                    @click="saveVersion"
-                    class="px-4 py-2 rounded-lg text-sm font-bold text-white transition-all bg-gray-900 hover:bg-gray-800"
-                  >
-                    保存为版本
-                  </button>
-                </div>
-                <div class="text-[10px] text-gray-500 mb-2">
-                  {{
-                    store.systemConfig.authMode === "single"
-                      ? $t('settings.extraSections.saveLocation')
-                      : $t('settings.extraSections.saveLocationUser')
-                  }}
-                </div>
-                <div class="max-h-40 overflow-y-auto space-y-1">
-                  <div v-if="loadingVersions" class="text-xs text-gray-500">{{ $t('settings.extraSections.loadingVersions') }}</div>
-                  <div v-else-if="versions.length === 0" class="text-xs text-gray-400 text-center py-4">
-                    {{ $t('settings.extraSections.noVersionsSaved') }}
-                  </div>
-                  <div
-                    v-for="v in versions"
-                    :key="v.id"
-                    class="flex items-center justify-between bg-white px-3 py-2 rounded-lg border border-gray-200"
-                  >
-                    <div class="flex-1">
-                      <div class="text-sm font-medium text-gray-900 truncate">
-                        {{ v.label || $t('settings.extraSections.unnamedVersion') }}
-                      </div>
-                      <div class="text-[10px] text-gray-500">
-                        {{ new Date(v.createdAt).toLocaleString() }} ·
-                        {{ Math.round(v.size / 1024) }}KB
-                      </div>
-                    </div>
-                    <div class="flex gap-2">
-                      <button
-                        @click="restoreVersion(v.id)"
-                        class="text-xs px-2 py-1 rounded bg-gray-200 text-gray-700 hover:bg-gray-300 transition-colors"
-                      >
-                        恢复
-                      </button>
-                      <button
-                        @click="deleteVersion(v.id)"
-                        class="text-xs px-2 py-1 rounded bg-gray-200 text-gray-700 hover:bg-gray-300 transition-colors"
-                      >
-                        删除
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-              <div class="bg-gray-50 p-5 rounded-xl border border-gray-200 mb-6">
-                <h5 class="text-sm font-medium text-gray-700 mb-1">{{ $t('settings.extraSections.changePasswordSection') }}</h5>
-                <p class="text-xs text-gray-500 mb-2">{{ $t('settings.extraSections.modifyPasswordHint') }}</p>
-                <div class="flex gap-2">
-                  <div class="relative flex-1">
-                    <input
-                      v-model="newPasswordInput"
-                      :type="showPassword ? 'text' : 'password'"
-                      :placeholder="$t('settings.extraSections.placeholderNewPassword')"
-                      class="w-full px-3 py-2 rounded-lg border border-gray-300 pr-10 focus:border-gray-900 outline-none"
-                    />
-                    <button
-                      @click="showPassword = !showPassword"
-                      class="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 focus:outline-none"
-                      type="button"
-                      tabindex="-1"
-                      :title="showPassword ? $t('settings.extraSections.hidePassword') : $t('settings.extraSections.showPassword')"
-                    >
-                      <svg
-                        v-if="showPassword"
-                        xmlns="http://www.w3.org/2000/svg"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke-width="1.5"
-                        stroke="currentColor"
-                        class="w-5 h-5"
-                      >
-                        <path
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88"
-                        />
-                      </svg>
-                      <svg
-                        v-else
-                        xmlns="http://www.w3.org/2000/svg"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke-width="1.5"
-                        stroke="currentColor"
-                        class="w-5 h-5"
-                      >
-                        <path
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z"
-                        />
-                        <path
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                        />
-                      </svg>
-                    </button>
-                  </div>
-                  <button
-                    @click="handleChangePassword"
-                    class="bg-gray-900 text-white px-4 py-2 rounded-lg text-sm hover:bg-gray-800 transition-colors"
-                  >
-                    修改
-                  </button>
-                </div>
-              </div>
-              <!-- Admin User Management UI -->
-              <div
-                v-if="canManageUsers"
-                class="bg-gray-50 p-5 rounded-xl border border-gray-200 mb-6"
-              >
-                <h5 class="text-sm font-bold text-gray-900 mb-3">👥 用户管理 (Admin)</h5>
-
-                <!-- Add User -->
-                <div class="flex flex-col gap-2 mb-4">
-                  <div class="flex gap-2">
-                    <input
-                      v-model="newUser"
-                      placeholder="用户名"
-                      class="flex-1 px-3 py-2 rounded-lg border border-gray-300 text-sm focus:border-gray-900 outline-none"
-                    />
-                    <input
-                      v-model="newPwd"
-                      type="password"
-                      placeholder="密码"
-                      class="flex-1 px-3 py-2 rounded-lg border border-gray-300 text-sm focus:border-gray-900 outline-none"
-                    />
-                  </div>
-                  <button
-                    @click="handleAddUser"
-                    class="bg-gray-900 text-white px-4 py-2 rounded-lg text-sm font-bold hover:bg-gray-800 transition-colors"
-                  >
-                    添加用户
-                  </button>
-                </div>
-
-                <!-- User List -->
-                <div class="space-y-2 max-h-40 overflow-y-auto">
-                  <div
-                    v-for="u in userList"
-                    :key="u"
-                    class="flex justify-between items-center bg-white px-3 py-2 rounded-lg border border-gray-200"
-                  >
-                    <span class="text-sm text-gray-700 font-medium">
-                      {{ u }}
-                      <span v-if="u === 'admin'" class="text-xs text-gray-500">{{ $t('settings.extraSections.admin') }}</span>
-                    </span>
-                    <button
-                      v-if="u !== 'admin'"
-                      @click="handleDeleteUser(u)"
-                      class="text-gray-400 hover:text-gray-600 text-xs font-bold px-2"
-                    >
-                      删除
-                    </button>
-                  </div>
-                </div>
-
-                <!-- License Management -->
-                <div class="mt-4 pt-4 border-t border-gray-200">
-                  <h6 class="text-xs font-bold text-gray-900 mb-2">🔑 授权密钥 (License Key)</h6>
-                  <div class="flex gap-2">
-                    <input
-                      v-model="licenseKey"
-                      :placeholder="$t('settings.extraSections.placeholderLicenseKey')"
-                      class="flex-1 px-3 py-2 rounded-lg border border-gray-300 text-sm focus:border-gray-900 outline-none"
-                    />
-                    <button
-                      @click="handleUploadLicense"
-                      class="bg-gray-900 text-white px-3 py-2 rounded-lg text-sm font-bold hover:bg-gray-800 whitespace-nowrap transition-colors"
-                    >
-                      导入
-                    </button>
-                  </div>
-                  <p class="text-[10px] text-gray-500 mt-1">
-                    导入有效密钥可解除5个用户的注册限制。
-                  </p>
-                </div>
-              </div>
-
-              <button
-                @click="store.logout"
-                class="w-full text-gray-700 py-3 rounded-xl font-bold border border-gray-200 transition-colors glass-chip selectable-outline"
-              >
-                退出登录
-              </button>
             </div>
           </div>
-          <div v-if="activeTab === 'about'" class="min-h-full flex flex-col p-8 -mt-4">
-            <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
-              <h5 class="text-sm font-bold text-gray-900 mb-2">{{ $t('settings.about.thanks') }}</h5>
-              <div class="text-xs text-gray-600 leading-relaxed">
-                <div class="text-sm">
-                  <span class="font-medium text-gray-800">{{ $t('settings.about.feeders') }}：</span>
-                  <span class="font-bold text-base text-gray-900">你应爱</span>；小浣熊；*俊；*牛社区主理人；*a；*甜蜜主理人；*坤；T*t;*O；*陈等
+
+          <div class="space-y-3">
+            <h5 class="font-bold text-gray-900">{{ $t('settings.extraSections.latestStatus') }}</h5>
+            <div
+              v-if="store.luckyStunData && store.luckyStunData.data"
+              class="grid grid-cols-2 gap-3"
+            >
+              <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
+                <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.statusLabel') }}</div>
+                <div
+                  class="font-bold"
+                  :class="
+                    store.luckyStunData.data.stun === 'success'
+                      ? 'text-gray-900'
+                      : 'text-gray-500'
+                  "
+                >
+                  {{ store.luckyStunData.data.stun || "未知" }}
                 </div>
-                <div class="mt-2">
-                  <span class="font-medium text-gray-800">{{ $t('settings.about.specialThanks') }}：</span>
-                  Excel;徐大大;时也,命也;大星;友人A;汪仔饭;Assassin;多度;Wheezer;苍蝇炖粉条等
+              </div>
+              <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
+                <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.pubIp') }}</div>
+                <div class="font-bold text-gray-900 font-mono break-all">
+                  {{ store.luckyStunData.data.ip || "-" }}
+                </div>
+              </div>
+              <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
+                <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.port') }}</div>
+                <div class="font-bold text-gray-900">
+                  {{ store.luckyStunData.data.port || "-" }}
+                </div>
+              </div>
+              <div class="bg-white/60 p-3 rounded-lg border border-gray-200">
+                <div class="text-xs text-gray-500 mb-1">{{ $t('settings.extraSections.updateTime') }}</div>
+                <div class="text-xs text-gray-900">
+                  {{ formatTime(store.luckyStunData.ts) }}
                 </div>
               </div>
             </div>
             <div
-              class="mt-4 bg-white/60 border border-gray-100 rounded-xl p-4 flex flex-row items-center justify-center gap-6"
+              v-else
+              class="text-center py-8 text-gray-400 text-sm bg-white rounded-xl border border-dashed border-gray-200"
             >
-              <div
-                class="text-lg font-bold text-gray-700"
-                style="writing-mode: vertical-rl; text-orientation: mixed"
-              >
-                {{ $t('settings.about.feedAuthor') }}
-              </div>
-              <div class="flex flex-row flex-wrap items-start justify-center gap-6">
-                <div class="flex flex-col items-center gap-2">
-                  <img
-                    src="/public/alipay.jpg"
-                    class="w-36 h-36 rounded-lg shadow-sm border border-gray-100 object-contain transition-all"
-                    alt="Alipay"
-                  />
-                  <span class="text-sm text-gray-500">{{ $t('settings.about.alipay') }}</span>
-                </div>
-                <div class="flex flex-col items-center gap-2">
-                  <img
-                    src="/public/wechat.jpg"
-                    class="w-36 h-36 rounded-lg shadow-sm border border-gray-100 object-contain transition-all"
-                    alt="WeChat"
-                  />
-                  <span class="text-sm text-gray-500">{{ $t('settings.about.wechat') }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="mt-auto pt-4">
-              <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
-                <div class="flex items-center justify-between gap-4">
-                  <div class="flex items-baseline gap-2">
-                    <span class="text-xs text-gray-500">{{ $t('settings.about.qqGroup') }}</span>
-                    <span class="text-lg text-gray-700 font-mono">613835409</span>
-                  </div>
-                  <div class="flex items-center gap-2">
-                    <span class="text-lg text-gray-400 font-mono">v{{ store.currentVersion }}</span>
-                  </div>
-                </div>
-
-                <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
-                  <div class="text-xs text-gray-500">
-                    {{ $t('settings.about.officialSite') }}：
-                    <a
-                      href="https://flatnas.top/"
-                      target="_blank"
-                      class="text-gray-600 underline hover:text-gray-900"
-                    >
-                      https://flatnas.top/
-                    </a>
-                  </div>
-                  <div class="text-xs text-gray-500">
-                    {{ $t('settings.about.wiki') }}：
-                    <a
-                      href="http://qdnas.icu/"
-                      target="_blank"
-                      class="text-gray-600 underline hover:text-gray-900"
-                    >
-                      http://qdnas.icu/
-                    </a>
-                  </div>
-                  <div class="text-xs text-gray-500">
-                    {{ $t('settings.about.iconLibrary') }}：
-                    <a
-                      href="https://nasicon.top/"
-                      target="_blank"
-                      class="text-gray-600 underline hover:text-gray-900"
-                    >
-                      https://nasicon.top/
-                    </a>
-                  </div>
-                  <div class="text-xs text-gray-500">
-                    {{ $t('settings.about.iconLibrary2') }}：
-                    <a
-                      href="https://2.nasicon.top/"
-                      target="_blank"
-                      class="text-gray-600 underline hover:text-gray-900"
-                    >
-                      https://2.nasicon.top/
-                    </a>
-                  </div>
-                  <div class="text-xs text-gray-500">
-                    {{ $t('settings.about.iconLibrary3') }}：
-                    <a
-                      href="https://4.nasicon.top/"
-                      target="_blank"
-                      class="text-gray-600 underline hover:text-gray-900"
-                    >
-                      https://4.nasicon.top/
-                    </a>
-                  </div>
-                </div>
-
-                <div class="mt-4 flex items-center justify-end gap-6">
-                  <a
-                    href="https://github.com/Garry-QD/FlatNas"
-                    target="_blank"
-                    class="text-gray-700 hover:text-gray-900 hover:opacity-80 transition-opacity"
-                    title="GitHub"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      fill="currentColor"
-                      class="w-6 h-6"
-                    >
-                      <path
-                        d="M12 .296c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.385-1.332-1.754-1.332-1.754-1.09-.744.084-.729.084-.729 1.205.084 1.84 1.236 1.84 1.236 1.07 1.835 2.807 1.305 3.492.998.108-.776.418-1.305.762-1.604-2.665-.305-5.467-1.335-5.467-5.932 0-1.31.465-2.38 1.235-3.22-.135-.304-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23a11.52 11.52 0 013.003-.405c1.02.006 2.045.138 3.003.405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.872.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.922.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.296c0-6.627-5.373-12-12-12"
-                      />
-                    </svg>
-                  </a>
-                  <a
-                    href="https://gitee.com/gjx0808/FlatNas"
-                    target="_blank"
-                    class="text-gray-700 hover:text-gray-900 hover:opacity-80 transition-opacity"
-                    title="Gitee"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      fill="currentColor"
-                      class="w-6 h-6"
-                    >
-                      <path
-                        fill-rule="evenodd"
-                        clip-rule="evenodd"
-                        d="M11.984 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0zm5.811 17.914l-.943-.896c-.342-.325-.92-.332-1.19-.026l-2.72 3.067a.772.772 0 0 1-1.05.09l-6.55-5.314a.775.775 0 0 1 .1-1.267l6.894-4.003a.775.775 0 0 1  1.03.22l2.214 3.285a.775.775 0 0 0 1.19.12l1.024-.967a.775.775 0 0 0 .08-1.02l-3.65-5.504a.775.775 0 0 0-1.17-.14l-8.78 7.32a.775.775 0 0 0-.15 1.08l7.87 6.38a.775.775 0 0 0 1.05-.09l3.58-4.034a.775.775 0 0 0 .02-1.08z"
-                      />
-                    </svg>
-                  </a>
-                  <a
-                    href="https://hub.docker.com/r/qdnas/flatnas"
-                    target="_blank"
-                    class="text-blue-600 hover:text-blue-700 hover:opacity-80 transition-opacity"
-                    title="Docker"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      fill="currentColor"
-                      class="w-6 h-6"
-                    >
-                      <path
-                        d="M13.84 10.74H16v2.14h-2.16v-2.14zm-2.38 0h2.16v2.14h-2.16v-2.14zm-2.38 0h2.16v2.14H9.08v-2.14zm-2.38 0h2.16v2.14H6.7v-2.14zm2.38-2.32h2.16v2.14H9.08V8.42zm2.38 0h2.16v2.14h-2.16V8.42zm-2.38-2.32h2.16v2.14H9.08V6.1zM22.45 11.09c-.2-.14-.66-.28-1.2-.2a3.22 3.22 0 00-1.52.72 4.86 4.86 0 00-.98-1.6l-.22-.2-.2.22a4.42 4.42 0 00-.9 1.46 8.92 8.92 0 00-.56 2.1H1.53a.25.25 0 00-.24.28 8.47 8.47 0 001.14 3.24c1.22 1.86 3.22 2.8 5.98 2.8 5.98 0 10.4-2.76 12.16-7.56.66.04 2.08-.02 2.42-1.3.02-.06.18-.72-.54-1.06z"
-                      />
-                    </svg>
-                  </a>
-                </div>
-              </div>
+              {{ $t('settings.extraSections.noWebhookData') }}
             </div>
           </div>
 
-          <div v-if="activeTab === 'language'" class="space-y-4">
-            <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
-              <h4 class="text-base font-bold mb-4 text-gray-900">{{ $t('settings.language.title') }}</h4>
-              <div class="space-y-3">
-                <div
-                  v-for="locale in i18nStore.availableLocales"
-                  :key="locale"
-                  @click="i18nStore.setLocale(locale, true)"
-                  :class="[
-                    'flex items-center justify-between p-3 rounded-lg cursor-pointer transition-all border',
-                    i18nStore.currentLocale === locale
-                      ? 'bg-gray-900 text-white border-gray-900'
-                      : 'bg-white border-gray-200 hover:border-gray-400'
-                  ]"
-                >
-                  <div class="flex items-center gap-3">
-                    <span class="text-lg">{{ LOCALE_FLAGS[locale] }}</span>
-                    <span class="font-medium">{{ LOCALE_LABELS[locale] }}</span>
-                  </div>
+          <div class="flex justify-end mt-4">
+            <button
+              @click="store.fetchLuckyStunData"
+              class="text-sm text-gray-500 hover:text-gray-900 hover:underline flex items-center gap-1 font-bold transition-colors"
+            >
+              <span>🔄</span> {{ $t('settings.extraSections.refreshData') }}
+            </button>
+          </div>
+        </div>
+
+      </div>
+
+      <div v-if="activeTab === 'account'" class="pref-form">
+        <form v-if="!store.isLogged" class="pref-stack" @submit.prevent="handleLogin">
+          <label for="pref-login">{{ $t('settings.extraSections.loginAsAdmin') }}</label>
+          <input id="pref-login" v-model="passwordInput" type="password" autocomplete="current-password"
+            :placeholder="$t('settings.extraSections.placeholderPasswordLogin')" />
+          <button class="primary">{{ $t('settings.extraSections.loginBtn') }}</button>
+        </form>
+        <template v-else-if="section === 'profile'">
+          <div class="pref-summary">
+            <div>
+              <strong>{{ store.username }}</strong>
+              <small>{{ $t(hasAdminAccess ? 'settings.extraSections.admin' : 'settings.sections.username') }}</small>
+            </div>
+            <button @click="store.logout">{{ $t('settings.extraSections.logoutBtn') }}</button>
+          </div>
+          <div v-if="hasAdminAccess" class="pref-row wide">
+            <div>{{ $t('settings.extraSections.systemMode') }} · {{ $t(store.systemConfig.authMode === 'single' ? 'settings.sections.singleUser' : 'settings.sections.multiUser') }}
+              <small>{{ $t(store.systemConfig.authMode === 'single' ? 'settings.extraSections.singleModeHint' : 'settings.extraSections.multiModeHint') }}</small>
+            </div>
+            <button @click="toggleAuthMode">
+              {{ $t('settings.extraSections.switchToMode', { mode: $t(store.systemConfig.authMode === 'single' ? 'settings.sections.multiUser' : 'settings.sections.singleUser') }) }}
+            </button>
+          </div>
+          <div class="pref-stack">
+            <label for="pref-password">{{ $t('settings.sections.changePassword') }}
+              <small>{{ $t('settings.extraSections.modifyPasswordHint') }}</small>
+            </label>
+            <div class="pref-actions">
+              <div class="relative flex-1 min-w-0">
+                <input id="pref-password" v-model="newPasswordInput" :type="showPassword ? 'text' : 'password'"
+                  autocomplete="new-password" :placeholder="$t('settings.extraSections.placeholderNewPassword')"
+                  @keydown.enter="handleChangePassword" />
+                <button type="button" class="pref-eye" @click="showPassword = !showPassword"
+                  :title="$t(showPassword ? 'settings.extraSections.hidePassword' : 'settings.extraSections.showPassword')">
                   <svg
-                    v-if="i18nStore.currentLocale === locale"
+                    v-if="showPassword"
                     xmlns="http://www.w3.org/2000/svg"
+                    fill="none"
                     viewBox="0 0 24 24"
-                    fill="currentColor"
+                    stroke-width="1.5"
+                    stroke="currentColor"
                     class="w-5 h-5"
                   >
                     <path
-                      fill-rule="evenodd"
-                      d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12zm13.36-1.814a.75.75 0 10-1.22-.872l-3.236 4.53L9.53 12.22a.75.75 0 00-1.06 1.06l2.25 2.25a.75.75 0 001.14-.094l3.75-5.25z"
-                      clip-rule="evenodd"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      d="M3.98 8.223A10.477 10.477 0 001.934 12C3.226 16.338 7.244 19.5 12 19.5c.993 0 1.953-.138 2.863-.395M6.228 6.228A10.45 10.45 0 0112 4.5c4.756 0 8.773 3.162 10.065 7.498a10.523 10.523 0 01-4.293 5.774M6.228 6.228L3 3m3.228 3.228l3.65 3.65m7.894 7.894L21 21m-3.228-3.228l-3.65-3.65m0 0a3 3 0 10-4.243-4.243m4.242 4.242L9.88 9.88"
                     />
                   </svg>
-                </div>
+                  <svg
+                    v-else
+                    xmlns="http://www.w3.org/2000/svg"
+                    fill="none"
+                    viewBox="0 0 24 24"
+                    stroke-width="1.5"
+                    stroke="currentColor"
+                    class="w-5 h-5"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      d="M2.036 12.322a1.012 1.012 0 010-.639C3.423 7.51 7.36 4.5 12 4.5c4.638 0 8.573 3.007 9.963 7.178.07.207.07.431 0 .639C20.577 16.49 16.64 19.5 12 19.5c-4.638 0-8.573-3.007-9.963-7.178z"
+                    />
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                    />
+                  </svg>
+                </button>
               </div>
-              <p class="mt-4 text-xs text-gray-500">
-                 {{ $t('settings.language.tip') }}
-               </p>
+              <button class="primary" @click="handleChangePassword">{{ $t('settings.sections.changePassword') }}</button>
+            </div>
+          </div>
+          <details v-if="hasAdminAccess">
+            <summary>默认密码说明</summary>
+            <small>{{ $t('settings.extraSections.defaultPasswords') }}</small>
+          </details>
+        </template>
+        <template v-else-if="section === 'backup'">
+          <div class="pref-row wide">
+            <span>{{ $t('settings.extraSections.backupRestore') }}</span>
+            <div class="pref-actions">
+              <button :disabled="store.isSaving || isImporting" @click="triggerImport">{{ $t('settings.sections.importConfig') }}</button>
+              <button class="primary" @click="handleExport">{{ $t('settings.sections.exportConfig') }}</button>
+              <input ref="fileInput" type="file" accept=".navbak,.json" class="hidden" @change="handleFileChange" />
+            </div>
+          </div>
+          <div v-if="hasAdminAccess" class="pref-row">
+            <span>默认模板</span>
+            <button @click="handleSaveAsDefault">{{ saveDefaultBtnText }}</button>
+          </div>
+          <div v-if="hasAdminAccess" class="pref-row">
+            <span>图标缓存</span>
+            <button data-testid="clean-icon-cache-btn" :disabled="isCleaningIconCache" @click="handleCleanIconCache">
+              {{ isCleaningIconCache ? "正在扫描…" : "清理未使用图标缓存" }}
+            </button>
+          </div>
+          <div class="pref-row">
+            <span>重置配置<small>建议先导出当前配置。</small></span>
+            <button class="danger" @click="handleReset">恢复初始化</button>
+          </div>
+        </template>
+        <template v-else-if="section === 'versions'">
+          <form class="pref-stack" @submit.prevent="saveVersion">
+            <label for="pref-version">{{ $t('settings.sections.versionLabel') }}</label>
+            <div class="pref-actions">
+              <input id="pref-version" type="text" v-model="versionLabel" :placeholder="$t('settings.extraSections.placeholderVersionLabel')" />
+              <button class="primary">{{ $t('settings.extraSections.saveAsVersion') }}</button>
+            </div>
+            <small>{{ $t(store.systemConfig.authMode === 'single' ? 'settings.extraSections.saveLocation' : 'settings.extraSections.saveLocationUser') }}</small>
+          </form>
+          <p class="pref-empty" v-if="loadingVersions">{{ $t('settings.extraSections.loadingVersions') }}</p>
+          <p class="pref-empty" v-else-if="!versions.length">{{ $t('settings.extraSections.noVersionsSaved') }}</p>
+          <div class="pref-row" v-for="v in versions" :key="v.id">
+            <span>{{ v.label || $t('settings.extraSections.unnamedVersion') }}
+              <small>{{ new Date(v.createdAt).toLocaleString() }} · {{ Math.round(v.size / 1024) }} KB</small>
+            </span>
+            <div class="pref-actions">
+              <button @click="restoreVersion(v.id)">{{ $t('settings.sections.restore') }}</button>
+              <button class="danger" @click="deleteVersion(v.id)">{{ $t('settings.sections.delete') }}</button>
+            </div>
+          </div>
+        </template>
+        <template v-else-if="canManageUsers && section === 'users'">
+          <div class="pref-stack">
+            <span>{{ $t('settings.sections.addUser') }}</span>
+            <div class="pref-actions user-create">
+              <input type="text" v-model="newUser" :placeholder="$t('settings.sections.username')" />
+              <input type="password" v-model="newPwd" autocomplete="new-password" :placeholder="$t('settings.sections.password')" />
+              <button class="primary" @click="handleAddUser">{{ $t('settings.sections.addUser') }}</button>
+            </div>
+          </div>
+          <div v-for="u in userList" :key="u" class="pref-row">
+            <span>{{ u }}</span>
+            <small v-if="u === 'admin'">{{ $t('settings.extraSections.admin') }}</small>
+            <button v-else class="danger" @click="handleDeleteUser(u)">{{ $t('settings.sections.delete') }}</button>
+          </div>
+          <div class="pref-stack">
+            <label for="pref-key">{{ $t('settings.sections.licenseKey') }}</label>
+            <div class="pref-actions">
+              <input id="pref-key" type="text" v-model="licenseKey" :placeholder="$t('settings.extraSections.placeholderLicenseKey')" />
+              <button @click="handleUploadLicense">{{ $t('settings.sections.import') }}</button>
+            </div>
+            <small>{{ $t('settings.extraSections.licenseKeyHint') }}</small>
+          </div>
+        </template>
+      </div>
+      <div v-if="activeTab === 'about'" class="pref-secondary">
+        <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
+          <h5 class="text-sm font-bold text-gray-900 mb-2">{{ $t('settings.about.thanks') }}</h5>
+          <div class="text-xs text-gray-600 leading-relaxed">
+            <div class="text-sm">
+              <span class="font-medium text-gray-800">{{ $t('settings.about.feeders') }}：</span>
+              <span class="font-bold text-base text-gray-900">你应爱</span>；小浣熊；*俊；*牛社区主理人；*a；*甜蜜主理人；*坤；T*t;*O；*陈等
+            </div>
+            <div class="mt-2">
+              <span class="font-medium text-gray-800">{{ $t('settings.about.specialThanks') }}：</span>
+              Excel;徐大大;时也,命也;大星;友人A;汪仔饭;Assassin;多度;Wheezer;苍蝇炖粉条等
+            </div>
+          </div>
+        </div>
+        <div
+          class="mt-4 bg-white/60 border border-gray-100 rounded-xl p-4 flex flex-row items-center justify-center gap-6"
+        >
+          <div
+            class="text-lg font-bold text-gray-700"
+            style="writing-mode: vertical-rl; text-orientation: mixed"
+          >
+            {{ $t('settings.about.feedAuthor') }}
+          </div>
+          <div class="flex flex-row flex-wrap items-start justify-center gap-6">
+            <div class="flex flex-col items-center gap-2">
+              <img
+                src="/alipay.jpg"
+                class="w-36 h-36 rounded-lg shadow-sm border border-gray-100 object-contain transition-all"
+                alt="Alipay"
+              />
+              <span class="text-sm text-gray-500">{{ $t('settings.about.alipay') }}</span>
+            </div>
+            <div class="flex flex-col items-center gap-2">
+              <img
+                src="/wechat.jpg"
+                class="w-36 h-36 rounded-lg shadow-sm border border-gray-100 object-contain transition-all"
+                alt="WeChat"
+              />
+              <span class="text-sm text-gray-500">{{ $t('settings.about.wechat') }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-auto pt-4">
+          <div class="bg-white/60 border border-gray-100 rounded-xl p-4">
+            <div class="flex items-center justify-between gap-4">
+              <div class="flex items-baseline gap-2">
+                <span class="text-xs text-gray-500">{{ $t('settings.about.qqGroup') }}</span>
+                <span class="text-lg text-gray-700 font-mono">613835409</span>
+              </div>
+              <div class="flex items-center gap-2">
+                <span class="text-lg text-gray-400 font-mono">v{{ store.currentVersion }}</span>
+              </div>
+            </div>
+
+            <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
+              <div class="text-xs text-gray-500">
+                {{ $t('settings.about.officialSite') }}：
+                <a
+                  href="https://flatnas.top/"
+                  target="_blank"
+                  class="text-gray-600 underline hover:text-gray-900"
+                >
+                  https://flatnas.top/
+                </a>
+              </div>
+              <div class="text-xs text-gray-500">
+                {{ $t('settings.about.wiki') }}：
+                <a
+                  href="http://qdnas.icu/"
+                  target="_blank"
+                  class="text-gray-600 underline hover:text-gray-900"
+                >
+                  http://qdnas.icu/
+                </a>
+              </div>
+              <div class="text-xs text-gray-500">
+                {{ $t('settings.about.iconLibrary') }}：
+                <a
+                  href="https://nasicon.top/"
+                  target="_blank"
+                  class="text-gray-600 underline hover:text-gray-900"
+                >
+                  https://nasicon.top/
+                </a>
+              </div>
+              <div class="text-xs text-gray-500">
+                {{ $t('settings.about.iconLibrary2') }}：
+                <a
+                  href="https://2.nasicon.top/"
+                  target="_blank"
+                  class="text-gray-600 underline hover:text-gray-900"
+                >
+                  https://2.nasicon.top/
+                </a>
+              </div>
+              <div class="text-xs text-gray-500">
+                {{ $t('settings.about.iconLibrary3') }}：
+                <a
+                  href="https://4.nasicon.top/"
+                  target="_blank"
+                  class="text-gray-600 underline hover:text-gray-900"
+                >
+                  https://4.nasicon.top/
+                </a>
+              </div>
+            </div>
+
+            <div class="mt-4 flex items-center justify-end gap-6">
+              <a
+                href="https://github.com/Garry-QD/FlatNas"
+                target="_blank"
+                class="text-gray-700 hover:text-gray-900 hover:opacity-80 transition-opacity"
+                title="GitHub"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  class="w-6 h-6"
+                >
+                  <path
+                    d="M12 .296c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.385-1.332-1.754-1.332-1.754-1.09-.744.084-.729.084-.729 1.205.084 1.84 1.236 1.84 1.236 1.07 1.835 2.807 1.305 3.492.998.108-.776.418-1.305.762-1.604-2.665-.305-5.467-1.335-5.467-5.932 0-1.31.465-2.38 1.235-3.22-.135-.304-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23a11.52 11.52 0 013.003-.405c1.02.006 2.045.138 3.003.405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.872.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.922.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.296c0-6.627-5.373-12-12-12"
+                  />
+                </svg>
+              </a>
+              <a
+                href="https://gitee.com/gjx0808/FlatNas"
+                target="_blank"
+                class="text-gray-700 hover:text-gray-900 hover:opacity-80 transition-opacity"
+                title="Gitee"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  class="w-6 h-6"
+                >
+                  <path
+                    fill-rule="evenodd"
+                    clip-rule="evenodd"
+                    d="M11.984 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0zm5.811 17.914l-.943-.896c-.342-.325-.92-.332-1.19-.026l-2.72 3.067a.772.772 0 0 1-1.05.09l-6.55-5.314a.775.775 0 0 1 .1-1.267l6.894-4.003a.775.775 0 0 1  1.03.22l2.214 3.285a.775.775 0 0 0 1.19.12l1.024-.967a.775.775 0 0 0 .08-1.02l-3.65-5.504a.775.775 0 0 0-1.17-.14l-8.78 7.32a.775.775 0 0 0-.15 1.08l7.87 6.38a.775.775 0 0 0 1.05-.09l3.58-4.034a.775.775 0 0 0 .02-1.08z"
+                  />
+                </svg>
+              </a>
+              <a
+                href="https://hub.docker.com/r/qdnas/flatnas"
+                target="_blank"
+                class="text-blue-600 hover:text-blue-700 hover:opacity-80 transition-opacity"
+                title="Docker"
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                  class="w-6 h-6"
+                >
+                  <path
+                    d="M13.84 10.74H16v2.14h-2.16v-2.14zm-2.38 0h2.16v2.14h-2.16v-2.14zm-2.38 0h2.16v2.14H9.08v-2.14zm-2.38 0h2.16v2.14H6.7v-2.14zm2.38-2.32h2.16v2.14H9.08V8.42zm2.38 0h2.16v2.14h-2.16V8.42zm-2.38-2.32h2.16v2.14H9.08V6.1zM22.45 11.09c-.2-.14-.66-.28-1.2-.2a3.22 3.22 0 00-1.52.72 4.86 4.86 0 00-.98-1.6l-.22-.2-.2.22a4.42 4.42 0 00-.9 1.46 8.92 8.92 0 00-.56 2.1H1.53a.25.25 0 00-.24.28 8.47 8.47 0 001.14 3.24c1.22 1.86 3.22 2.8 5.98 2.8 5.98 0 10.4-2.76 12.16-7.56.66.04 2.08-.02 2.42-1.3.02-.06.18-.72-.54-1.06z"
+                  />
+                </svg>
+              </a>
             </div>
           </div>
         </div>
       </div>
-    </div>
+
+      <div v-if="activeTab === 'language'" class="pref-form">
+        <div class="pref-language">
+          <button v-for="locale in i18nStore.availableLocales" :key="locale"
+            :aria-pressed="i18nStore.currentLocale === locale" @click="i18nStore.setLocale(locale, true)">
+            <span>{{ LOCALE_FLAGS[locale] }}　{{ LOCALE_LABELS[locale] }}</span>
+          </button>
+        </div>
+        <small>{{ $t('settings.language.tip') }}</small>
+      </div>
+    </SettingsShell>
+    <WallpaperLibrary v-model:show="showWallpaperLibrary" @select="handleWallpaperSelect" />
   </OverlayMotion>
   <PasswordConfirmModal
     v-model:show="showPasswordConfirm"
@@ -3983,6 +2954,10 @@ document.querySelector('.card-item').addEventListener('click', () => {
 </template>
 
 <style scoped>
+.pref-form small.weather-status {
+  color: var(--accent);
+  font-weight: 600;
+}
 .night-settings {
   color: #f8fafc;
 }
@@ -4016,42 +2991,11 @@ document.querySelector('.card-item').addEventListener('click', () => {
 .night-settings :deep(.text-gray-500),
 .night-settings :deep(.text-gray-400) {
   color: #f8fafc !important;
-  text-shadow: 0 0 2px rgba(255, 255, 255, 0.6);
 }
 .night-settings :deep(.border-gray-100),
 .night-settings :deep(.border-gray-200),
 .night-settings :deep(.border-gray-300),
 .night-settings :deep(.border-gray-400) {
   border-color: rgba(255, 255, 255, 0.12) !important;
-}
-.night-settings :deep(input::placeholder),
-.night-settings :deep(textarea::placeholder) {
-  color: rgba(248, 250, 252, 0.6);
-}
-.glass-panel,
-.glass-card,
-.glass-chip {
-  background-color: rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid rgba(255, 255, 255, 0.2);
-}
-.glass-chip:hover {
-  background-color: rgba(255, 255, 255, 0.12);
-}
-.night-settings :deep(.glass-panel),
-.night-settings :deep(.glass-card),
-.night-settings :deep(.glass-chip) {
-  color: #f8fafc;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.55);
-}
-.selected-outline {
-  border: 2px solid rgba(255, 255, 255, 0.95);
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.12);
-  font-weight: 700;
-}
-.selectable-outline:focus-visible,
-.selectable-outline:active {
-  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.95);
 }
 </style>

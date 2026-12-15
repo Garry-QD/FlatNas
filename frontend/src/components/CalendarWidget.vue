@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/no-mutating-props */
-import { ref, computed, onMounted, onUnmounted, watch } from "vue";
+import { ref, computed, onMounted, onUnmounted } from "vue";
 import type { WidgetConfig } from "@/types";
 import { useMainStore } from "../stores/main";
 import { Lunar, Solar, HolidayUtil } from "lunar-javascript";
@@ -8,21 +8,8 @@ import { Lunar, Solar, HolidayUtil } from "lunar-javascript";
 const props = defineProps<{ widget: WidgetConfig }>();
 const store = useMainStore();
 
-// Default to 'day' if not set
-if (!props.widget.data) {
-  props.widget.data = { style: "day" };
-}
-
-// Ensure reactivity if data is replaced
-watch(
-  () => props.widget.data,
-  (newVal) => {
-    if (!newVal) {
-      props.widget.data = { style: "day" };
-    }
-  },
-  { deep: true },
-);
+// Rendering the default style must leave the saved widget unchanged.
+const currentStyle = computed(() => props.widget.data?.style || "day");
 
 // Reactive date
 const now = ref(new Date());
@@ -30,19 +17,19 @@ let timer: number | null = null;
 
 onMounted(() => {
   // Sync with minute
-  setTimeout(
+  timer = window.setTimeout(
     () => {
       now.value = new Date();
-      timer = setInterval(() => {
+      timer = window.setInterval(() => {
         now.value = new Date();
-      }, 60000) as unknown as number;
+      }, 60000);
     },
     (60 - new Date().getSeconds()) * 1000,
   );
 });
 
 onUnmounted(() => {
-  if (timer) clearInterval(timer);
+  if (timer !== null) window.clearTimeout(timer);
 });
 
 // Day View Data
@@ -223,7 +210,7 @@ const isHovered = ref(false);
       @click.stop="toggleStyle"
       class="absolute top-2 right-2 z-20 opacity-0 group-hover:opacity-100 transition-opacity p-1.5 rounded-full hover:bg-black/10 active:scale-95"
       title="切换视图"
-      :class="widget.data?.style !== 'day' ? 'text-white/70' : 'text-white'"
+      :class="currentStyle !== 'day' ? 'text-white/70' : 'text-white'"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -242,7 +229,7 @@ const isHovered = ref(false);
     </button>
 
     <div
-      v-if="widget.data?.style === 'day'"
+      v-if="currentStyle === 'day'"
       class="w-full h-full flex flex-row cursor-pointer relative overflow-hidden"
       @click="toggleStyle"
     >
@@ -358,8 +345,8 @@ const isHovered = ref(false);
             }}</span>
             <span
               v-if="
-                widget.data?.style === 'month-lunar' ||
-                (widget.data?.style === 'month-memorial' &&
+                currentStyle === 'month-lunar' ||
+                (currentStyle === 'month-memorial' &&
                   (d.origin === 'holiday' || d.origin === 'solarFest' || d.origin === 'lunarFest'))
               "
               class="text-[9px] md:text-[11px] opacity-80 mt-0 whitespace-nowrap"

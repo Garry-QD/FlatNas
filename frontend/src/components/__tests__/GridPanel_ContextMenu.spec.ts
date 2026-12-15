@@ -25,17 +25,6 @@ vi.mock("vue-draggable-plus", () => ({
   },
 }));
 
-vi.mock("grid-layout-plus", () => ({
-  GridLayout: {
-    template: '<div class="grid-layout-stub"><slot /></div>',
-    props: ["layout", "col-num", "row-height", "is-draggable", "is-resizable", "vertical-compact", "use-css-transforms", "margin"],
-  },
-  GridItem: {
-    template: '<div class="grid-item"><slot /></div>',
-    props: ["x", "y", "w", "h", "i", "drag-allow-from", "drag-ignore-from"],
-  },
-}));
-
 vi.mock("../../composables/useWallpaperRotation", () => ({
   useWallpaperRotation: () => ({ apiUpdateError: ref(""), resetError: vi.fn() }),
 }));

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /* eslint-disable vue/no-mutating-props */
-import { ref, nextTick, watch, onMounted, computed } from "vue";
+import { ref, nextTick, watch, computed } from "vue";
 import { useStorage } from "@vueuse/core";
 import type { WidgetConfig, BookmarkItem, BookmarkCategory } from "@/types";
 import { useMainStore } from "../stores/main";
@@ -41,7 +41,8 @@ const filteredData = computed(() => {
     .filter((cat: BookmarkCategory | null) => cat !== null) as BookmarkCategory[];
 });
 
-// Local Backup
+// Keep the last nonempty backup for recovery. An empty server list can be an
+// intentional deletion from a different device and must not be republished.
 const localBackup = useStorage<BookmarkCategory[]>(
   `flatnas-bookmark-backup-${props.widget.id}`,
   [],
@@ -54,12 +55,6 @@ watch(
   },
   { deep: true },
 );
-
-onMounted(() => {
-  if ((!props.widget.data || !Array.isArray(props.widget.data) || props.widget.data.length === 0) && localBackup.value.length > 0) {
-    props.widget.data = localBackup.value;
-  }
-});
 
 const activeCategoryId = ref<string | null>(null);
 const activeCategory = ref<BookmarkCategory | null>(null);

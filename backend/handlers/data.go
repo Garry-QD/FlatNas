@@ -1099,6 +1099,12 @@ func SaveMemo(c *gin.Context) {
 			nextMode = "simple"
 		}
 	}
+	if payload.Content == current.Content && nextMode == current.Mode {
+		body := gin.H{"success": true, "data": current, "unchanged": true}
+		memoSaveIdempotencySet(idempotencyKey, http.StatusOK, body)
+		c.JSON(http.StatusOK, body)
+		return
+	}
 	next := MemoFileData{
 		Content:  payload.Content,
 		ServerTS: nextTS,
@@ -1121,6 +1127,38 @@ func SaveMemo(c *gin.Context) {
 }
 
 // computeWidgetDiff 比对新旧 widgets，返回变化的 ID、删除的 ID 和结构是否变化
+// Only widget bodies can be reconstructed from the batch endpoint. Keep order,
+// layout, settings, feeds and every other persisted field in the navigation version.
+func navigationSnapshot(data map[string]interface{}) string {
+	snapshot := make(map[string]interface{}, len(data))
+	for key, value := range data {
+		switch key {
+		case "version", "navVersion":
+			continue
+		case "widgets":
+			if list, ok := value.([]interface{}); ok {
+				layout := make([]interface{}, 0, len(list))
+				for _, item := range list {
+					if widget, ok := item.(map[string]interface{}); ok {
+						fields := make(map[string]interface{})
+						for k, v := range widget {
+							if k != "widgetVersion" && k != "data" {
+								fields[k] = v
+							}
+						}
+						item = fields
+					}
+					layout = append(layout, item)
+				}
+				value = layout
+			}
+		}
+		snapshot[key] = value
+	}
+	encoded, _ := json.Marshal(snapshot)
+	return string(encoded)
+}
+
 func computeWidgetDiff(oldData, newData map[string]interface{}) (changed []string, deleted []string, structureChanged bool) {
 	extractWidgets := func(data map[string]interface{}) map[string]interface{} {
 		result := make(map[string]interface{})
@@ -1160,12 +1198,7 @@ func computeWidgetDiff(oldData, newData map[string]interface{}) (changed []strin
 		}
 	}
 
-	// 结构变化：groups 变化 或 widget ID 集合变化（有新增或删除）
-	oldGroupsJSON, _ := json.Marshal(oldData["groups"])
-	newGroupsJSON, _ := json.Marshal(newData["groups"])
-	structureChanged = string(oldGroupsJSON) != string(newGroupsJSON) || len(deleted) > 0 ||
-		len(newWidgets) != len(oldWidgets)
-
+	structureChanged = navigationSnapshot(oldData) != navigationSnapshot(newData)
 	return changed, deleted, structureChanged
 }
 
@@ -1222,11 +1255,12 @@ func saveDataInternal(c *gin.Context, isImport bool) {
 		return
 	}
 	newVersion := existingVersion + 1
-	newNavVersion := existingNavVersion + 1
+	newNavVersion := existingNavVersion
 	payload["version"] = newVersion
 	payload["navVersion"] = newNavVersion
 
 	// 保留各组件已有 widgetVersion，并对变更组件递增；memo 独立存储，避免大配置保存覆盖备忘录数据
+	updatedVersions := make(map[string]int64)
 	existingWidgetMap := make(map[string]map[string]interface{})
 	if existingWidgets, ok := existingData["widgets"].([]interface{}); ok {
 		for _, ew := range existingWidgets {
@@ -1264,9 +1298,15 @@ func saveDataInternal(c *gin.Context, isImport bool) {
 				newDataBytes, _ := json.Marshal(iwm["data"])
 				if wType != "memo" && string(oldDataBytes) != string(newDataBytes) {
 					iwm["widgetVersion"] = oldWVer + 1
-				} else if normalizeVersion(iwm["widgetVersion"]) < oldWVer {
+					updatedVersions[wid] = oldWVer + 1
+				} else if _, exists := oldWm["widgetVersion"]; exists {
 					iwm["widgetVersion"] = oldWVer
+				} else {
+					delete(iwm, "widgetVersion")
 				}
+			} else {
+				delete(iwm, "widgetVersion")
+				updatedVersions[wid] = 0
 			}
 			incomingWidgets[i] = iwm
 		}
@@ -1359,6 +1399,16 @@ func saveDataInternal(c *gin.Context, isImport bool) {
 	}
 	normalizeEmbeddedAssetRefs(payload)
 
+	changedWidgets, deletedWidgets, structureChanged := computeWidgetDiff(existingData, payload)
+	if !structureChanged && len(changedWidgets) == 0 && newToken == "" && !isImport {
+		c.JSON(http.StatusOK, gin.H{"success": true, "version": existingVersion, "navVersion": existingNavVersion, "unchanged": true})
+		return
+	}
+	if structureChanged || newNavVersion == 0 {
+		newNavVersion++
+		payload["navVersion"] = newNavVersion
+	}
+
 	if err := utils.WriteJSON(userFile, payload); err != nil {
 		log.Printf("SaveData 写入文件失败 user=%s file=%s err=%v elapsed=%dms", username, userFile, err, time.Since(start).Milliseconds())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save data"})
@@ -1380,11 +1430,10 @@ func saveDataInternal(c *gin.Context, isImport bool) {
 	}
 
 	if b := ws.GetBroadcaster(); b != nil {
-		changedWidgets, deletedWidgets, structureChanged := computeWidgetDiff(existingData, payload)
 		ws.BroadcastDataUpdated(b.Manager, username, newVersion, changedWidgets, deletedWidgets, structureChanged)
 	}
 
-	resp := gin.H{"success": true, "version": newVersion, "navVersion": newNavVersion}
+	resp := gin.H{"success": true, "version": newVersion, "navVersion": newNavVersion, "widgetVersions": updatedVersions}
 	if newToken != "" {
 		resp["token"] = newToken
 	}

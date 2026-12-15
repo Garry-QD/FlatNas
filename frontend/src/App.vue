@@ -444,7 +444,7 @@ onMounted(() => {
   // Poll for updates every 18 hours
   setInterval(
     () => {
-      store.fetchData();
+      if (!store.isLogged) store.fetchData();
     },
     18 * 60 * 60 * 1000,
   );
@@ -586,7 +586,7 @@ onMounted(() => {
     <button
       v-if="showBackToTop"
       @click="scrollToTop"
-      class="fixed bottom-6 right-6 z-[100] w-12 h-12 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-white shadow-lg flex items-center justify-center hover:bg-white/40 active:scale-95 transition-all cursor-pointer"
+      class="back-to-top fixed bottom-6 right-6 z-[39] w-12 h-12 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-white shadow-lg flex items-center justify-center hover:bg-white/40 active:scale-95 transition-all cursor-pointer"
       title="返回首页"
     >
       <svg
@@ -614,10 +614,14 @@ onMounted(() => {
 
 <style>
 .network-indicator-wrapper {
+  pointer-events: none;
   position: fixed;
-  top: 12px;
-  right: 12px;
-  z-index: 101;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
+  z-index: 39;
+}
+body:has(.touch-toolbar) .back-to-top {
+  bottom: calc(80px + env(safe-area-inset-bottom));
 }
 
 .fade-enter-active,

@@ -252,7 +252,7 @@ const updateTempInput = (key: string, value: string) => {
   tempInputs.value[key] = value;
 };
 
-const confirmTempInput = (w: { data?: Record<string, any> }, field: string, key: string) => {
+const confirmTempInput = (w: { data?: Record<string, unknown> }, field: string, key: string) => {
   if (tempInputs.value[key] !== undefined) {
     if (!w.data) w.data = {};
     w.data[field] = tempInputs.value[key];
@@ -394,16 +394,16 @@ const uploadMusic = async (event: Event) => {
     @close="close"
   >
     <div
-      class="backdrop-blur-xl rounded-2xl shadow-2xl w-full overflow-hidden"
+      class="add-canvas-panel flex flex-col max-h-[calc(100dvh-2rem)] backdrop-blur-xl rounded-2xl shadow-2xl w-full overflow-hidden"
       :class="isNightDaylightMode ? 'night-settings bg-slate-900/60 text-slate-100 border border-white/10' : 'bg-white/90'"
     >
-      <div class="px-6 py-4 border-b border-gray-100 flex items-center justify-between bg-gray-50/50 gap-4">
-        <div class="min-w-0">
+      <div class="shrink-0 px-2 sm:px-6 py-2 sm:py-4 border-b border-gray-100 flex items-center justify-between bg-gray-50/50 gap-4">
+        <div class="min-w-0 hidden sm:block">
           <h3 class="text-lg font-bold text-gray-900">添加与管理组件 / 卡片</h3>
           <p class="text-xs text-gray-500 mt-0.5">卡片与组件可任意放入同一网格，也可统一管理单开与多开组件</p>
         </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <div class="flex bg-gray-100 p-1 rounded-xl text-xs font-bold">
+        <div class="flex items-center gap-2 shrink-0 max-sm:w-full">
+          <div class="add-tabs max-sm:flex-1 flex bg-gray-100 p-1 rounded-xl text-xs font-bold">
             <button
               type="button"
               @click="activeTab = 'canvas'"
@@ -435,6 +435,7 @@ const uploadMusic = async (event: Event) => {
           <button
             type="button"
             @click="close"
+            aria-label="关闭添加面板"
             class="w-8 h-8 rounded-full text-gray-400 hover:text-gray-700 hover:bg-gray-200/70 flex items-center justify-center text-xl leading-none transition-colors"
           >
             &times;
@@ -456,7 +457,7 @@ const uploadMusic = async (event: Event) => {
               </option>
             </select>
           </div>
-          <div class="flex items-center gap-2 shrink-0">
+          <div class="add-actions flex items-center gap-2 shrink-0">
             <button
               type="button"
               @click="handleCreateCard"
@@ -1533,6 +1534,12 @@ const uploadMusic = async (event: Event) => {
 </template>
 
 <style scoped>
+.add-canvas-panel > .overflow-y-auto { overscroll-behavior: contain; }
+@media (max-width: 639px) {
+  .add-canvas-panel > .overflow-y-auto { padding: 12px; }
+  .add-tabs button, .add-actions button { padding-inline: 4px; min-height: 40px; flex: auto; }
+  .add-canvas-panel :is(input, select) { min-width: 0; }
+}
 .night-settings {
   color: #f8fafc;
 }

@@ -1,30 +1,18 @@
 <script setup lang="ts">
 /* eslint-disable vue/no-mutating-props */
-import { ref, onMounted, onUnmounted, computed, watch } from "vue";
+import { ref, onMounted, onUnmounted, computed } from "vue";
 import type { WidgetConfig } from "@/types";
 import { useMainStore } from "../stores/main";
 
 const props = defineProps<{ widget: WidgetConfig }>();
 const store = useMainStore();
 
-// Default style
-if (!props.widget.data) {
-  props.widget.data = { style: "digital" };
-}
-
-watch(
-  () => props.widget.data,
-  (newVal) => {
-    if (!newVal) {
-      props.widget.data = { style: "digital" };
-    }
-  },
-  { deep: true },
-);
+// Rendering the default style must leave the saved widget unchanged.
+const currentStyle = computed(() => props.widget.data?.style || "digital");
 
 const styles = ["digital", "analog", "retro"];
 const styleIndex = computed(() => {
-  const s = props.widget.data?.style || "digital";
+  const s = currentStyle.value;
   return styles.indexOf(s) === -1 ? 0 : styles.indexOf(s);
 });
 
@@ -87,17 +75,17 @@ const hourDeg = computed(() => hours.value * 30);
   <div
     class="w-full h-full relative group transition-all overflow-hidden rounded-2xl border border-white/10"
     :class="[
-      widget.data?.style === 'digital'
+      currentStyle === 'digital'
         ? `backdrop-blur hover:bg-black/30 ${!widget.textColor ? 'text-white' : ''}`
-        : widget.data?.style === 'retro'
+        : currentStyle === 'retro'
           ? `${!widget.textColor ? 'text-gray-900' : ''} border-[#8b5a2b]`
           : `${!widget.textColor ? 'text-gray-800' : ''}`,
     ]"
     :style="{
       backgroundColor:
-        widget.data?.style === 'digital'
+        currentStyle === 'digital'
           ? `rgba(0, 0, 0, ${widget.opacity ?? 0.2})`
-          : widget.data?.style === 'retro'
+          : currentStyle === 'retro'
             ? `rgba(232, 220, 196, ${widget.opacity ?? 1})`
             : `rgba(255, 255, 255, ${widget.opacity ?? 0.9})`,
       color: widget.textColor
@@ -108,7 +96,7 @@ const hourDeg = computed(() => hours.value * 30);
       @click.stop="toggleStyle"
       class="absolute top-2 right-2 z-20 opacity-0 group-hover:opacity-100 transition-opacity p-1.5 rounded-full hover:bg-black/10 active:scale-95"
       title="切换风格"
-      :class="widget.data?.style === 'digital' ? 'text-white' : 'text-gray-600'"
+      :class="currentStyle === 'digital' ? 'text-white' : 'text-gray-600'"
     >
       <svg
         xmlns="http://www.w3.org/2000/svg"
@@ -128,7 +116,7 @@ const hourDeg = computed(() => hours.value * 30);
 
     <!-- Digital Style -->
     <div
-      v-if="widget.data?.style === 'digital'"
+      v-if="currentStyle === 'digital'"
       class="w-full h-full flex flex-col items-center justify-center"
     >
       <div class="text-4xl font-mono font-bold">{{ timeStr }}</div>
@@ -137,7 +125,7 @@ const hourDeg = computed(() => hours.value * 30);
 
     <!-- Analog Style (Modern) -->
     <div
-      v-else-if="widget.data?.style === 'analog'"
+      v-else-if="currentStyle === 'analog'"
       class="w-full h-full flex items-center justify-center p-2"
     >
       <div class="relative w-full max-w-[140px] aspect-square">
@@ -198,7 +186,7 @@ const hourDeg = computed(() => hours.value * 30);
 
     <!-- Retro Style (Pocket Watch) -->
     <div
-      v-else-if="widget.data?.style === 'retro'"
+      v-else-if="currentStyle === 'retro'"
       class="w-full h-full flex items-center justify-center p-2"
     >
       <div class="relative w-full max-w-[140px] aspect-square">

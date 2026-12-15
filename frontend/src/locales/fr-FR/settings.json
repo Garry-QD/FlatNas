@@ -1,4 +1,10 @@
 {
+  "ambient": {
+    "loading": "Consultation de la météo Amap…",
+    "missing": "Ajoutez une clé Amap dans les paramètres météo.",
+    "unavailable": "Localisation ou météo Amap temporairement indisponible.",
+    "egress": "IP publique du serveur"
+  },
   "title": "Paramètres",
   "tabs": {
     "style": "Apparence et mise en page",
@@ -100,7 +106,7 @@
     "dayMode": "Mode diurne",
     "dayModeDesc": "Jour 6h00-18h00, Nuit 18h00-6h00 ajustement automatique du masque à",
     "weatherEffect": "Effet météo",
-    "weatherEffectDesc": "Activer automatiquement l'effet de pluie en arrière-plan par temps de pluie",
+    "weatherEffectDesc": "Météo Amap par IP toutes les heures. Les effets plein écran de pluie, neige et brouillard sollicitent le CPU et le GPU et consomment plus de batterie sur mobile.",
     "setAsWallpaper": "Définir comme fond d'écran",
     "topBarLayout": "Disposition de la barre supérieure",
     "standardLayout": "Standard",
@@ -601,7 +607,7 @@
     "dayModeSection": "Mode jour",
     "dayModeDescFull": "Jour 6h00-18h00, nuit 18h00-6h00 ajuste automatiquement le masque à",
     "weatherEffectSection": "Effets météo ambiants",
-    "weatherEffectDescFull": "Activer automatiquement l'effet de pluie en arrière-plan par temps pluvieux",
+    "weatherEffectDescFull": "Météo Amap par IP toutes les heures. Les effets plein écran de pluie, neige et brouillard sollicitent le CPU et le GPU et consomment plus de batterie sur mobile.",
     "bgImageLabel": "Image de fond",
     "uploadMusicBtn": "Uploader de la musique",
     "refreshingList": "Actualisation...",

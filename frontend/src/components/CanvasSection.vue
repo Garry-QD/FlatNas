@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from "vue";
-import { GridLayout, GridItem } from "grid-layout-plus";
 import type { NavGroup, NavItem, WidgetConfig } from "@/types";
 import { useMainStore } from "@/stores/main";
 import {
@@ -10,12 +9,16 @@ import {
   getCardGridKey,
   getWidgetGridKey,
   getDefaultCardGridSize,
+  horizontalCardLength,
+  MIN_CARD_LENGTH,
+  MAX_CARD_LENGTH,
   FREE_CANVAS_GROUP_ID,
 } from "@/utils/gridLayout";
 import { isMultiOpenWidgetType } from "@/utils/widgetRegistry";
 import CanvasCard, { type ContainerStatusInfo } from "./CanvasCard.vue";
 import CanvasWidgetRenderer, { type IpInfoState } from "./CanvasWidgetRenderer.vue";
 import SizeSelector, { type AnchorRect } from "./SizeSelector.vue";
+import TouchItemEditor from "./TouchItemEditor.vue";
 
 const props = defineProps<{
   sectionId: string;
@@ -37,7 +40,6 @@ const props = defineProps<{
   activeResizeKey: string | null;
   isDropTarget?: boolean;
   draggedItemKey?: string | null;
-  isCrossDraggingOut?: boolean;
   // Shared card/widget helpers from GridPanel
   getContainerStatus: (item: NavItem) => ContainerStatusInfo | undefined;
   isItemUpdating: (item: NavItem) => boolean;
@@ -66,6 +68,7 @@ const emit = defineEmits<{
   (e: "delete-card", cardId: string): void;
   (e: "remove-widget", widget: WidgetConfig): void;
   (e: "card-click", item: NavItem): void;
+  (e: "edit-card", item: NavItem, sectionId: string): void;
   (e: "card-contextmenu", event: MouseEvent, item: NavItem, groupId?: string): void;
   (e: "card-contextmenu-pointerdown", event: MouseEvent, item: NavItem, groupId?: string): void;
   (e: "card-pointerdown", event: PointerEvent, item: NavItem, groupId?: string): void;
@@ -76,62 +79,35 @@ const emit = defineEmits<{
   (e: "card-touchend"): void;
   (e: "open-backup", url: string | { name?: string; url: string }): void;
   (e: "item-drag-pointerdown", event: PointerEvent, item: CanvasGridItem): void;
-  (e: "layout-synced", sectionId: string, layout: CanvasGridItem[]): void;
-  (e: "register-grid-el", sectionId: string, el: HTMLElement | null): void;
 }>();
 
 const store = useMainStore();
 const gridWrapperRef = ref<HTMLElement | null>(null);
 const outerGridMeasureRef = ref<HTMLElement | null>(null);
 const outerGridWidth = ref(0);
-const isMountedReady = ref(false);
 let outerGridResizeObserver: ResizeObserver | null = null;
-const gridLayoutRef = ref<{
-  state?: {
-    isDragging?: boolean;
-    placeholder?: { x: number; y: number; w: number; h: number; i: string | number };
-  };
-} | null>(null);
-const layoutData = ref<CanvasGridItem[]>([]);
-const isGridAlive = ref(true);
 const resizeAnchorRect = ref<AnchorRect | null>(null);
-let skipNextLayoutSave = false;
-let isInternalUpdate = false;
-
-const clearDragPlaceholder = () => {
-  const reset = () => {
-    const gl = gridLayoutRef.value;
-    if (gl?.state) {
-      gl.state.isDragging = false;
-      if (gl.state.placeholder) {
-        gl.state.placeholder.x = 0;
-        gl.state.placeholder.y = 0;
-        gl.state.placeholder.w = 0;
-        gl.state.placeholder.h = 0;
-        gl.state.placeholder.i = "";
-      }
-    }
-  };
-  reset();
-  nextTick(reset);
-  window.setTimeout(reset, 32);
-};
-
+const preview = ref<Partial<Record<GroupSliderField, number>>>({});
+const showReflow = ref(false);
+const showTools = ref(false);
+const horizontal = computed(() => !props.isFreeCanvas &&
+  (props.group?.cardLayout || store.appConfig.cardLayout) === "horizontal");
+const minCardCols = computed(() => horizontal.value ? 1 : 0.5);
 const isCollapsed = computed(() => !props.isFreeCanvas && !!props.group?.collapsed);
 
 const effectiveGridGap = computed(() =>
-  props.group?.gridGap ?? store.appConfig.gridGap ?? props.gridMargin[0],
+  preview.value.gridGap ?? props.group?.gridGap ?? store.appConfig.gridGap ?? props.gridMargin[0],
 );
 
 const hasCustomGroupMetrics = computed(
   () =>
     !props.isFreeCanvas &&
     !!props.group &&
-    (props.group.cardSize !== undefined || props.group.gridGap !== undefined),
+    (preview.value.cardSize !== undefined || props.group.cardSize !== undefined),
 );
 
 const effectiveMargin = computed<[number, number]>(() => {
-  if (hasCustomGroupMetrics.value) {
+  if (hasCustomGroupMetrics.value || preview.value.gridGap !== undefined || props.group?.gridGap !== undefined) {
     const rawGap = effectiveGridGap.value;
     const gap = props.isHandheld ? Math.min(rawGap, 16) : rawGap;
     return [gap, gap];
@@ -140,11 +116,11 @@ const effectiveMargin = computed<[number, number]>(() => {
 });
 
 const effectiveCardSize = computed(() =>
-  props.group?.cardSize ?? store.appConfig.cardSize ?? 120,
+  preview.value.cardSize ?? props.group?.cardSize ?? store.appConfig.cardSize ?? 120,
 );
 
 const effectiveIconSize = computed(() =>
-  props.group?.iconSize ?? store.appConfig.iconSize ?? 48,
+  preview.value.iconSize ?? props.group?.iconSize ?? store.appConfig.iconSize ?? 48,
 );
 
 const cardScaleFactor = computed(() => {
@@ -153,11 +129,16 @@ const cardScaleFactor = computed(() => {
   return effectiveCardSize.value / baseCardSize;
 });
 
+const customCardLength = computed(() => preview.value.cardLength ?? props.group?.cardLength);
+const targetCardLength = computed(() => horizontalCardLength(customCardLength.value, effectiveCardSize.value));
 const effectiveRowHeight = computed(() => {
-  if (hasCustomGroupMetrics.value) {
-    return Math.max(48, Math.round(props.rowHeight * cardScaleFactor.value));
+  const height = Math.max(48, Math.round(props.rowHeight * cardScaleFactor.value));
+  // Keep large card sizes from turning a single row into a square on narrow screens.
+  if (horizontal.value && !props.widgets.length) {
+    const width = Math.min(targetCardLength.value, (outerGridWidth.value || 1280) - 2 * effectiveMargin.value[0]);
+    return Math.min(height, Math.max(80, Math.round(width / 2.4)));
   }
-  return props.rowHeight;
+  return height;
 });
 
 const scaledRowHeight = computed(() => {
@@ -170,13 +151,17 @@ const getSlotMetrics = () => {
   const baseWidth = outerGridWidth.value > 0 ? outerGridWidth.value : 1280;
   const defaultGap = props.gridMargin[0];
   const naturalSlotW = Math.max(24, (baseWidth - defaultGap * (baseSubCols + 1)) / baseSubCols);
-  const targetSlotW = Math.max(24, naturalSlotW * cardScaleFactor.value);
   const gap = effectiveMargin.value[0];
+  const targetSlotW = Math.max(24, naturalSlotW * cardScaleFactor.value);
   return { baseSubCols, baseWidth, targetSlotW, gap };
 };
 
 const effectiveSubCols = computed<number>(() => {
   const { baseSubCols, baseWidth, targetSlotW, gap } = getSlotMetrics();
+  if (horizontal.value) {
+    const count = Math.floor((baseWidth - gap) / (targetCardLength.value + gap));
+    return (props.deviceKey === "mobile" ? 1 : Math.max(1, count)) * props.gridScale;
+  }
   if (!hasCustomGroupMetrics.value || props.deviceKey === "mobile") {
     return baseSubCols;
   }
@@ -186,42 +171,54 @@ const effectiveSubCols = computed<number>(() => {
 const effectiveColNum = computed<number>(() => effectiveSubCols.value / props.gridScale);
 
 const gridLayoutWidth = computed<number | undefined>(() => {
-  if (!hasCustomGroupMetrics.value || props.deviceKey === "mobile") {
+  if (horizontal.value) {
+    if (props.deviceKey === "mobile" && !customCardLength.value) return undefined;
+    const gap = effectiveMargin.value[0];
+    return Math.min(outerGridWidth.value || 1280, effectiveColNum.value * (targetCardLength.value + gap) + gap);
+  }
+  if (props.deviceKey === "mobile" || (!hasCustomGroupMetrics.value && effectiveMargin.value === props.gridMargin)) {
     return undefined;
   }
   const { targetSlotW, gap } = getSlotMetrics();
   const cols = effectiveSubCols.value;
-  return Math.round(targetSlotW * cols + gap * (cols + 1));
+  return Math.min(outerGridWidth.value || 1280, Math.round(targetSlotW * cols + gap * (cols + 1)));
 });
 
-const onGroupSliderInput = (
-  field: "gridGap" | "cardSize" | "iconSize",
-  event: Event,
-) => {
+type GroupSliderField = "gridGap" | "cardSize" | "cardLength" | "iconSize";
+
+const onGroupSliderInput = (field: GroupSliderField, event: Event) => {
   if (!props.group || props.isFreeCanvas) return;
   const val = parseInt((event.target as HTMLInputElement).value, 10);
   if (!Number.isFinite(val)) return;
+  preview.value[field] = val;
+};
+
+const onGroupSliderCommit = (field: GroupSliderField) => {
+  const val = preview.value[field];
+  if (val === undefined) return;
   store.updateGroup(props.sectionId, { [field]: val });
+  delete preview.value[field];
+  if (field !== "iconSize") showReflow.value = true;
 };
 
-const onGroupSliderCommit = () => {
-  store.markDirty();
-  void store.saveData();
+const resetCardLength = () => {
+  if (customCardLength.value == null) return;
+  delete preview.value.cardLength;
+  store.updateGroup(props.sectionId, { cardLength: undefined });
+  showReflow.value = true;
 };
 
-type GroupSliderField = "gridGap" | "cardSize" | "iconSize";
+type GroupSlider = {
+  field: GroupSliderField;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  widthClass: string;
+};
 
-const groupSliderConfigs = computed<
-  Array<{
-    field: GroupSliderField;
-    label: string;
-    min: number;
-    max: number;
-    step: number;
-    value: number;
-    widthClass: string;
-  }>
->(() => [
+const groupSliderConfigs = computed(() => ([
   {
     field: "gridGap",
     label: "卡片间距",
@@ -241,6 +238,15 @@ const groupSliderConfigs = computed<
     widthClass: "w-11",
   },
   {
+    field: "cardLength",
+    label: "卡片长度",
+    min: MIN_CARD_LENGTH,
+    max: MAX_CARD_LENGTH,
+    step: 1,
+    value: targetCardLength.value,
+    widthClass: "w-11",
+  },
+  {
     field: "iconSize",
     label: "图标大小",
     min: 20,
@@ -249,7 +255,7 @@ const groupSliderConfigs = computed<
     value: effectiveIconSize.value,
     widthClass: "w-10",
   },
-]);
+] satisfies GroupSlider[]).filter(slider => slider.field !== "cardLength" || horizontal.value));
 
 const editingSliderField = ref<GroupSliderField | null>(null);
 const editingSliderDraft = ref("");
@@ -275,8 +281,8 @@ const commitSliderNumberEdit = (field: GroupSliderField, min: number, max: numbe
   editingSliderField.value = null;
   if (!props.group || props.isFreeCanvas || rawStr === "" || !Number.isFinite(parsed)) return;
   const clamped = Math.min(max, Math.max(min, Math.round(parsed)));
-  store.updateGroup(props.sectionId, { [field]: clamped });
-  onGroupSliderCommit();
+  preview.value[field] = clamped;
+  onGroupSliderCommit(field);
 };
 
 const cancelSliderNumberEdit = () => {
@@ -284,13 +290,18 @@ const cancelSliderNumberEdit = () => {
 };
 
 const scaleGridValue = (value: number) => Math.round(value * props.gridScale);
-const unscaleGridValue = (value: number) => Math.round(value) / props.gridScale;
 
+const fullWidthOnPhone = new Set(["clockweather", "calendar", "rss", "iframe", "todo", "memo", "bookmarks", "hot"]);
 const getItemMinSize = (item: { kind?: "widget" | "card"; widget?: WidgetConfig }) => {
+  if (item.kind === "card") return { minCols: minCardCols.value, minRows: 0.5 };
   if (item.kind === "widget" && item.widget?.type === "docker") {
     return { minCols: 1, minRows: 2 };
   }
-  return { minCols: 0.5, minRows: 0.5 };
+  if (props.isHandheld && item.widget?.type === "calculator") {
+    return { minCols: 1, minRows: 2 };
+  }
+  const fullWidth = props.deviceKey === "mobile" && item.widget && fullWidthOnPhone.has(item.widget.type);
+  return { minCols: fullWidth ? 1 : 0.5, minRows: 0.5 };
 };
 
 const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
@@ -301,30 +312,9 @@ const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
     const spec = w.layouts?.[key];
     const minSize = getItemMinSize({ kind: "widget", widget: w });
     let width = Math.max(minSize.minCols, spec?.w ?? (key === "desktop" ? w.w : undefined) ?? w.colSpan ?? 1);
-    let height = Math.max(minSize.minRows, spec?.h ?? (key === "desktop" ? w.h : undefined) ?? w.rowSpan ?? 1);
-    let x = spec?.x ?? (key === "desktop" ? w.x : undefined);
-    let y = spec?.y ?? (key === "desktop" ? w.y : undefined);
-
-    if (key === "mobile") {
-      if (!spec) {
-        x = undefined;
-        y = undefined;
-      }
-      if (
-        [
-          "clockweather",
-          "calendar",
-          "rss",
-          "iframe",
-          "todo",
-          "memo",
-          "bookmarks",
-          "hot",
-        ].includes(w.type)
-      ) {
-        width = colNum;
-      }
-    }
+    const height = Math.max(minSize.minRows, spec?.h ?? (key === "desktop" ? w.h : undefined) ?? w.rowSpan ?? 1);
+    const x = spec?.x ?? (key === "desktop" ? w.x : undefined);
+    const y = spec?.y ?? (key === "desktop" ? w.y : undefined);
 
     if (width > colNum) width = colNum;
 
@@ -341,20 +331,20 @@ const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
     };
   });
 
+  let repackCards = false;
   const cardInputs = props.cards.map((card) => {
     const spec = card.layouts?.[key];
-    const defaults = getDefaultCardGridSize(props.group, store.appConfig, colNum, key);
-    let width = spec?.w ?? (key === "desktop" ? card.w : undefined) ?? defaults.w;
-    let height = spec?.h ?? (key === "desktop" ? card.h : undefined) ?? defaults.h;
-    let x = spec?.x ?? (key === "desktop" ? card.x : undefined);
-    let y = spec?.y ?? (key === "desktop" ? card.y : undefined);
-
-    if (key === "mobile" && !spec) {
-      x = undefined;
-      y = undefined;
+    const defaults = getDefaultCardGridSize(props.group, store.appConfig, colNum);
+    const savedWidth = spec?.w ?? (key === "desktop" ? card.w : undefined) ?? defaults.w;
+    const width = Math.min(colNum, Math.max(minCardCols.value, savedWidth));
+    const height = spec?.h ?? (key === "desktop" ? card.h : undefined) ?? defaults.h;
+    const x = spec?.x ?? (key === "desktop" ? card.x : undefined);
+    const y = spec?.y ?? (key === "desktop" ? card.y : undefined);
+    // Project old half-width cards in reading order instead of moving every
+    // second card to the end when the horizontal layout widens them.
+    if (horizontal.value && (savedWidth < minCardCols.value || (x ?? 0) + width > colNum)) {
+      repackCards = true;
     }
-    if (width > colNum) width = colNum;
-
     return {
       i: getCardGridKey(card.id),
       kind: "card" as const,
@@ -379,267 +369,40 @@ const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
     return ax - bx;
   });
 
-  const step = 1 / props.gridScale;
-  const anyOverflow = combined.some(
-    (item) =>
-      item.x !== undefined &&
-      item.y !== undefined &&
-      item.x + Math.min(colNum, Math.max(step, item.w ?? 1)) > colNum + 1e-6,
+  const layoutInputs = combined.map(item =>
+    forceReflow || (repackCards && item.kind === "card")
+      ? { ...item, x: undefined, y: undefined }
+      : item,
   );
-  const layoutInputs =
-    forceReflow || anyOverflow
-      ? combined.map((item) => ({
-          ...item,
-          x: undefined,
-          y: undefined,
-        }))
-      : combined;
-
-  return resolveLayoutCollisions(generateSectionLayout(layoutInputs, colNum, props.gridScale), props.gridScale);
+  return generateSectionLayout(layoutInputs, colNum, props.gridScale);
 };
 
-const lastDeviceKey = ref(props.deviceKey);
-const lastColNum = ref(effectiveColNum.value);
+// Resizing the viewport or opening the editor may
+// change this projection, but only an explicit user action writes coordinates.
+const layoutData = computed(() => buildLayoutFromProps());
 
-const rebuildLayout = (allowRemount = false, forceReflow = false) => {
-  const shouldRemount =
-    allowRemount &&
-    props.deviceKey !== lastDeviceKey.value;
-  lastDeviceKey.value = props.deviceKey;
-  lastColNum.value = effectiveColNum.value;
-
-  skipNextLayoutSave = true;
-  layoutData.value = buildLayoutFromProps(forceReflow);
-
-  if (shouldRemount && !isInternalUpdate) {
-    isGridAlive.value = false;
-    nextTick(() => {
-      isGridAlive.value = true;
-      nextTick(() => {
-        emit("register-grid-el", props.sectionId, gridWrapperRef.value);
-      });
-    });
-  }
-};
-
-const reflowCurrentLayout = (persist = false) => {
-  const colNum = effectiveColNum.value;
-  const step = 1 / props.gridScale;
-  const source = layoutData.value.length > 0 ? layoutData.value : buildLayoutFromProps(true);
-  const sorted = [...source].sort((a, b) => a.y - b.y || a.x - b.x);
-  const reflowInputs = sorted.map((item) => {
-    const baseMin = getItemMinSize(item);
-    const rawW =
-      item.kind === "widget"
-        ? item.widget?.layouts?.[props.deviceKey]?.w ??
-          (props.deviceKey === "desktop" ? item.widget?.w : undefined) ??
-          item.widget?.colSpan ??
-          item.w
-        : item.card?.layouts?.[props.deviceKey]?.w ??
-          (props.deviceKey === "desktop" ? item.card?.w : undefined) ??
-          item.w;
-    const width = Math.min(colNum, Math.max(baseMin.minCols, step, rawW || item.w));
-    return {
-      ...item,
-      x: undefined,
-      y: undefined,
-      w: width,
-    };
-  });
-
-  const reflowed = resolveLayoutCollisions(
-    generateSectionLayout(reflowInputs, colNum, props.gridScale),
-    props.gridScale,
-  );
-  if (persist && props.isEditMode && store.isLogged) {
-    persistSectionLayout(reflowed, true);
-  }
-  skipNextLayoutSave = true;
-  layoutData.value = reflowed;
-};
-
-watch(
-  () => [props.widgets, props.cards, effectiveColNum.value, props.deviceKey, props.group?.cardLayout, props.group?.showCardBackground] as const,
-  () => {
-    if (isInternalUpdate) return;
-    const colChanged = effectiveColNum.value !== lastColNum.value;
-    // During edit mode, still rebuild if items were added/removed/moved externally (count or id set changed),
-    // or reflow in reading order when column count changed from cardSize/gridGap sliders;
-    // otherwise preserve active drag coordinates.
-    if (props.isEditMode) {
-      const nextIds = new Set([
-        ...props.widgets.map((w) => getWidgetGridKey(w.id)),
-        ...props.cards.map((c) => getCardGridKey(c.id)),
-      ]);
-      const curIds = new Set(layoutData.value.map((l) => l.i));
-      const sameSet =
-        nextIds.size === curIds.size && [...nextIds].every((id) => curIds.has(id));
-      if (sameSet) {
-        if (colChanged) {
-          lastColNum.value = effectiveColNum.value;
-          reflowCurrentLayout(isMountedReady.value);
-          return;
-        }
-        // Refresh card/widget object references inside existing layoutData without resetting positions
-        const widgetMap = new Map(props.widgets.map((w) => [getWidgetGridKey(w.id), w]));
-        const cardMap = new Map(props.cards.map((c) => [getCardGridKey(c.id), c]));
-        layoutData.value = layoutData.value.map((item) => {
-          if (item.kind === "widget") {
-            const w = widgetMap.get(item.i);
-            return w ? { ...item, widget: w } : item;
-          }
-          const c = cardMap.get(item.i);
-          return c ? { ...item, card: c, group: props.group } : item;
-        });
-        return;
-      }
-    }
-    rebuildLayout(!props.isEditMode, colChanged && isMountedReady.value);
-  },
-  { deep: true, immediate: true },
-);
-
-const scaledLayoutData = computed<CanvasGridItem[]>({
-  get: () =>
-    layoutData.value.map((item) => ({
-      ...item,
-      x: scaleGridValue(item.x),
-      y: scaleGridValue(item.y),
-      w: scaleGridValue(item.w),
-      h: scaleGridValue(item.h),
-    })),
-  set: (next) => {
-    const current = new Map(layoutData.value.map((item) => [item.i, item]));
-    layoutData.value = next.map((item) => {
-      const base = current.get(item.i);
-      const x = unscaleGridValue(item.x);
-      const y = unscaleGridValue(item.y);
-      const w = unscaleGridValue(item.w);
-      const h = unscaleGridValue(item.h);
-      if (base) {
-        return { ...base, x, y, w, h };
-      }
-      return { ...item, x, y, w, h };
-    });
-  },
-});
-
-const persistSectionLayout = (newLayout: CanvasGridItem[], forceSave = false) => {
-  if (!forceSave && skipNextLayoutSave) {
-    skipNextLayoutSave = false;
-    return;
-  }
-
+const persistSectionLayout = (items: CanvasGridItem[]) => {
   const key = props.deviceKey;
-  let changed = false;
-
-  for (const l of newLayout) {
-    if (l.kind === "widget") {
-      const w = store.widgets.find((sw) => sw.id === l.entityId);
-      const spec = w?.layouts?.[key];
-      const curX = spec?.x ?? w?.x;
-      const curY = spec?.y ?? w?.y;
-      const curW = spec?.w ?? w?.w ?? w?.colSpan ?? 1;
-      const curH = spec?.h ?? w?.h ?? w?.rowSpan ?? 1;
-      const topMismatch =
-        key === "desktop" && w && (w.x !== l.x || w.y !== l.y || w.w !== l.w || w.h !== l.h);
-      if (!w || curX !== l.x || curY !== l.y || curW !== l.w || curH !== l.h || topMismatch) {
-        changed = true;
-        break;
-      }
-    } else {
-      const targetGroup = store.groups.find((g) => g.id === props.sectionId);
-      const card = targetGroup?.items.find((it) => it.id === l.entityId);
-      const spec = card?.layouts?.[key];
-      const curX = spec?.x ?? card?.x;
-      const curY = spec?.y ?? card?.y;
-      const curW = spec?.w ?? card?.w;
-      const curH = spec?.h ?? card?.h;
-      const topMismatch =
-        key === "desktop" && card && (card.x !== l.x || card.y !== l.y || card.w !== l.w || card.h !== l.h);
-      if (!card || curX !== l.x || curY !== l.y || curW !== l.w || curH !== l.h || topMismatch) {
-        changed = true;
-        break;
-      }
+  const group = store.groups.find(g => g.id === props.sectionId);
+  for (const item of items) {
+    const { x, y, w, h } = item;
+    const widget = item.kind === "widget" ? store.widgets.find(w => w.id === item.entityId) : undefined;
+    const entity = item.kind === "widget" ? widget : group?.items.find(c => c.id === item.entityId);
+    if (!entity) continue;
+    const pos = { x, y, w, h };
+    entity.layouts = { ...entity.layouts, [key]: pos };
+    if (key === "desktop") {
+      Object.assign(entity, pos);
+      if (widget) Object.assign(widget, { colSpan: w, rowSpan: h });
     }
   }
-
-  if (!changed) return;
-
-  isInternalUpdate = true;
-
-  for (const l of newLayout) {
-    if (l.kind === "widget") {
-      const w = store.widgets.find((sw) => sw.id === l.entityId);
-      if (w) {
-        const layouts = w.layouts || {};
-        layouts[key] = { x: l.x, y: l.y, w: l.w, h: l.h };
-        w.layouts = layouts;
-        if (key === "desktop") {
-          w.x = l.x;
-          w.y = l.y;
-          w.w = l.w;
-          w.h = l.h;
-          w.colSpan = l.w;
-          w.rowSpan = l.h;
-        }
-      }
-    } else {
-      const targetGroup = store.groups.find((g) => g.id === props.sectionId);
-      const card = targetGroup?.items.find((it) => it.id === l.entityId);
-      if (card) {
-        const layouts = card.layouts || {};
-        layouts[key] = { x: l.x, y: l.y, w: l.w, h: l.h };
-        card.layouts = layouts;
-        if (key === "desktop") {
-          card.x = l.x;
-          card.y = l.y;
-          card.w = l.w;
-          card.h = l.h;
-        }
-      }
-    }
-  }
-
   store.markDirty();
-  emit("layout-synced", props.sectionId, newLayout);
-
-  nextTick(() => {
-    isInternalUpdate = false;
-  });
 };
 
-const handleScaledLayoutUpdated = (newLayout: CanvasGridItem[]) => {
-  // Only skip persisting on the source section when actively transferring an item out to another section
-  if (props.isCrossDraggingOut) {
-    clearDragPlaceholder();
-    return;
-  }
-
-  const unscaled = newLayout.map((item) => ({
-    ...item,
-    x: unscaleGridValue(item.x),
-    y: unscaleGridValue(item.y),
-    w: unscaleGridValue(item.w),
-    h: unscaleGridValue(item.h),
-  }));
-
-  const resolved = resolveLayoutCollisions(unscaled, props.gridScale);
-  const isChanged =
-    layoutData.value.length !== resolved.length ||
-    layoutData.value.some((item) => {
-      const match = resolved.find((c) => c.i === item.i);
-      if (!match) return true;
-      return match.x !== item.x || match.y !== item.y || match.w !== item.w || match.h !== item.h;
-    });
-
-  if (isChanged) {
-    layoutData.value = resolved;
-  }
-  persistSectionLayout(resolved);
-  clearDragPlaceholder();
+const reflow = () => {
+  persistSectionLayout(buildLayoutFromProps(true));
+  showReflow.value = false;
 };
-
 // SizeSelector click & handheld tap/drag logic
 let handlePointerId: number | null = null;
 let handleStartX = 0;
@@ -659,7 +422,7 @@ const onHandlePointerMove = (e: PointerEvent) => {
   if (handlePointerId === null || e.pointerId !== handlePointerId) return;
   const dx = e.clientX - handleStartX;
   const dy = e.clientY - handleStartY;
-  if (dx * dx + dy * dy > 64) suppressNextHandleClick.value = true;
+  if (dx * dx + dy * dy > 36) suppressNextHandleClick.value = true;
 };
 
 const onHandlePointerUp = (e: PointerEvent) => {
@@ -707,19 +470,22 @@ const handleSizeSelect = (item: CanvasGridItem, size: { colSpan: number; rowSpan
     return { ...it, x: nextX, w: nextW, h: nextH };
   });
   const resolved = resolveLayoutCollisions(nextLayout, props.gridScale);
-  layoutData.value = resolved;
   persistSectionLayout(resolved);
   resizeAnchorRect.value = null;
   emit("close-resize");
 };
 
 const onGridItemPointerDown = (e: PointerEvent, item: CanvasGridItem) => {
-  if (!props.isEditMode) return;
+  if (!props.isEditMode || props.activeResizeKey) return;
   if (e.button !== 0 && e.pointerType === "mouse") return;
   const target = e.target as HTMLElement | null;
   if (target?.closest?.("button, input, select, textarea, [data-size-selector-popover]")) return;
-  if (props.isHandheld && !target?.closest?.(".widget-drag-handle")) return;
   emit("item-drag-pointerdown", e, item);
+};
+
+// Native scrolling wins until a long press has actually lifted this item.
+const onSurfaceMove = (event: TouchEvent) => {
+  if (props.draggedItemKey && event.cancelable) event.preventDefault();
 };
 
 const isEmpireCloudWidget = (type: string) =>
@@ -749,26 +515,16 @@ const onToggleItemPublic = (item: CanvasGridItem) => {
   }
 };
 
-watch(
-  () => props.isEditMode,
-  (editing) => {
-    if (!editing) {
-      clearDragPlaceholder();
-    }
-  },
-);
-
-watch(
-  () => props.draggedItemKey,
-  (nextKey, prevKey) => {
-    if (prevKey && !nextKey) {
-      clearDragPlaceholder();
-    }
-  },
-);
+watch(() => props.isEditMode, editing => {
+  if (!editing) {
+    showTools.value = false;
+    cancelSliderNumberEdit();
+    showReflow.value = false;
+    preview.value = {};
+  }
+});
 
 onMounted(() => {
-  emit("register-grid-el", props.sectionId, gridWrapperRef.value);
   const syncOuterWidth = () => {
     const w = outerGridMeasureRef.value?.clientWidth || 0;
     if (w > 0) {
@@ -776,12 +532,6 @@ onMounted(() => {
     }
   };
   syncOuterWidth();
-  if (effectiveColNum.value !== lastColNum.value) {
-    rebuildLayout(false, true);
-  }
-  nextTick(() => {
-    isMountedReady.value = true;
-  });
   if (typeof ResizeObserver !== "undefined" && outerGridMeasureRef.value) {
     outerGridResizeObserver = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect?.width ?? outerGridMeasureRef.value?.clientWidth ?? 0;
@@ -791,28 +541,13 @@ onMounted(() => {
     });
     outerGridResizeObserver.observe(outerGridMeasureRef.value);
   }
-  window.addEventListener("pointerup", clearDragPlaceholder);
-  window.addEventListener("pointercancel", clearDragPlaceholder);
-  window.addEventListener("blur", clearDragPlaceholder);
 });
 
-watch(gridWrapperRef, (el) => {
-  emit("register-grid-el", props.sectionId, el);
-});
-
-onUnmounted(() => {
-  emit("register-grid-el", props.sectionId, null);
-  outerGridResizeObserver?.disconnect();
-  outerGridResizeObserver = null;
-  window.removeEventListener("pointerup", clearDragPlaceholder);
-  window.removeEventListener("pointercancel", clearDragPlaceholder);
-  window.removeEventListener("blur", clearDragPlaceholder);
-});
+onUnmounted(() => outerGridResizeObserver?.disconnect());
 
 defineExpose({
-  rebuildLayout,
-  clearDragPlaceholder,
-  getGridEl: () => gridWrapperRef.value,
+  sectionId: props.sectionId, layoutData, persistSectionLayout, gridWrapperRef,
+  effectiveColNum, effectiveMargin, scaledRowHeight, isCollapsed, minCardCols,
 });
 </script>
 
@@ -820,12 +555,13 @@ defineExpose({
   <section
     :data-canvas-section-id="sectionId"
     :id="isFreeCanvas ? 'canvas-free-section' : 'group-' + sectionId"
-    class="group-container relative rounded-2xl transition-all duration-200"
+    class="group-container relative rounded-2xl transition-colors duration-200"
+    :data-handheld="isHandheld || undefined"
     :class="[
       isDropTarget
         ? 'ring-2 ring-blue-400 bg-blue-500/15 shadow-[0_0_24px_rgba(59,130,246,0.28)]'
         : isEditMode
-          ? 'bg-white/[0.04] border border-dashed border-white/20 p-2 md:p-3'
+          ? 'bg-white/[0.04] outline outline-dashed outline-white/20'
           : '',
     ]"
   >
@@ -843,7 +579,7 @@ defineExpose({
     <div
       v-if="!isFreeCanvas && group"
       class="flex flex-wrap items-center gap-2.5 mb-2 group-header relative transition-opacity duration-200"
-      :class="{ 'opacity-0 hover:opacity-100': group.autoHideTitle && !isEditMode }"
+      :class="{ 'opacity-0 hover:opacity-100': group.autoHideTitle && !isEditMode && !isHandheld }"
     >
       <div
         v-if="isEditMode"
@@ -873,6 +609,7 @@ defineExpose({
 
       <h2
         @click="emit('toggle-collapse', sectionId)"
+        :title="group.title"
         class="text-xl font-bold shadow-text px-1 rounded transition-colors outline-none cursor-pointer select-none"
         :style="{
           color: group.titleColor || store.appConfig.groupTitleColor || 'var(--group-title-color)',
@@ -887,6 +624,14 @@ defineExpose({
       >
         {{ layoutData.length }} 项
       </span>
+
+      <button
+        v-if="isEditMode && isHandheld"
+        type="button"
+        class="rounded-full px-3 text-sm text-white bg-white/15"
+        :aria-expanded="showTools"
+        @click="showTools = !showTools"
+      >{{ showTools ? "收起" : "布局" }}</button>
 
       <div class="flex items-center gap-2">
         <button
@@ -932,7 +677,7 @@ defineExpose({
         </button>
 
         <button
-          v-if="store.isLogged && isEditMode"
+          v-if="store.isLogged && isEditMode && (!isHandheld || showTools)"
           type="button"
           @click.stop="emit('delete-group', sectionId)"
           class="w-7 h-7 rounded-full bg-white/10 hover:bg-red-500 hover:text-white text-white/50 flex items-center justify-center transition-all shadow-sm border border-white/10"
@@ -949,7 +694,7 @@ defineExpose({
       </div>
 
       <button
-        v-if="isEditMode"
+        v-if="isEditMode && (!isHandheld || showTools)"
         type="button"
         data-public-toggle="group"
         @pointerdown.stop
@@ -978,38 +723,44 @@ defineExpose({
         预设
       </span>
 
-      <!-- Live Group Sliders in Edit Mode -->
+      <div v-if="showReflow && isEditMode && (!isHandheld || showTools)" class="reflow-actions flex gap-3 text-xs text-white rounded-xl bg-slate-900/70 px-3 py-2">
+        <button type="button" @click="showReflow = false">保持原位</button>
+        <button type="button" class="text-blue-200" @click="reflow">重新排布</button>
+      </div>
       <div
-        v-if="isEditMode"
+        v-if="isEditMode && (!isHandheld || showTools)"
         data-group-sliders
+        :class="{ 'with-length': horizontal }"
         @pointerdown.stop
         @mousedown.stop
         @touchstart.stop
         @click.stop
-        class="ml-auto flex flex-wrap items-center gap-3 sm:gap-4 px-3 py-1.5 rounded-xl bg-black/25 backdrop-blur-md border border-white/15 text-xs text-white/90 shadow-sm"
+        class="group-tools ml-auto flex items-center gap-3 px-3 py-1.5 rounded-xl bg-black/25 backdrop-blur-md border border-white/15 text-xs text-white/90 shadow-sm"
       >
         <div
           v-for="slider in groupSliderConfigs"
           :key="slider.field"
-          class="flex items-center gap-2"
+          class="flex items-center gap-1.5 min-w-0"
         >
           <span class="text-[11px] text-white/80 whitespace-nowrap select-none">{{ slider.label }}</span>
           <input
             type="range"
+            :aria-label="slider.label"
             :min="slider.min"
             :max="slider.max"
             :step="slider.step"
             :value="slider.value"
             :data-testid="`group-slider-${slider.field}`"
             @input="(e) => onGroupSliderInput(slider.field, e)"
-            @change="onGroupSliderCommit"
-            class="w-20 sm:w-24 h-1.5 bg-white/25 rounded-lg appearance-none cursor-pointer accent-blue-400"
+            @change="onGroupSliderCommit(slider.field)"
+            class="w-24 min-w-0 h-1.5 bg-white/25 rounded-lg appearance-none cursor-pointer accent-blue-400"
           />
           <input
             v-if="editingSliderField === slider.field"
             ref="sliderNumberInputRef"
             v-model="editingSliderDraft"
             type="number"
+            :aria-label="slider.label + '像素值'"
             :min="slider.min"
             :max="slider.max"
             :data-testid="`group-slider-input-${slider.field}`"
@@ -1026,11 +777,20 @@ defineExpose({
             title="点击直接修改数值"
             :class="[
               slider.widthClass,
-              'text-[11px] font-mono text-blue-200 hover:text-white hover:bg-white/15 px-1 py-0.5 rounded text-center transition-colors cursor-text',
+              'shrink-0 text-[11px] font-mono text-blue-200 hover:text-white hover:bg-white/15 px-1 py-0.5 rounded text-center transition-colors cursor-text',
             ]"
           >
             {{ slider.value }}px
           </button>
+          <button
+            v-if="slider.field === 'cardLength'"
+            type="button"
+            title="根据卡片大小自动计算长度"
+            aria-label="自动调整卡片长度"
+            :aria-pressed="customCardLength == null"
+            class="shrink-0 rounded px-1.5 py-0.5 text-[11px] bg-white/10 hover:bg-white/20 aria-pressed:bg-blue-500 aria-pressed:text-white"
+            @click.stop="resetCardLength"
+          >自动</button>
         </div>
       </div>
     </div>
@@ -1039,10 +799,11 @@ defineExpose({
     <div v-else-if="isFreeCanvas && isEditMode" class="flex items-center justify-between mb-2 px-1">
       <div class="flex items-center gap-2 text-xs font-semibold text-white/80">
         <span class="px-2 py-0.5 rounded-full bg-white/15 border border-white/15">自由画布</span>
-        <span class="text-white/55 hidden sm:inline">卡片与组件可在此混排，也可直接拖入下方任意分组</span>
+        <span v-if="isHandheld" class="text-white/90">轻点编辑 · 长按移动</span>
+        <span v-else class="text-white/55 hidden sm:inline">卡片与组件可在此混排，也可直接拖入下方任意分组</span>
       </div>
       <button
-        v-if="store.isLogged"
+        v-if="store.isLogged && !isHandheld"
         type="button"
         @click.stop="emit('open-add', FREE_CANVAS_GROUP_ID)"
         class="px-3 py-1 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-bold border border-white/15 transition-colors flex items-center gap-1"
@@ -1052,14 +813,12 @@ defineExpose({
     </div>
 
     <!-- Section Grid Canvas -->
-    <div v-show="!isCollapsed" ref="outerGridMeasureRef" class="w-full overflow-x-auto">
+    <div v-show="!isCollapsed" ref="outerGridMeasureRef" class="section-body min-w-0 w-full overflow-x-auto">
       <div
         ref="gridWrapperRef"
         :data-canvas-grid-el="sectionId"
+        :class="[isEditMode ? 'canvas-section--editing pb-12' : 'canvas-section--readonly', { 'mx-auto': horizontal && isHandheld }]"
         class="relative transition-[min-height] duration-150"
-        :class="[
-          isEditMode ? 'canvas-section--editing pb-12' : 'canvas-section--readonly',
-        ]"
         :style="{
           width: gridLayoutWidth ? gridLayoutWidth + 'px' : undefined,
           minHeight: minHeightPx && (isEditMode || layoutData.length > 0) ? minHeightPx + 'px' : undefined,
@@ -1089,41 +848,31 @@ defineExpose({
         <span>将任意卡片或组件拖拽到这里，或点击“+”添加</span>
       </div>
 
-      <GridLayout
-        v-if="isGridAlive && layoutData.length > 0"
-        ref="gridLayoutRef"
-        v-model:layout="scaledLayoutData"
-        :col-num="effectiveSubCols"
-        :row-height="scaledRowHeight"
-        :is-draggable="isEditMode && !activeResizeKey"
-        :is-resizable="false"
-        :vertical-compact="false"
-        :use-css-transforms="true"
-        :margin="effectiveMargin"
-        @layout-updated="handleScaledLayoutUpdated"
-        :class="[
-          'text-white select-none transition-all duration-300',
-          activeResizeKey ? 'smooth-size' : '',
-        ]"
+      <div
+        v-if="layoutData.length > 0"
+        :key="deviceKey"
+        class="vgl-layout text-white select-none"
+        :style="{
+          gridTemplateColumns: 'repeat(' + effectiveSubCols + ', minmax(0, 1fr))',
+          gridAutoRows: scaledRowHeight + 'px',
+          columnGap: effectiveMargin[0] + 'px',
+          rowGap: effectiveMargin[1] + 'px',
+          padding: effectiveMargin[1] + 'px ' + effectiveMargin[0] + 'px',
+        }"
       >
-        <GridItem
+        <div
           v-for="item in layoutData"
           :key="item.i"
-          :x="scaleGridValue(item.x)"
-          :y="scaleGridValue(item.y)"
-          :w="scaleGridValue(item.w)"
-          :h="scaleGridValue(item.h)"
-          :i="item.i"
-          :drag-allow-from="isHandheld && isEditMode ? '.widget-drag-handle' : undefined"
-          :drag-ignore-from="
-            isEditMode
-              ? isHandheld
-                ? 'a, [data-size-selector-popover], [data-public-toggle]'
-                : 'a, button, input, select, textarea, [data-size-selector-popover], [data-public-toggle]'
-              : undefined
-          "
+          :style="{
+            gridColumnStart: 1 + scaleGridValue(item.x),
+            gridRowStart: 1 + scaleGridValue(item.y),
+            gridColumnEnd: 'span ' + scaleGridValue(item.w),
+            gridRowEnd: 'span ' + scaleGridValue(item.h),
+          }"
+          :data-grid-key="item.i"
+          @dragstart="isEditMode && !($event.target as HTMLElement).closest('[draggable=true]') && $event.preventDefault()"
           @pointerdown="(e: PointerEvent) => onGridItemPointerDown(e, item)"
-          class="transition-all duration-300 relative"
+          class="vgl-item transition-opacity"
           :class="[
             isEditMode
               ? 'ring-2 ring-blue-400/50 rounded-2xl cursor-move hover:ring-blue-500'
@@ -1143,7 +892,8 @@ defineExpose({
           <CanvasCard
             v-if="item.kind === 'card' && item.card"
             :item="item.card"
-            :group="group"
+            :compact="item.h * gridScale * (scaledRowHeight + effectiveMargin[1]) - effectiveMargin[1] < 80"
+            :group="preview.iconSize && group ? { ...group, iconSize: preview.iconSize } : group"
             :is-edit-mode="isEditMode"
             :container-status="getContainerStatus(item.card)"
             :is-updating="isItemUpdating(item.card)"
@@ -1177,9 +927,24 @@ defineExpose({
             :fetch-ip="fetchIp"
           />
 
+          <button
+            v-if="isEditMode && isHandheld"
+            type="button"
+            data-touch-surface
+            :aria-label="item.card ? '编辑 ' + item.card.title : '编辑组件'"
+            class="absolute inset-0 z-[79] rounded-2xl select-none cursor-grab"
+            @contextmenu.prevent
+            @touchmove="onSurfaceMove"
+            @pointerdown.stop="(e) => { onHandlePointerDown(e); emit('item-drag-pointerdown', e, item); }"
+            @pointermove="onHandlePointerMove"
+            @pointerup="onHandlePointerUp"
+            @pointercancel="onHandlePointerUp"
+            @click.stop="(e) => onHandleClick(item, e)"
+          />
+
           <!-- Public / Private toggle badge in Edit Mode -->
           <button
-            v-if="isEditMode"
+            v-if="isEditMode && !isHandheld"
             type="button"
             data-public-toggle="item"
             @pointerdown.stop
@@ -1203,12 +968,12 @@ defineExpose({
 
           <!-- Remove / Delete button in Edit Mode (rendered after content with z-[80]) -->
           <button
-            v-if="isEditMode"
+            v-if="isEditMode && !isHandheld"
             type="button"
             @pointerdown.stop
             @mousedown.stop
             @click.stop="onRemoveItemClick(item)"
-            class="absolute -top-2 -right-2 w-6 h-6 bg-red-500 text-white rounded-full flex items-center justify-center shadow-lg z-[80] hover:bg-red-600 hover:scale-110 transition-all text-xs cursor-pointer"
+            class="canvas-remove absolute top-1 right-1 w-6 h-6 bg-red-500 text-white rounded-full flex items-center justify-center shadow-lg z-[80] hover:bg-red-600 transition-all text-xs cursor-pointer"
             :title="
               item.kind === 'card'
                 ? '删除卡片'
@@ -1224,13 +989,13 @@ defineExpose({
           <button
             v-if="isEditMode"
             type="button"
-            @pointerdown.stop="onHandlePointerDown"
+            @pointerdown.stop="(e) => { onHandlePointerDown(e); if (isHandheld && !activeResizeKey) emit('item-drag-pointerdown', e, item); }"
             @mousedown.stop
             @click.stop="(e) => onHandleClick(item, e)"
             @pointermove="onHandlePointerMove"
             @pointerup="onHandlePointerUp"
             @pointercancel="onHandlePointerUp"
-            class="widget-drag-handle absolute bottom-2 right-2 w-8 h-8 bg-blue-500 text-white rounded-full flex items-center justify-center shadow-lg z-[80] hover:bg-blue-600 hover:scale-110 transition-all touch-none cursor-pointer"
+            class="widget-drag-handle absolute bottom-1 right-1 w-7 h-7 bg-blue-500 text-white rounded-lg flex items-center justify-center shadow-lg z-[80] hover:bg-blue-600 transition-all touch-none cursor-pointer"
             title="调整网格尺寸"
           >
             <svg class="w-4 h-4 pointer-events-none" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1243,9 +1008,22 @@ defineExpose({
             </svg>
           </button>
 
-          <!-- SizeSelector -->
+          <TouchItemEditor
+            v-if="isHandheld && isEditMode && activeResizeKey === item.i"
+            :item="item"
+            :min-cols="getItemMinSize(item).minCols"
+            :min-rows="getItemMinSize(item).minRows"
+            :max-cols="Math.min(4, effectiveColNum)"
+            :is-public="isGridItemPublic(item)"
+            :remove-label="item.card ? '删除卡片' : item.widget && isMultiWidgetType(item.widget.type) ? '删除组件' : '移除组件'"
+            @close="emit('close-resize')"
+            @select="handleSizeSelect(item, $event)"
+            @toggle-public="onToggleItemPublic(item)"
+            @edit="emit('close-resize'); item.card && emit('edit-card', item.card, sectionId)"
+            @remove="emit('close-resize'); onRemoveItemClick(item)"
+          />
           <SizeSelector
-            v-if="isEditMode && activeResizeKey === item.i"
+            v-else-if="isEditMode && activeResizeKey === item.i"
             :current-col="item.w || 1"
             :current-row="item.h || 1"
             :min-cols="getItemMinSize(item).minCols"
@@ -1255,25 +1033,77 @@ defineExpose({
             :anchor-rect="resizeAnchorRect"
             @select="(size: { colSpan: number; rowSpan: number }) => handleSizeSelect(item, size)"
           />
-        </GridItem>
-      </GridLayout>
+        </div>
+      </div>
       </div>
     </div>
   </section>
 </template>
 
 <style scoped>
-.canvas-section--editing :deep(.vgl-layout) {
-  --vgl-placeholder-bg: rgba(59, 130, 246, 0.35);
-  --vgl-placeholder-opacity: 1;
+.group-header { container-type: inline-size; }
+.group-header:has(.group-tools) h2 {
+  max-width: clamp(6rem, 13%, 16rem);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-
-.canvas-section--editing :deep(.vgl-item--placeholder) {
-  border-radius: 1rem;
-  border: 2px dashed rgba(96, 165, 250, 0.85);
+.group-tools {
+  flex: 1 1 460px;
+  min-width: 0;
+  max-width: max-content;
 }
-
-.canvas-section--readonly :deep(.vgl-item--placeholder) {
-  display: none !important;
+.group-tools.with-length { flex-basis: 650px; }
+.group-tools input[type=range] { min-width: 50px; }
+.group-tools input[type=number] { flex-shrink: 0; }
+.reflow-actions { white-space: nowrap; }
+@container (max-width: 1350px) {
+  .reflow-actions { order: 1; margin-left: auto; }
+}
+@container (max-width: 1250px) {
+  .group-tools { gap: 8px; padding-inline: 8px; }
+  .group-tools > div { gap: 4px; }
+}
+@container (max-width: 1050px) {
+  .group-tools.with-length {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-width: 35rem;
+    flex-basis: min(100%, 25rem);
+    gap: 4px 12px;
+  }
+  .group-tools.with-length input[type=range] { flex: 1; min-width: 0; }
+}
+@container (max-width: 750px) {
+  .group-tools, .group-tools.with-length { flex-basis: 100%; max-width: 100%; }
+  .group-tools input[type=range] { flex: 1; min-width: 0; }
+}
+@container (max-width: 480px) {
+  .group-tools, .group-tools.with-length { display: grid; grid-template-columns: minmax(0, 1fr); }
+}
+[data-handheld] .group-header { gap: 6px; }
+[data-handheld] .group-header h2 { font-size: 1rem; min-width: 0; overflow-wrap: anywhere; }
+[data-handheld] .group-header button, [data-handheld] .group-handle {
+  min-width: 38px;
+  min-height: 40px;
+}
+[data-handheld] .group-handle { touch-action: none; display: grid; place-content: center; }
+[data-handheld] [data-group-sliders] input[type=range] {
+  appearance: auto;
+  height: 40px;
+}
+[data-handheld] .group-tools button { width: auto; font-size: 13px; }
+[data-handheld] .group-tools input[type=number] { min-height: 40px; font-size: 16px; }
+[data-handheld] [data-touch-surface], [data-handheld] .widget-drag-handle { -webkit-touch-callout: none; }
+[data-handheld] .widget-drag-handle {
+  width: 42px;
+  height: 42px;
+  bottom: 0;
+  right: 0;
+  border: 5px solid transparent;
+  background-clip: padding-box;
+  border-radius: 16px;
+  box-shadow: none;
+  opacity: 1;
 }
 </style>

@@ -18,8 +18,8 @@ export const useNetworkStore = defineStore("network", () => {
   const NETWORK_HEARTBEAT_CHECK_INTERVAL_LATENCY = 10000;
   let networkHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let networkHeartbeatCheckTimer: ReturnType<typeof setInterval> | null = null;
-  let lastNetworkHeartbeatAt = 0;
-  let isNetworkSyncActive = true;
+  const lastNetworkHeartbeatAt = ref(0);
+  const isNetworkSyncActive = ref(false);
   const lastPingAt = ref(0);
 
   const markFresh = () => { lastPingAt.value = Date.now(); };
@@ -46,25 +46,23 @@ export const useNetworkStore = defineStore("network", () => {
       ? NETWORK_HEARTBEAT_CHECK_INTERVAL_LATENCY : NETWORK_HEARTBEAT_CHECK_INTERVAL;
 
   const emitNetworkHeartbeat = (wsSend: (msg: Record<string, unknown>) => void) => {
-    const t = auth.token || localStorage.getItem("flat-nas-token");
-    if (!t) return;
-    wsSend({ type: "network_heartbeat", payload: { token: t } });
+    if (auth.isLogged) wsSend({ type: "network_heartbeat" });
   };
 
   const updateNetworkSyncMode = (active: boolean) => {
-    if (isNetworkSyncActive === active) return;
-    isNetworkSyncActive = active;
+    if (isNetworkSyncActive.value === active) return;
+    isNetworkSyncActive.value = active;
   };
 
   const startNetworkHeartbeat = (wsSend: (msg: Record<string, unknown>) => void) => {
     if (networkHeartbeatTimer) clearInterval(networkHeartbeatTimer);
     if (networkHeartbeatCheckTimer) clearInterval(networkHeartbeatCheckTimer);
-    lastNetworkHeartbeatAt = Date.now();
+    lastNetworkHeartbeatAt.value = Date.now();
+    updateNetworkSyncMode(true);
     emitNetworkHeartbeat(wsSend);
     networkHeartbeatTimer = setInterval(() => emitNetworkHeartbeat(wsSend), getHeartbeatInterval());
     networkHeartbeatCheckTimer = setInterval(() => {
-      const active = lastNetworkHeartbeatAt > 0 && Date.now() - lastNetworkHeartbeatAt <= getHeartbeatTimeout();
-      updateNetworkSyncMode(active);
+      updateNetworkSyncMode(!isStale(getHeartbeatTimeout()));
     }, getHeartbeatCheckInterval());
   };
 
@@ -73,33 +71,24 @@ export const useNetworkStore = defineStore("network", () => {
     if (networkHeartbeatCheckTimer) clearInterval(networkHeartbeatCheckTimer);
     networkHeartbeatTimer = null;
     networkHeartbeatCheckTimer = null;
-    lastNetworkHeartbeatAt = 0;
+    lastNetworkHeartbeatAt.value = 0;
     updateNetworkSyncMode(false);
   };
 
   // ---- Network events ----
   const bindNetworkEvents = (
     wsOpen: () => void,
-    wsClose: () => void,
     getStatusValue: () => string,
     triggerOfflineQueueReplay: () => void,
   ) => {
     if (typeof window === "undefined") return;
     window.addEventListener("online", () => {
       console.log("[Network] Browser online event");
-      if (getStatusValue() !== "OPEN") wsOpen();
+      if (auth.isLogged && getStatusValue() === "CLOSED") wsOpen();
       setTimeout(() => triggerOfflineQueueReplay(), 2000);
     });
-    if ("connection" in navigator) {
-      const conn = (navigator as Navigator & { connection: EventTarget & { effectiveType?: string } }).connection;
-      if (conn && typeof conn.addEventListener === "function") {
-        conn.addEventListener("change", () => {
-          console.log("[Network] Connection type changed, rebuilding WS");
-          if (getStatusValue() === "OPEN") { try { wsClose(); } catch { } }
-          setTimeout(() => wsOpen(), 1000);
-        });
-      }
-    }
+    // Bandwidth estimates can change every few seconds on mobile. A live socket
+    // stays open until its heartbeat actually times out.
     let lastVisibilityReplayAt = 0;
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
@@ -185,9 +174,15 @@ export const useNetworkStore = defineStore("network", () => {
     try {
       const headers = getHeaders();
       if (!auth.token) return;
+      const config = configStore.appConfig;
+      const token = auth.token;
+      const before = JSON.stringify([config.customCssList, config.customJsList]);
       const res = await fetch("/api/custom-scripts", { headers });
       if (res.ok) {
         const data = await res.json();
+        // A delayed response must not replace edits made in the open editor.
+        if (token !== auth.token || config !== configStore.appConfig ||
+            before !== JSON.stringify([config.customCssList, config.customJsList])) return;
         if (data.success) {
           if (Array.isArray(data.css)) configStore.appConfig.customCssList = data.css;
           if (Array.isArray(data.js)) configStore.appConfig.customJsList = data.js;
@@ -308,7 +303,6 @@ export const useNetworkStore = defineStore("network", () => {
   const initGlobalDrag = () => {
     if (globalDragBound || typeof window === "undefined") return;
     globalDragBound = true;
-    const dragReset = () => { globalDrag.value.active = false; globalDrag.value.isFiles = false; globalDrag.value.depth = 0; globalDrag.value.scope = ""; };
     window.addEventListener("dragenter", (e: DragEvent) => {
       if (!isFilesDragEvent(e)) return;
       globalDrag.value.depth += 1;
@@ -323,8 +317,8 @@ export const useNetworkStore = defineStore("network", () => {
       globalDrag.value.point = { x: e.clientX, y: e.clientY };
       globalDrag.value.scope = resolveDragScope(e);
     }, true);
-    window.addEventListener("dragleave", () => { if (globalDrag.value.active) { globalDrag.value.depth = Math.max(0, globalDrag.value.depth - 1); if (globalDrag.value.depth === 0) dragReset(); } }, true);
-    ["drop", "dragend", "pointerup", "mouseup", "blur"].forEach((evt) => { window.addEventListener(evt, dragReset, true); });
+    window.addEventListener("dragleave", () => { if (globalDrag.value.active) { globalDrag.value.depth = Math.max(0, globalDrag.value.depth - 1); if (globalDrag.value.depth === 0) resetGlobalDrag(); } }, true);
+    ["drop", "dragend", "pointerup", "mouseup", "blur"].forEach((evt) => { window.addEventListener(evt, resetGlobalDrag, true); });
   };
 
   // ---- Dashboard Pulse ----
@@ -375,11 +369,12 @@ export const useNetworkStore = defineStore("network", () => {
     // Avoid probing a non-existent REST endpoint and spamming 404s.
   };
 
-  const initEventBindings = (wsOpen: () => void, wsClose: () => void, getStatusValue: () => string, triggerOfflineQueueReplay: () => void) => {
+  const initEventBindings = (wsOpen: () => void, getStatusValue: () => string, triggerOfflineQueueReplay: () => void) => {
     bindWeatherNetworkEvents();
-    bindNetworkEvents(wsOpen, wsClose, getStatusValue, triggerOfflineQueueReplay);
+    bindNetworkEvents(wsOpen, getStatusValue, triggerOfflineQueueReplay);
     if (typeof window !== "undefined") {
-      window.addEventListener("beforeunload", () => { configStore.isPageUnloading = true; });
+      // beforeunload can be cancelled by the user. Keep saves working if they stay.
+      window.addEventListener("pageshow", () => { configStore.isPageUnloading = false; });
       window.addEventListener("pagehide", () => { configStore.isPageUnloading = true; });
     }
   };

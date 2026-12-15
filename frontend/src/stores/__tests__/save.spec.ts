@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
+import pako from "pako";
 import { ref } from "vue";
 import { useSaveStore } from "../save";
 import { useAuthStore } from "../auth";
@@ -138,6 +139,108 @@ describe("save, groups, and widgets store regressions", () => {
     expect(auth.password).toBe("");
   });
 
+  it("does not save a clean snapshot, UI state or an independent memo update", async () => {
+    useAuthStore().token = "token";
+    const store = useSaveStore();
+    const widgets = useWidgetsStore();
+    widgets.widgets = [{ id: "memo", type: "memo", enable: true, isPublic: true, data: {content: "old"} }];
+    store.recordSnapshot(2, [], []);
+    widgets.widgets[0]!.data = {content: "new"};
+    widgets.setWidgetUiState("memo", { collapsed: true });
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    store.markDirty();
+    const result = await store.saveData(true, false, ref(2), ref([]), ref([]), async () => {});
+    expect(result).toBe("no_change");
+    expect(store.hasUnsavedChanges).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("merges remote widget data into a layout edit unless both edited that widget (%s)", async (overlap) => {
+    useAuthStore().token = "token";
+    const save = useSaveStore();
+    const widgets = useWidgetsStore();
+    const version = ref(10);
+    const nav = ref(4);
+    const initial = { id: "a", type: "todo" as const, enable: true, isPublic: true, data: ["one"], widgetVersion: 1 };
+    widgets.widgets = [{ ...initial }];
+    save.recordSnapshot(10, [], []);
+    widgets.widgets[0]!.x = 3;
+    if (overlap) widgets.widgets[0]!.data = ["local"];
+    save.markDirty();
+    const writes: { version: number; widgets: unknown[] }[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url, options) => {
+      if (url === "/api/data") return Response.json({
+        version: 11, navVersion: 4, widgets: [{ ...initial, data: ["remote"], widgetVersion: 2 }],
+      });
+      if (url !== "/api/save") return Response.json({});
+      writes.push(JSON.parse(pako.ungzip(options.body, { to: "string" })));
+      if (writes.length === 1) return Response.json({ currentVersion: 11 }, { status: 409 });
+      return Response.json({ version: 12, navVersion: 5 });
+    }));
+    const result = await save.saveData(true, false, version, ref([]), ref([]), async () => {}, nav);
+    expect(widgets.widgets[0]!.x).toBe(3);
+    expect(save.conflictState.show).toBe(overlap);
+    if (overlap) {
+      expect(result).toBe("conflict");
+      expect(writes).toHaveLength(1);
+      expect(widgets.widgets[0]!.data).toEqual(["local"]);
+      expect(version.value).toBe(10);
+    } else {
+      expect(result).toBe("saved");
+      expect(writes[1]?.version).toBe(11);
+      expect(writes[1]?.widgets[0]).toMatchObject({ x: 3, data: ["remote"], widgetVersion: 2 });
+      expect(widgets.widgets[0]!.data).toEqual(["remote"]);
+      expect(save.hasUnsavedChanges).toBe(false);
+      expect(version.value).toBe(12);
+    }
+  });
+
+  it.each([false, true])("preserves an ordinary save when a staged wallpaper is rejected (slow=%s)", async slow => {
+    useAuthStore().token = "token";
+    const config = useConfigStore();
+    const save = useSaveStore();
+    const version = ref(1);
+    config.appConfig.background = "/old.jpg";
+    save.recordSnapshot(1, [], []);
+    config.appConfig.customTitle = "pending";
+    save.markDirty();
+    const requests: { appConfig: { background: string; customTitle: string } }[] = [];
+    let finish!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (url, options) => {
+      if (url !== "/api/save") throw new Error("Unexpected script write");
+      requests.push(JSON.parse(pako.ungzip(options.body, { to: "string" })));
+      if (requests.length === 1) return new Promise<Response>(resolve => { finish = resolve; });
+      return Response.json({ version: 2, navVersion: 2 });
+    }));
+    const ordinary = save.saveData(false, false, version, ref([]), ref([]), async () => {});
+    const staged = save.saveData(true, false, version, ref([]), ref([]), async () => {}, undefined, { background: "/new.jpg" });
+    if (slow) await vi.advanceTimersByTimeAsync(600);
+    finish(Response.json({ currentVersion: 2 }, { status: 409 }));
+    expect(await staged).toBe("conflict");
+    await vi.advanceTimersByTimeAsync(600);
+    await ordinary;
+    expect(requests.map(r => r.appConfig.background)).toEqual(["/new.jpg", "/old.jpg"]);
+    expect(requests[1]?.appConfig.customTitle).toBe("pending");
+    expect(config.appConfig.background).toBe("/old.jpg");
+    expect(save.hasUnsavedChanges).toBe(false);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not acknowledge a missed remote revision on a retried PUT", async () => {
+    const widgets = useWidgetsStore();
+    widgets.widgets = [{ id: "w1", type: "todo", enable: true, isPublic: true }];
+    const version = ref(10);
+    const nav = ref(2);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ currentVersion: 11 }, { status: 409 }))
+      .mockResolvedValueOnce(Response.json({ version: 12, navVersion: 3, widgetVersion: 1 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await widgets.saveSingleWidget("w1", { data: [] }, () => ({}), version, nav)).toBe(true);
+    expect(version.value).toBe(10);
+    expect(nav.value).toBe(2);
+  });
+
   it("generates collision-free group IDs and validates target group before splicing on moveItemToGroup (BUG-I, BUG-J)", () => {
     const groupsStore = useGroupsStore();
     groupsStore.groups = [
@@ -168,7 +271,7 @@ describe("save, groups, and widgets store regressions", () => {
 
   it("does not blindly retry with serverWidgetVersion + 1 when single-widget PUT hits true widget conflict (BUG-H)", async () => {
     const widgetsStore = useWidgetsStore();
-    widgetsStore.widgets = [{ id: "w1", type: "memo", enable: true, isPublic: true, widgetVersion: 2 } as any];
+    widgetsStore.widgets = [{ id: "w1", type: "memo", enable: true, isPublic: true, widgetVersion: 2 }];
     const dataVersion = ref(10);
 
     const fetchMock = vi.fn().mockResolvedValue(

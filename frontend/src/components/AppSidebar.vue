@@ -42,7 +42,13 @@ const toggleHiddenMode = () => {
   }
 };
 const fileInput = ref<HTMLInputElement | null>(null);
-const viewMode = ref<"bookmarks" | "groups">(store.appConfig.sidebarViewMode || "bookmarks");
+const viewMode = computed(() => store.appConfig.sidebarViewMode || "bookmarks");
+
+const saveSidebar = () => {
+  if (!store.isLogged) return;
+  store.markDirty();
+  void store.saveData().catch(error => console.error("Sidebar save failed", error));
+};
 
 const sidebarHeight = ref("69.4vh");
 const sidebarTop = ref("0px");
@@ -67,9 +73,8 @@ onUnmounted(() => {
 });
 
 const toggleViewMode = () => {
-  viewMode.value = viewMode.value === "bookmarks" ? "groups" : "bookmarks";
-  store.appConfig.sidebarViewMode = viewMode.value;
-  if (store.isLogged) store.markDirty();
+  store.appConfig.sidebarViewMode = viewMode.value === "bookmarks" ? "groups" : "bookmarks";
+  saveSidebar();
 };
 
 const scrollToGroup = (groupId: string) => {
@@ -176,7 +181,7 @@ const confirmAddCategory = () => {
     }
   }
 
-  store.markDirty();
+  saveSidebar();
   showAddCategoryModal.value = false;
 };
 
@@ -277,7 +282,7 @@ const draggableBookmarkGroups = computed({
         newData.push(defaultCat);
       }
       widget.data = newData;
-      store.markDirty();
+      saveSidebar();
     }
   },
 });
@@ -355,7 +360,7 @@ const handleFileUpload = (event: Event) => {
         }
 
         // Save store
-        store.markDirty();
+        saveSidebar();
 
         alert(`成功导入 ${newItems.length} 个书签！`);
       } else {
@@ -622,7 +627,7 @@ const confirmEditBookmark = async () => {
       const topLevel = data.find((c) => c.id === editingBookmarkId.value);
       if (topLevel) {
         updateItem(topLevel);
-        store.markDirty();
+        saveSidebar();
         showEditModal.value = false;
         return;
       }
@@ -647,7 +652,7 @@ const confirmEditBookmark = async () => {
             }
           }
         }
-        store.markDirty();
+        saveSidebar();
         showEditModal.value = false;
         return;
       }
@@ -738,7 +743,7 @@ const confirmAddBookmark = async () => {
     icon: icon,
   });
 
-  store.markDirty();
+  saveSidebar();
   if (activePath.value.length > 0) {
     const pathIds = activePath.value.map((c) => c.id);
     const newPath = pathIds
@@ -772,7 +777,7 @@ const togglePin = (item: BookmarkItem, parent: BookmarkCategory) => {
     // Let's just keep it simple: unpinning just removes the visual pin.
   }
 
-  store.markDirty();
+  saveSidebar();
 };
 
 onMounted(() => {
@@ -1262,7 +1267,7 @@ const toggle = () => {
               class="space-y-1 min-h-[50px]"
               :animation="150"
               group="bookmarks"
-              @end="store.markDirty()"
+              @end="saveSidebar()"
             >
               <div
                 v-for="item in currentFolder.children"
@@ -1408,7 +1413,7 @@ const toggle = () => {
           :fallback-on-body="true"
           :disabled="isCollapsed"
           handle=".drag-handle"
-          @end="store.markDirty()"
+          @end="saveSidebar()"
           :class="{ 'flex flex-col items-center w-full': isCollapsed }"
         >
           <button
@@ -1552,7 +1557,7 @@ const toggle = () => {
       :show="showAddModal"
       :z-index="100"
       variant="popover"
-      panel-class="fixed left-[264px] top-1/2 -translate-y-1/2 w-[320px]"
+      panel-class="fixed left-1/2 -translate-x-1/2 md:left-[264px] md:translate-x-0 top-1/2 -translate-y-1/2 w-[320px] max-w-[94vw] max-h-[90dvh] overflow-y-auto"
     >
       <!-- Add Bookmark Modal -->
       <div
@@ -1643,7 +1648,7 @@ const toggle = () => {
       :show="showEditModal"
       :z-index="100"
       variant="popover"
-      panel-class="fixed left-[264px] top-1/2 -translate-y-1/2 w-[320px]"
+      panel-class="fixed left-1/2 -translate-x-1/2 md:left-[264px] md:translate-x-0 top-1/2 -translate-y-1/2 w-[320px] max-w-[94vw] max-h-[90dvh] overflow-y-auto"
     >
       <!-- Edit Bookmark Modal -->
       <div
@@ -1782,7 +1787,7 @@ const toggle = () => {
       :show="showAddCategoryModal"
       :z-index="100"
       variant="popover"
-      panel-class="fixed left-[264px] top-1/2 -translate-y-1/2 w-[320px]"
+      panel-class="fixed left-1/2 -translate-x-1/2 md:left-[264px] md:translate-x-0 top-1/2 -translate-y-1/2 w-[320px] max-w-[94vw] max-h-[90dvh] overflow-y-auto"
     >
       <!-- Add Category Modal -->
       <div

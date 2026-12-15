@@ -18,6 +18,7 @@ export interface ContainerStatusInfo {
 
 const props = defineProps<{
   item: NavItem;
+  compact?: boolean;
   group?: NavGroup;
   isEditMode: boolean;
   containerStatus?: ContainerStatusInfo;
@@ -45,6 +46,7 @@ const cardLayout = computed(
   () => props.group?.cardLayout || store.appConfig.cardLayout || "vertical",
 );
 const isHorizontal = computed(() => cardLayout.value === "horizontal");
+const titleAnchor = computed(() => props.group?.titleAnchor);
 
 const showCardBackground = computed(
   () => props.group?.showCardBackground ?? store.appConfig.showCardBackground ?? true,
@@ -117,6 +119,9 @@ const cardBackgroundStyle = computed(() => {
     @touchend="emit('card-touchend')"
     @touchcancel="emit('card-touchend')"
     class="card-item div-card-click-target w-full h-full flex items-center justify-center transition-all select-none relative group"
+    :data-title-position="titleAnchor"
+    :data-layout="compact ? 'compact' : cardLayout"
+    :data-editing="isEditMode || undefined"
     :class="[
       isUpdating ? 'opacity-50 pointer-events-none !cursor-not-allowed animate-pulse ring-2 ring-yellow-400' : '',
       isEditMode ? 'cursor-move' : 'cursor-pointer hover:z-[20]',
@@ -126,6 +131,8 @@ const cardBackgroundStyle = computed(() => {
       hoverEffectClass,
     ]"
     :style="{
+      '--icon-size': iconShape === 'hidden' ? '0px' : effectiveIconSize + 'px',
+      '--icon-gap': iconShape === 'hidden' ? '0px' : '10px',
       backgroundColor: cardBackgroundStyle,
       borderColor: showCardBackground === false ? 'transparent' : 'var(--card-border-color)',
     }"
@@ -189,12 +196,8 @@ const cardBackgroundStyle = computed(() => {
     <!-- Icon -->
     <div
       v-if="iconShape !== 'hidden'"
-      class="relative flex items-center justify-center flex-shrink-0 transition-all duration-300 z-10"
-      :class="!isHorizontal ? 'mb-1.5' : ''"
-      :style="{
-        width: effectiveIconSize + 'px',
-        height: effectiveIconSize + 'px',
-      }"
+      class="card-icon relative flex items-center justify-center flex-shrink-0 transition-all duration-300 z-10"
+      :class="!isHorizontal && !titleAnchor && !compact ? 'mb-1.5' : ''"
     >
       <div class="absolute inset-0 overflow-hidden flex items-center justify-center rounded-[inherit]">
         <IconShape
@@ -271,11 +274,11 @@ const cardBackgroundStyle = computed(() => {
     <!-- Horizontal Mode Text -->
     <div
       v-if="isHorizontal"
-      class="flex-1 flex flex-col h-full justify-center gap-0.5 overflow-hidden relative z-10 min-w-0"
+      class="card-caption flex-1 flex flex-col h-full justify-center gap-0.5 overflow-hidden relative z-10 min-w-0"
     >
       <div
         :class="[
-          !item.description1 && !item.description2 && !item.description3 ? 'text-left' : 'text-xs',
+          item.description1 || item.description2 || item.description3 ? 'text-xs' : '',
           'truncate font-medium leading-tight flex justify-between items-center',
         ]"
         :style="{
@@ -285,7 +288,7 @@ const cardBackgroundStyle = computed(() => {
           opacity: item.description1 || (!item.description2 && !item.description3) ? 1 : 0.5,
         }"
       >
-        <span class="truncate flex-1">{{ item.description1 || item.title }}</span>
+        <span data-card-title class="truncate flex-1" :title="item.description1 || item.title">{{ item.description1 || item.title }}</span>
       </div>
 
       <div
@@ -341,7 +344,9 @@ const cardBackgroundStyle = computed(() => {
     <!-- Vertical Mode Text -->
     <span
       v-else
-      class="font-medium truncate relative z-10 text-center px-1.5 w-full text-sm"
+      data-card-title
+      :title="item.title"
+      class="card-caption font-medium truncate relative z-10 text-center px-1.5 w-full text-sm"
       :style="{
         color: primaryTitleColor,
         fontSize: group?.cardTitleSize ? group.cardTitleSize + 'px' : undefined,
@@ -352,3 +357,69 @@ const cardBackgroundStyle = computed(() => {
     </span>
   </div>
 </template>
+
+<style scoped>
+.card-item { container-type: size; }
+.card-item[data-layout="compact"] {
+  flex-direction: row;
+  padding: 4px 8px;
+  gap: 4px;
+}
+[data-layout="compact"]:not([data-title-position]) > span.card-caption { width: auto; }
+.card-icon, .card-caption {
+  --fitted-icon: min(var(--icon-size), 100cqh, 32cqw);
+  --icon-space: calc(var(--fitted-icon) + var(--icon-gap));
+  min-width: 0;
+}
+[data-title-position$="-center"] > :is(.card-icon, .card-caption) {
+  --fitted-icon: min(var(--icon-size), 100cqh, 23cqw);
+}
+.card-icon {
+  width: var(--fitted-icon);
+  height: var(--fitted-icon);
+}
+.card-icon :deep(.relative.overflow-hidden), .card-icon :deep(svg) {
+  width: 100% !important;
+  height: 100% !important;
+}
+.card-item[data-layout="vertical"]:not([data-title-position]) .card-icon {
+  --fitted-icon: min(var(--icon-size), max(0px, 100cqh - 28px), 100cqw);
+}
+/* An explicit title position uses the card's entire content box as its reference. */
+.card-item[data-title-position] {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  gap: 0;
+}
+[data-title-position] > :is(.card-icon, .card-caption) { grid-area: 1 / 1; }
+[data-title-position] > .card-icon { place-self: center start; }
+[data-title-position] > .card-caption {
+  height: auto;
+  max-height: 100%;
+  width: calc(100% - var(--icon-space));
+  place-self: center end;
+  text-align: right;
+}
+[data-title-position$="-left"] > .card-icon { justify-self: end; }
+[data-title-position$="-left"] > .card-caption { justify-self: start; text-align: left; }
+[data-title-position$="-center"] > .card-caption {
+  width: calc(100% - 2 * var(--icon-space));
+  justify-self: center;
+  text-align: center;
+}
+[data-title-position^="top-"] > .card-caption { align-self: start; }
+[data-title-position^="bottom-"] > .card-caption { align-self: end; }
+[data-layout="vertical"][data-title-position]:not([data-title-position^="middle-"]) > .card-caption {
+  width: 100%;
+}
+[data-layout="vertical"][data-title-position]:not([data-title-position^="middle-"]) > .card-icon {
+  --fitted-icon: min(var(--icon-size), max(0px, 100cqh - 26px), 100cqw);
+  justify-self: center;
+}
+[data-layout="vertical"][data-title-position^="top-"] > .card-icon { margin-top: 26px; }
+[data-layout="vertical"][data-title-position^="bottom-"] > .card-icon { margin-bottom: 26px; }
+[data-editing][data-title-position="bottom-right"] > .card-caption { padding-right: 36px; }
+@container (max-height: 66px) {
+  .card-caption { font-size: 13px; }
+}
+</style>

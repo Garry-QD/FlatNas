@@ -1,4 +1,4 @@
-import { ref, watch } from "vue";
+import { ref } from "vue";
 import { defineStore } from "pinia";
 import pako from "pako";
 import * as offlineQueue from "@/utils/offlineQueue";
@@ -6,15 +6,13 @@ import {
   stripWidgetUiState,
   stripForceNetworkMode,
   normalizeVersion,
-  buildServerLayoutMap,
-  buildServerLayoutSignature,
 } from "@/utils/storeHelpers";
 import { useAuthStore } from "./auth";
 import { useWidgetsStore } from "./widgets";
 import { useGroupsStore } from "./groups";
 import { useConfigStore } from "./config";
 import { useCacheStore } from "./cache";
-import { useNetworkStore } from "./network";
+import type { AppConfig } from "@/types";
 
 export const useSaveStore = defineStore("save", () => {
   const auth = useAuthStore();
@@ -22,7 +20,6 @@ export const useSaveStore = defineStore("save", () => {
   const groupsStore = useGroupsStore();
   const configStore = useConfigStore();
   const cacheStore = useCacheStore();
-  const networkStore = useNetworkStore();
 
   type SaveResult = "saved" | "no_change" | "conflict" | "unauthorized" | "queued";
   const saveTimer = ref<ReturnType<typeof setTimeout> | null>(null);
@@ -48,17 +45,6 @@ export const useSaveStore = defineStore("save", () => {
     if (auth.isLogged) hasUnsavedChanges.value = true;
   };
 
-  const saveCustomScripts = async () => {
-    try {
-      if (!auth.isLogged) return;
-      const res = await fetch("/api/custom-scripts", { method: "POST", headers: cacheStore.getHeaders(), body: JSON.stringify({ css: configStore.appConfig.customCssList || [], js: configStore.appConfig.customJsList || [] }) });
-      if (!res.ok) console.error("Failed to save custom scripts");
-    } catch (e) { console.error("Error saving custom scripts", e); }
-  };
-
-  const jsonEqual = (left: unknown, right: unknown) =>
-    JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
-
   // 排序键的 JSON.stringify，避免键序不同导致伪冲突
   const stableStringify = (obj: unknown): string => {
     if (obj === null || obj === undefined) return "null";
@@ -83,6 +69,13 @@ export const useSaveStore = defineStore("save", () => {
     if (typeof versionOverride === "number") {
       copy.version = versionOverride;
     }
+    // Memo text has a separate version, lease and save endpoint.
+    copy.widgets = (copy.widgets as SavedWidget[]).map(w => {
+      if (w.type !== "memo") return w;
+      const layout = { ...w };
+      delete layout.data;
+      return layout;
+    });
     return JSON.stringify(copy);
   };
 
@@ -99,6 +92,62 @@ export const useSaveStore = defineStore("save", () => {
     version,
   });
 
+  type SavedWidget = { id: string; type: string; data?: unknown; widgetVersion?: number };
+  const recordSnapshot = (version: number, feeds: unknown[], categories: unknown[]) => {
+    lastSavedJson = buildSnapshotForMemory(buildCurrentStateBody(version, { value: feeds }, { value: categories }));
+  };
+
+  // Editors often pass their current enable/layout values alongside content.
+  // Don't send unchanged fields on retry over a remote layout edit.
+  const widgetPatch = (id: string, submitted: Record<string, unknown>) => {
+    if (!lastSavedJson) return submitted;
+    const baseline = JSON.parse(lastSavedJson).widgets.find((w: SavedWidget) => w.id === id);
+    if (!baseline) return submitted;
+    for (const key of ["enable", "x", "y", "w", "h"]) {
+      if (submitted[key] === baseline[key]) delete submitted[key];
+    }
+    return submitted;
+  };
+
+  // Only acknowledge the submitted fields. An edit made during the PUT, or
+  // pending changes to another widget/group, must remain dirty.
+  const acknowledgeWidget = (
+    id: string, patch: Record<string, unknown>, version: number, feeds: unknown[], categories: unknown[],
+  ) => {
+    if (!lastSavedJson) return;
+    const snapshot = JSON.parse(lastSavedJson);
+    const w = (snapshot.widgets as SavedWidget[]).find(item => item.id === id);
+    if (!w) return;
+    Object.assign(w, patch);
+    lastSavedJson = buildSnapshotForMemory(snapshot, version);
+    const current = buildCurrentStateBody(version, { value: feeds }, { value: categories });
+    hasUnsavedChanges.value = buildSnapshotForMemory(current) !== lastSavedJson;
+    if (!hasUnsavedChanges.value) widgetsStore.updateLastSavedLayout();
+  };
+
+  // Rebase a layout/config save over independent widget edits only when
+  // the navigation revision still matches. Never assume equal layout means equal data.
+  const mergeWidgetChanges = (body: Record<string, unknown>, remote: Record<string, unknown>, nav: number) => {
+    if (!lastSavedJson || !nav || remote.navVersion !== nav || !Array.isArray(remote.widgets)) return null;
+    const baseline = JSON.parse(lastSavedJson);
+    if (baseline.version !== body.version) return null;
+    const previous = new Map((baseline.widgets as SavedWidget[]).map(w => [w.id, w]));
+    const local = new Map((body.widgets as SavedWidget[]).map(w => [w.id, w]));
+    const patches = new Map<string, SavedWidget>();
+    for (const incoming of remote.widgets as SavedWidget[]) {
+      if (incoming.type === "memo") continue;
+      const base = previous.get(incoming.id);
+      const submitted = local.get(incoming.id);
+      if (!base || incoming.type !== base.type) return null;
+      if (normalizeVersion(incoming.widgetVersion) <= normalizeVersion(base.widgetVersion)) continue;
+      if (!submitted || submitted.type !== base.type) return null;
+      const data = stableStringify(submitted.data);
+      if (data !== stableStringify(base.data) && data !== stableStringify(incoming.data)) return null;
+      patches.set(incoming.id, incoming);
+    }
+    return patches;
+  };
+
   const sendSaveRequest = async (payloadObj: Record<string, unknown>): Promise<Response> => {
     const compressed = pako.gzip(JSON.stringify(payloadObj));
     const MAX_SAVE_RETRIES = 3;
@@ -113,6 +162,7 @@ export const useSaveStore = defineStore("save", () => {
         const timeout = window.setTimeout(() => controller.abort(), SAVE_TIMEOUT_MS);
         res = await fetch("/api/save", {
           method: "POST",
+          keepalive: compressed.byteLength < 60000,
           headers: { ...cacheStore.getHeaders(), "Content-Encoding": "gzip" },
           body: compressed,
           signal: controller.signal,
@@ -154,13 +204,19 @@ export const useSaveStore = defineStore("save", () => {
     dataVersion: { value: number },
     rssFeeds: { value: unknown[] },
     rssCategories: { value: unknown[] },
-    fetchData: () => Promise<void>,
+    _fetchData: () => Promise<void>,
     navVersion?: { value: number },
+    configPatch?: Partial<AppConfig>,
   ): Promise<SaveResult> => {
-    clearScheduledSave();
+    // A staged change must get its own acknowledgement. Never queue it as a
+    // normal save or expose it in the local cache before the server accepts it.
+    if (configPatch && (isSaving.value || conflictResolving.value)) return "no_change";
+    // A failed wallpaper request must leave other pending edits scheduled.
+    if (!configPatch) clearScheduledSave();
     if (conflictResolving.value && !force) { hasPendingSave.value = true; return "no_change"; }
 
-    const doSave = async (): Promise<SaveResult> => {
+    // Queued edits get a regular save, never a retry of a rejected patch or overwrite.
+    const doSave = async (force = false, configPatch?: Partial<AppConfig>): Promise<SaveResult> => {
       if (conflictState.value.show && !force) { hasPendingSave.value = false; return "conflict"; }
       if (configStore.isPageUnloading) return "no_change";
       if (cacheStore.isCacheWriteGuardActive()) { cacheStore.deferredSaveRequested = true; return "no_change"; }
@@ -172,26 +228,66 @@ export const useSaveStore = defineStore("save", () => {
 
       try {
         if (!auth.isLogged) return "unauthorized";
-        if (force && conflictState.value.show) {
-          dataVersion.value = normalizeVersion(conflictState.value.serverVersion);
-        }
+        const baseVersion = force && conflictState.value.show
+          ? normalizeVersion(conflictState.value.serverVersion) : dataVersion.value;
 
-        const body = buildCurrentStateBody(dataVersion.value, rssFeeds, rssCategories);
+        // Freeze the submitted state. Edits made while awaiting the response must
+        // remain distinguishable from the version acknowledged by the server.
+        const body: Record<string, unknown> = JSON.parse(
+          JSON.stringify(buildCurrentStateBody(baseVersion, rssFeeds, rssCategories)),
+        );
+        if (configPatch) Object.assign(body.appConfig as object, configPatch);
         const hasPassword = typeof auth.password === "string" && auth.password.length > 0;
         if (hasPassword) {
           body.password = auth.password;
           sentPassword = true;
         }
         const snapshotJson = buildSnapshotForMemory(body);
-        if (!hasPassword && snapshotJson === lastSavedJson) return "no_change";
+        if (!force && !hasPassword && snapshotJson === lastSavedJson) {
+          widgetsStore.updateLastSavedLayout();
+          hasUnsavedChanges.value = false;
+          return "no_change";
+        }
 
-        cacheStore.saveToCache(body);
-        const res = await sendSaveRequest(body);
+        let res = await sendSaveRequest(body);
+        let merged = new Map<string, SavedWidget>();
+        const submitted = body.widgets as SavedWidget[];
+        const originals = new Map(submitted.map(w => [w.id, w.data]));
+        if (res.status === 409 && !force && !hasPassword && lastSavedJson && navVersion?.value) {
+          const latest = await fetch("/api/data", {
+            headers: cacheStore.getHeaders(), cache: "no-store", signal: AbortSignal.timeout(getSaveTimeoutMs()),
+          });
+          if (latest.ok) {
+            const remote = await latest.json();
+            const patches = mergeWidgetChanges(body, remote, navVersion.value);
+            if (patches && typeof remote.version === "number" && remote.version > dataVersion.value) {
+              merged = patches;
+              for (const w of submitted) {
+                const incoming = patches.get(w.id);
+                if (incoming) {
+                  w.data = incoming.data;
+                  w.widgetVersion = incoming.widgetVersion;
+                }
+              }
+              body.version = remote.version;
+              res = await sendSaveRequest(body);
+            }
+          }
+        }
 
         if (res.ok) {
           conflictState.value.show = false;
-          hasUnsavedChanges.value = false;
           const result = await res.json().catch(() => null);
+          if (configPatch) Object.assign(configStore.appConfig, configPatch);
+          for (const w of submitted) {
+            const current = widgetsStore.widgets.find(item => item.id === w.id) as SavedWidget | undefined;
+            if (!current) continue;
+            if (merged.has(w.id) && stableStringify(current.data) === stableStringify(originals.get(w.id))) {
+              current.data = w.data;
+            }
+            const ver = result?.widgetVersions?.[w.id] ?? w.widgetVersion;
+            if (typeof ver === "number") w.widgetVersion = current.widgetVersion = ver;
+          }
           if (result && typeof (result as { version?: number }).version !== "undefined") {
             dataVersion.value = normalizeVersion((result as { version?: number }).version);
           }
@@ -204,242 +300,22 @@ export const useSaveStore = defineStore("save", () => {
             navVersion: navVersion?.value ?? dataVersion.value,
           });
           lastSavedJson = buildSnapshotForMemory(body, dataVersion.value);
-          widgetsStore.updateLastSavedLayout();
+          hasUnsavedChanges.value = hasPendingSave.value || saveTimer.value !== null ||
+            buildSnapshotForMemory(buildCurrentStateBody(dataVersion.value, rssFeeds, rssCategories)) !== lastSavedJson;
+          if (!hasUnsavedChanges.value) widgetsStore.updateLastSavedLayout();
           if (result && typeof (result as { token?: string }).token === "string" && (result as { token?: string }).token) {
             auth.setToken((result as { token: string }).token);
           }
-          saveCustomScripts();
           return "saved";
         }
 
         if (res.status === 409) {
+          if (configPatch) return "conflict";
           const result = await res.json().catch(() => null);
           const serverVer = (result as { currentVersion?: number } | null)?.currentVersion;
           if (typeof serverVer !== "undefined") {
             const v = normalizeVersion(serverVer);
-            if (conflictState.value.show) return "conflict";
-            // Smart conflict check: skip popup if only widget data changed
-            try {
-              const rd = await (await fetch("/api/data", { headers: cacheStore.getHeaders() })).json();
-              const rSig = buildServerLayoutSignature(buildServerLayoutMap(rd.widgets || []));
-              const lSig = buildServerLayoutSignature(buildServerLayoutMap(widgetsStore.widgets));
-              const rCfg = stripForceNetworkMode((rd.appConfig || {}) as Record<string, unknown>);
-              const lCfg = stripForceNetworkMode(configStore.appConfig as unknown as Record<string, unknown>);
-              const rssFeedsMatch = jsonEqual(rd.rssFeeds || [], rssFeeds.value);
-              const rssCategoriesMatch = jsonEqual(rd.rssCategories || [], rssCategories.value);
-              if (
-                rSig === lSig &&
-                jsonEqual(rd.groups || [], groupsStore.groups) &&
-                jsonEqual(rCfg, lCfg) &&
-                rssFeedsMatch &&
-                rssCategoriesMatch
-              ) {
-                dataVersion.value = v;
-                await fetchData();
-                hasUnsavedChanges.value = false;
-                hasPendingSave.value = false;
-                widgetsStore.updateLastSavedLayout();
-                lastSavedJson = buildSnapshotForMemory(
-                  buildCurrentStateBody(dataVersion.value, rssFeeds, rssCategories),
-                );
-                return "saved";
-              }
-            } catch (e) { console.warn("Smart conflict check failed", e); }
-            // Per-widget LWW 合并：仅当非冲突字段也未在本地修改时静默合并
-            try {
-              const rd = await (await fetch("/api/data", { headers: cacheStore.getHeaders() })).json();
-              const serverWidgets = (rd.widgets || []) as any[];
-              const localWidgets = widgetsStore.widgets as any[];
-              const serverMap = new Map(serverWidgets.map((w: any) => [w.id, w]));
-              const localMap = new Map(localWidgets.map((w: any) => [w.id, w]));
-
-              let lastSaved: Record<string, any> | null = null;
-              let hasLastSaved = false;
-              try {
-                if (lastSavedJson) {
-                  lastSaved = JSON.parse(lastSavedJson) as Record<string, any>;
-                  hasLastSaved = Boolean(lastSaved && typeof lastSaved === "object");
-                }
-              } catch {
-                lastSaved = null;
-                hasLastSaved = false;
-              }
-              const lastSavedWidgets = Array.isArray(lastSaved?.widgets) ? (lastSaved.widgets as any[]) : [];
-              const lastSavedWidgetMap = new Map(lastSavedWidgets.map((w: any) => [w.id, w]));
-
-              const widgetStructureSig = (w: any) =>
-                stableStringify({
-                  type: w?.type,
-                  enable: w?.enable,
-                  isPublic: w?.isPublic,
-                  groupId: w?.groupId,
-                  x: w?.x,
-                  y: w?.y,
-                  w: w?.w,
-                  h: w?.h,
-                  colSpan: w?.colSpan,
-                  rowSpan: w?.rowSpan,
-                  layouts: w?.layouts,
-                  hideOnMobile: w?.hideOnMobile,
-                });
-
-              let canAutoMerge = true;
-              const mergedWidgets = [...localWidgets];
-
-              // Check top-level non-widget fields before merging so local edits aren't overwritten silently
-              let mergedGroups = body.groups;
-              if (!jsonEqual(rd.groups || [], body.groups || [])) {
-                if (hasLastSaved && jsonEqual(lastSaved?.groups || [], body.groups || [])) {
-                  mergedGroups = rd.groups || [];
-                } else {
-                  canAutoMerge = false;
-                }
-              }
-
-              let mergedAppConfig = body.appConfig as Record<string, unknown>;
-              const serverAppConfig = stripForceNetworkMode((rd.appConfig || {}) as Record<string, unknown>);
-              const localAppConfig = (body.appConfig || {}) as Record<string, unknown>;
-              if (canAutoMerge && !jsonEqual(serverAppConfig, localAppConfig)) {
-                const lastSavedAppConfig = stripForceNetworkMode((lastSaved?.appConfig || {}) as Record<string, unknown>);
-                if (hasLastSaved && jsonEqual(lastSavedAppConfig, localAppConfig)) {
-                  mergedAppConfig = { ...localAppConfig, ...serverAppConfig };
-                } else {
-                  canAutoMerge = false;
-                }
-              }
-
-              let mergedRssFeeds = body.rssFeeds;
-              if (canAutoMerge && !jsonEqual(rd.rssFeeds || [], body.rssFeeds || [])) {
-                if (hasLastSaved && jsonEqual(lastSaved?.rssFeeds || [], body.rssFeeds || [])) {
-                  mergedRssFeeds = rd.rssFeeds || [];
-                } else {
-                  canAutoMerge = false;
-                }
-              }
-
-              let mergedRssCategories = body.rssCategories;
-              if (canAutoMerge && !jsonEqual(rd.rssCategories || [], body.rssCategories || [])) {
-                if (hasLastSaved && jsonEqual(lastSaved?.rssCategories || [], body.rssCategories || [])) {
-                  mergedRssCategories = rd.rssCategories || [];
-                } else {
-                  canAutoMerge = false;
-                }
-              }
-
-              if (canAutoMerge) {
-                for (const [id, sw] of serverMap) {
-                  const lw = localMap.get(id);
-                  if (!lw) {
-                    mergedWidgets.push(sw);
-                    continue;
-                  }
-                  const dataDiffers = stableStringify(sw.data) !== stableStringify(lw.data);
-                  const structDiffers = widgetStructureSig(sw) !== widgetStructureSig(lw);
-                  if (dataDiffers || structDiffers) {
-                    const lastSavedW = lastSavedWidgetMap.get(id);
-                    const localDataModified =
-                      !hasLastSaved ||
-                      !lastSavedW ||
-                      (dataDiffers && stableStringify(lastSavedW.data) !== stableStringify(lw.data));
-                    const localStructModified =
-                      !hasLastSaved ||
-                      !lastSavedW ||
-                      (structDiffers && widgetStructureSig(lastSavedW) !== widgetStructureSig(lw));
-                    if (localDataModified || localStructModified) {
-                      canAutoMerge = false;
-                      break;
-                    }
-                    const idx = mergedWidgets.findIndex((w: any) => w.id === id);
-                    if (idx >= 0) mergedWidgets[idx] = sw;
-                  }
-                }
-              }
-
-              // 检查服务端删除的 widget（本地有但服务端没有）
-              if (canAutoMerge) {
-                for (const [id, lw] of localMap) {
-                  if (!serverMap.has(id)) {
-                    const lastSavedW = lastSavedWidgetMap.get(id);
-                    const localModified =
-                      !hasLastSaved ||
-                      !lastSavedW ||
-                      stableStringify(lastSavedW.data) !== stableStringify(lw.data) ||
-                      widgetStructureSig(lastSavedW) !== widgetStructureSig(lw);
-                    if (localModified) {
-                      canAutoMerge = false;
-                      break;
-                    }
-                    const idx = mergedWidgets.findIndex((w: any) => w.id === id);
-                    if (idx >= 0) mergedWidgets.splice(idx, 1);
-                  }
-                }
-              }
-
-              if (canAutoMerge) {
-                const mergedBody: Record<string, unknown> = {
-                  ...body,
-                  widgets: mergedWidgets.map((w: any) => stripWidgetUiState(w)),
-                  groups: mergedGroups,
-                  appConfig: mergedAppConfig,
-                  rssFeeds: mergedRssFeeds,
-                  rssCategories: mergedRssCategories,
-                  version: v,
-                };
-                const mr = await sendSaveRequest(mergedBody);
-                if (mr.status === 401) {
-                  auth.token = ""; auth.username = "";
-                  localStorage.removeItem("flat-nas-token"); localStorage.removeItem("flat-nas-username");
-                  return "unauthorized";
-                }
-                if (mr.ok) {
-                  conflictState.value.show = false;
-                  hasUnsavedChanges.value = false;
-                  hasPendingSave.value = false;
-                  const mrd = await mr.json().catch(() => null);
-                  dataVersion.value = mrd && typeof (mrd as { version?: number }).version !== "undefined" ? normalizeVersion((mrd as { version?: number }).version) : v + 1;
-                  if (navVersion && mrd && typeof (mrd as { navVersion?: number }).navVersion !== "undefined") {
-                    navVersion.value = normalizeVersion((mrd as { navVersion?: number }).navVersion);
-                  }
-                  if (mrd && typeof (mrd as { token?: string }).token === "string" && (mrd as { token?: string }).token) {
-                    auth.setToken((mrd as { token: string }).token);
-                  }
-                  await fetchData();
-                  lastSavedJson = buildSnapshotForMemory(mergedBody, dataVersion.value);
-                  widgetsStore.updateLastSavedLayout();
-                  return "saved";
-                }
-              }
-            } catch (e) { console.warn("LWW merge failed", e); }
-            // 禁止在未合并通过时直接用服务端版本号强覆盖，交由下方冲突检测处理
-            // Show popup only if structure changed
-            const cur = buildServerLayoutSignature(buildServerLayoutMap(widgetsStore.widgets));
-            const lChg = cur !== widgetsStore.lastSavedLayoutSignature;
-            let gUnch = false;
-            let rssFeedsUnch = false;
-            let rssCategoriesUnch = false;
-            try {
-              const lb = JSON.parse(lastSavedJson) as {
-                groups?: unknown;
-                rssFeeds?: unknown;
-                rssCategories?: unknown;
-              } | null;
-              if (lb) {
-                gUnch = jsonEqual(groupsStore.groups, lb.groups || []);
-                rssFeedsUnch = jsonEqual(rssFeeds.value, lb.rssFeeds || []);
-                rssCategoriesUnch = jsonEqual(rssCategories.value, lb.rssCategories || []);
-              }
-            } catch { }
-            if (!lChg && gUnch && rssFeedsUnch && rssCategoriesUnch) {
-              dataVersion.value = v;
-              await fetchData();
-              hasUnsavedChanges.value = false;
-              hasPendingSave.value = false;
-              widgetsStore.updateLastSavedLayout();
-              lastSavedJson = buildSnapshotForMemory(
-                buildCurrentStateBody(dataVersion.value, rssFeeds, rssCategories),
-              );
-              return "saved";
-            }
+            hasUnsavedChanges.value = true;
             conflictState.value = { show: true, serverVersion: v, clientVersion: dataVersion.value };
             hasPendingSave.value = false;
           }
@@ -456,23 +332,26 @@ export const useSaveStore = defineStore("save", () => {
       } catch (e) {
         if (configStore.isPageUnloading) return "no_change";
         console.error("Save failed (full-package offline queue disabled):", e);
-        hasUnsavedChanges.value = true;
+        if (!configPatch) hasUnsavedChanges.value = true;
         throw e;
       } finally {
         if (sentPassword) auth.password = "";
         isSaving.value = false;
-        if (hasPendingSave.value) doSave();
+        if (hasPendingSave.value) {
+          hasUnsavedChanges.value = true;
+          void doSave().catch(error => console.error("Queued save failed", error));
+        }
       }
     };
 
-    if (immediate) return doSave();
+    if (immediate) return doSave(force, configPatch);
     return new Promise((resolve, reject) => {
       pendingSaveResolve = resolve;
       saveTimer.value = setTimeout(() => {
         saveTimer.value = null;
         const done = pendingSaveResolve;
         pendingSaveResolve = null;
-        doSave()
+        doSave(force, configPatch)
           .then((res) => (done ? done(res) : resolve(res)))
           .catch(reject);
       }, 500);
@@ -484,10 +363,12 @@ export const useSaveStore = defineStore("save", () => {
     fetchData: () => Promise<void>,
     saveDataFn: (immediate: boolean, force: boolean) => Promise<string>,
   ) => {
-    conflictState.value.show = false;
     conflictResolving.value = true;
     try {
-      if (action === "remote") await fetchData();
+      if (action === "remote") {
+        await fetchData();
+        conflictState.value.show = false;
+      }
       else await saveDataFn(true, true);
     } finally {
       conflictResolving.value = false;
@@ -671,7 +552,7 @@ export const useSaveStore = defineStore("save", () => {
     offlineQueueCount,
     offlineQueueConflictState,
     syncConfirmModal,
-    markDirty,
+    markDirty, recordSnapshot, widgetPatch, acknowledgeWidget,
     saveData,
     resolveConflict,
     checkVersionAfterActivation,
@@ -680,6 +561,5 @@ export const useSaveStore = defineStore("save", () => {
     resolveOfflineQueueConflict,
     triggerOfflineQueueReplay,
     discardOfflineQueue,
-    saveCustomScripts,
   };
 });

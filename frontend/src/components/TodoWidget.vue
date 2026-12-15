@@ -1,10 +1,9 @@
 <script setup lang="ts">
 /* eslint-disable vue/no-mutating-props */
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import { useStorage, useDebounceFn } from "@vueuse/core";
 import type { WidgetConfig } from "@/types";
 import { useMainStore } from "../stores/main";
-import { useResumeRefresh } from "@/composables/useResumeRefresh";
 
 interface TodoItem {
   id: string;
@@ -16,13 +15,6 @@ const props = defineProps<{ widget: WidgetConfig }>();
 const store = useMainStore();
 const newItem = ref("");
 const saveStatus = ref<"saved" | "saving" | "unsaved">("saved");
-// 只要 WebSocket 长连接已建立（包括反代/隧道/P2P/外网环境）即启用实时推送，断开时自动降级 HTTP 轮询兜底。
-const shouldUseSocket = computed(() => Boolean(store.isConnected));
-const TODO_POLL_INTERVAL_MS = 10000;
-const TODO_POLL_TIMEOUT_MS = 8000;
-const TODO_LOCAL_CHANGE_GRACE_MS = 8000;
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
-let pollController: AbortController | null = null;
 let lastLocalMutationAt = 0;
 
 const normalizeTodoItems = (value: unknown): TodoItem[] => {
@@ -42,84 +34,7 @@ const normalizeTodoItems = (value: unknown): TodoItem[] => {
 
 const todoItems = computed(() => normalizeTodoItems(props.widget.data));
 
-const stopPolling = () => {
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  if (pollController) {
-    pollController.abort();
-    pollController = null;
-  }
-};
-
-const scheduleNextPoll = () => {
-  if (pollTimer) clearTimeout(pollTimer);
-  if (!store.isLogged || shouldUseSocket.value || document.visibilityState === "hidden") return;
-  pollTimer = setTimeout(() => {
-    void pollRemote();
-  }, TODO_POLL_INTERVAL_MS);
-};
-
-const pollRemote = async (force = false) => {
-  if (!store.isLogged) return;
-  if (shouldUseSocket.value && !force) {
-    stopPolling();
-    return;
-  }
-  if (!force) {
-    if (saveStatus.value !== "saved") {
-      scheduleNextPoll();
-      return;
-    }
-    if (Date.now() - lastLocalMutationAt < TODO_LOCAL_CHANGE_GRACE_MS) {
-      scheduleNextPoll();
-      return;
-    }
-  }
-
-  pollController?.abort();
-  const controller = new AbortController();
-  pollController = controller;
-  const timeoutTimer = setTimeout(() => controller.abort(), TODO_POLL_TIMEOUT_MS);
-
-  try {
-    const res = await fetch(`/api/widgets/${encodeURIComponent(props.widget.id)}`, {
-      headers: store.getHeaders(),
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(res.statusText);
-    const payload = (await res.json()) as { success?: boolean; data?: unknown };
-    if (!payload.success) throw new Error("todo payload invalid");
-    const nextItems = normalizeTodoItems(payload.data);
-    const currentItems = normalizeTodoItems(props.widget.data);
-    if (JSON.stringify(currentItems) !== JSON.stringify(nextItems)) {
-      props.widget.data = nextItems;
-    }
-  } catch {
-    // Ignore transient polling failures and try again next cycle.
-  } finally {
-    clearTimeout(timeoutTimer);
-    if (pollController === controller) {
-      pollController = null;
-    }
-    scheduleNextPoll();
-  }
-};
-
-const pushUpdate = useDebounceFn(() => {
-  if (!store.isLogged || !shouldUseSocket.value) return;
-  store.wsSend({
-    type: "todo_update",
-    payload: {
-      token: store.token || localStorage.getItem("flat-nas-token"),
-      widgetId: props.widget.id,
-      content: props.widget.data,
-    },
-  });
-}, 100);
-
+// The shared manifest handles reconnects and HTTP fallback for all widgets.
 const persistSave = useDebounceFn(async () => {
   if (!store.isLogged) return;
   saveStatus.value = "saving";
@@ -128,12 +43,9 @@ const persistSave = useDebounceFn(async () => {
       data: props.widget.data,
       enable: props.widget.enable,
     });
-    if (ok) {
-      pushUpdate();
-    }
-  } finally {
-    saveStatus.value = "saved";
-    scheduleNextPoll();
+    saveStatus.value = ok ? "saved" : "unsaved";
+  } catch {
+    saveStatus.value = "unsaved";
   }
 }, 500);
 
@@ -162,27 +74,10 @@ watch(
   { deep: true },
 );
 
-onMounted(() => {
-  const isEmptyData = !Array.isArray(props.widget.data) || props.widget.data.length === 0;
-  const hasBackup = localBackup.value.length > 0;
-  const isRecentClear = Date.now() - lastClearedAt.value < 60000; // 1分钟内的清空操作
-
-  // 只有当：1.数据为空 2.有备份 3.不是最近的主动清空，才恢复备份
-  if (isEmptyData && hasBackup && !isRecentClear) {
-    props.widget.data = localBackup.value;
-    // 立即保存，确保恢复的数据同步到服务端
-    persistSave();
-  }
-  if (store.isLogged && !shouldUseSocket.value) {
-    void pollRemote(true);
-  }
-});
-
-onUnmounted(() => {
-  stopPolling();
-});
-
+// An empty list can be an intentional deletion on another device. Never
+// republish an old local backup automatically.
 const handleSave = () => {
+  store.markDirty();
   lastLocalMutationAt = Date.now();
   saveStatus.value = "unsaved";
   persistSave();
@@ -196,6 +91,14 @@ const add = () => {
   handleSave();
 };
 
+const toggle = (id: string) => {
+  if (!Array.isArray(props.widget.data)) return;
+  const item = props.widget.data.find((entry: TodoItem) => entry.id === id);
+  if (!item) return;
+  item.done = !item.done;
+  handleSave();
+};
+
 const remove = (index: number | string) => {
   const targetIndex = typeof index === "string" ? Number(index) : index;
   if (Number.isNaN(targetIndex)) return;
@@ -203,38 +106,6 @@ const remove = (index: number | string) => {
   props.widget.data.splice(targetIndex, 1);
   handleSave();
 };
-
-useResumeRefresh({
-  enabled: () => store.isLogged,
-  onHidden: () => {
-    stopPolling();
-  },
-  onVisible: () => {
-    if (!shouldUseSocket.value) {
-      void pollRemote(true);
-    }
-  },
-  onOnline: () => {
-    if (!shouldUseSocket.value) {
-      void pollRemote(true);
-    }
-  },
-});
-
-watch(
-  [() => store.isLogged, shouldUseSocket],
-  ([isLogged, useSocket]) => {
-    if (!isLogged) {
-      stopPolling();
-      return;
-    }
-    if (useSocket) {
-      stopPolling();
-      return;
-    }
-    void pollRemote(true);
-  },
-);
 
 const handleScrollIsolation = (e: WheelEvent) => {
   const el = e.currentTarget as HTMLDivElement;
@@ -266,7 +137,7 @@ const handleScrollIsolation = (e: WheelEvent) => {
           v-if="saveStatus !== 'saved'"
           class="text-[10px] font-normal text-white/60 transition-opacity"
         >
-          {{ saveStatus === "saving" ? "..." : "" }}
+          {{ saveStatus === "saving" ? "..." : "未保存" }}
         </span>
       </div>
       <span class="text-[10px] text-white/60"
@@ -278,8 +149,8 @@ const handleScrollIsolation = (e: WheelEvent) => {
       <div v-for="(item, idx) in todoItems" :key="item.id" class="flex items-start gap-2 group">
         <input
           type="checkbox"
-          v-model="item.done"
-          @change="handleSave"
+          :checked="item.done"
+          @change="toggle(item.id)"
           class="rounded text-white focus:ring-0 cursor-pointer mt-0.5"
         />
         <span

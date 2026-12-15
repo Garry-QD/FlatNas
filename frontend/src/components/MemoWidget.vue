@@ -15,25 +15,17 @@ const { isMobile } = useDevice(toRef(store.appConfig, "deviceMode"));
 const CONFIG = {
   INPUT_COOLDOWN: 2000,
   ACTIVE_INPUT_WINDOW: 3000,
-  POLL_ACTIVE_INTERVAL: 5000,
-  POLL_SILENT_INTERVAL: 10000,
-  POLL_IDLE_INTERVAL: 15000, // Background/Hidden
-  POLL_WEAK_NETWORK: 20000,
-  BROADCAST_THROTTLE: 200,
-  BROADCAST_RETRY_LIMIT: 3,
   CONFLICT_PROMPT_COOLDOWN: 8000,
   TUNNEL_FORWARD_BASELINE_MS: 300,
   SAVE_TIMEOUT_MS: 15000,
   SAVE_TIMEOUT_RETRY_MS: 25000,
-  POLL_TIMEOUT_MS: 8000,
   SAVE_RETRY_LIMIT: 3,
   SAVE_RETRY_BASE_DELAY_MS: 600,
 };
 
 // --- Sync State ---
 const isNetworkOnline = ref(navigator.onLine);
-const userActivityState = ref<'active' | 'silent'>('active');
-const syncState = ref<'idle' | 'inputting' | 'cooldown' | 'broadcasting' | 'offline' | 'conflict'>('idle');
+const syncState = ref<'idle' | 'inputting' | 'cooldown' | 'offline' | 'conflict'>('idle');
 
 // State
 const mode = ref<"simple" | "rich">("simple");
@@ -49,7 +41,6 @@ const conflictState = ref<{ hasConflict: boolean; remoteData: WidgetConfig["data
 });
 const serverTs = ref(0);
 const lastInputAt = ref(0);
-const isBroadcasting = ref(false);
 const isPageVisible = ref(document.visibilityState === "visible");
 const isHydrating = ref(true);
 const hasUserEdited = ref(false);
@@ -75,7 +66,6 @@ const autoSaveDelay = computed(() => {
   if (!store.isLanModeInited || store.effectiveIsLan) return 800;
   return Math.max(900, CONFIG.TUNNEL_FORWARD_BASELINE_MS * 3);
 });
-const preferSocketSync = computed(() => Boolean(store.isConnected));
 
 // ---- Soft Lease (Active Editing Lease) ----
 const leaseNowMs = ref(Date.now());
@@ -373,7 +363,6 @@ const buildConflictSignature = (content: string, serverTs: number, nextMode: str
   `${serverTs}|${nextMode}|${content.length}|${content.slice(0, 64)}`;
 
 let serverSaveTimer: ReturnType<typeof setTimeout> | null = null;
-let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 let conflictRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let saveRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let saveRetryCount = 0;
@@ -601,12 +590,10 @@ const saveToServer = async (immediate = false, keepalive = false) => {
         markSaveError(`保存失败：服务异常(${res.status})`);
         return;
       }
-      if (data?.data) {
-        hasUserEdited.value = false;
-        applyRemotePayload(data.data);
-      } else {
-        hasUserEdited.value = false;
-      }
+      // A slow acknowledgement may arrive after the next keystroke.
+      if (data?.data) serverTs.value = parsePayload(data.data).serverTs || serverTs.value;
+      hasUserEdited.value = payload.content !== localData.value || payload.mode !== mode.value;
+      if (hasUserEdited.value) pendingSave.value = true;
       saveRetryCount = 0;
       if (saveRetryTimer) {
         clearTimeout(saveRetryTimer);
@@ -670,12 +657,9 @@ const applyRemotePayload = (payload: WidgetConfig["data"], force = false) => {
   if (!force && parsed.serverTs && parsed.serverTs <= serverTs.value) return;
   if (conflictState.value.hasConflict && !force) return; // Block remote updates during conflict
   
-  if (isEditing.value) {
-    if (parsed.serverTs) {
-      serverTs.value = parsed.serverTs;
-    }
-    return;
-  }
+  // Keep the original revision while editing. A different remote edit must
+  // be detected by the save endpoint, even when its push arrived first.
+  if (!force && (isEditing.value || hasUserEdited.value || isSaving.value)) return;
   if (parsed.content !== localData.value || parsed.serverTs !== serverTs.value) {
     isHydrating.value = true;
     localData.value = parsed.content;
@@ -693,207 +677,34 @@ const applyRemotePayload = (payload: WidgetConfig["data"], force = false) => {
   }
 };
 
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
+// The shared manifest tracks memo timestamps, including when WS is blocked.
+// Only committed content is broadcast by the server. The local clock updates
+// the lease display without polling or publishing a draft.
 let idleCheckTimer: ReturnType<typeof setInterval> | null = null;
-let currentPollInterval = CONFIG.POLL_ACTIVE_INTERVAL;
-let pollRetryCount = 0;
-
-const pollRemote = async (force = false) => {
-  // Fix Risk 3: Check isSaving to avoid race condition
-  // 外网/隧道场景下 WebSocket 可能被阻断，此时 HTTP `/api/memo/:id` 仍可用。
-  // 因此只要用户已登录且组件状态允许，就继续用 HTTP 轮询兜底。
-  if (!store.isLogged || isEditing.value || isSaving.value || syncState.value !== "idle") return;
-  const id = props.widget.id;
-  if (!id) return;
-  
-  // Fix Risk 2: Skip polling if WebSocket is connected and healthy
-  if (preferSocketSync.value && store.isConnected && !force) {
-    scheduleNextPoll();
-    return;
-  }
-
-  if (import.meta.env.MODE === "test") return;
-  try {
-    const res = await fetchWithTimeout(
-      `/api/memo/${id}`,
-      { headers: store.getHeaders(), cache: "no-store" },
-      CONFIG.POLL_TIMEOUT_MS,
-    );
-    if (!res.ok) throw new Error(res.statusText);
-    const parsedBody = await parseJsonBody(res);
-    if (!parsedBody.isJson) {
-      throw new Error("invalid_content_type");
-    }
-    const data = parsedBody.data as { success?: boolean; data?: WidgetConfig["data"] } | null;
-    if (data?.success && data?.data) {
-      applyRemotePayload(data.data);
-    }
-    pollRetryCount = 0; // Success reset
-  } catch {
-    pollRetryCount++;
-  } finally {
-    scheduleNextPoll();
-  }
-};
-
-const scheduleNextPoll = () => {
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  if (!store.isLogged || syncState.value !== "idle") return;
-  // 后台挂机或 WS 健康在线时不启动轮询定时器
-  if (!isPageVisible.value || document.visibilityState === "hidden") return;
-  if (preferSocketSync.value && store.isConnected) return;
-
-  let interval = userActivityState.value === "active"
-    ? CONFIG.POLL_ACTIVE_INTERVAL
-    : CONFIG.POLL_SILENT_INTERVAL;
-
-  // Backoff strategy
-  if (pollRetryCount > 0) {
-    const backoff = Math.min(5000 * Math.pow(2, pollRetryCount), 30000);
-    interval = Math.max(interval, backoff);
-  }
-
-  pollTimer = setTimeout(pollRemote, interval);
-  currentPollInterval = interval;
-};
-
-let lastBroadcastTime = 0;
-let broadcastRetryCount = 0;
-
-const performBroadcast = () => {
-  if (!store.isLogged || !preferSocketSync.value || !store.isConnected) return;
-  const payload = buildPayload();
-
-  try {
-    store.wsSend({
-      type: "memo_update",
-      payload: {
-        token: store.token || localStorage.getItem("flat-nas-token"),
-        widgetId: props.widget.id,
-        content: payload,
-      },
-    });
-    broadcastRetryCount = 0;
-  } catch {
-    if (broadcastRetryCount < CONFIG.BROADCAST_RETRY_LIMIT) {
-      broadcastRetryCount++;
-      setTimeout(performBroadcast, 1000 * Math.pow(2, broadcastRetryCount));
-    }
-  }
-};
-
-const scheduleBroadcast = () => {
-  if (!isBroadcasting.value || !store.isLogged) return;
-  
-  const now = Date.now();
-  const remaining = CONFIG.BROADCAST_THROTTLE - (now - lastBroadcastTime);
-  
-  if (remaining <= 0) {
-    if (broadcastTimer) {
-      clearTimeout(broadcastTimer);
-      broadcastTimer = null;
-    }
-    performBroadcast();
-    lastBroadcastTime = now;
-  } else if (!broadcastTimer) {
-    broadcastTimer = setTimeout(() => {
-      performBroadcast();
-      lastBroadcastTime = Date.now();
-      broadcastTimer = null;
-    }, remaining);
-  }
-};
 
 const updateSyncMode = () => {
-  // If in conflict, stay in conflict state until resolved
-  if (conflictState.value.hasConflict) {
-    syncState.value = "conflict";
-    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-    return;
-  }
-
-  if (!isNetworkOnline.value) {
-    syncState.value = "offline";
-    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
-    return;
-  }
-
-  const now = Date.now();
-  const timeSinceInput = now - lastInputAt.value;
-  if (isEditing.value) {
-    const isInputActive = timeSinceInput <= CONFIG.ACTIVE_INPUT_WINDOW;
-    syncState.value = isInputActive ? "inputting" : "cooldown";
-    isBroadcasting.value = isInputActive;
-    if (pollTimer) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-    return;
-  }
-
-  const isInCooldown = timeSinceInput <= (CONFIG.ACTIVE_INPUT_WINDOW + CONFIG.INPUT_COOLDOWN);
-  if (isInCooldown) {
-    syncState.value = "cooldown";
-    isBroadcasting.value = false;
-    if (pollTimer) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-  } else {
-    syncState.value = "idle";
-    isBroadcasting.value = false;
-    
-    if (!pollTimer) {
-      scheduleNextPoll();
-    } else {
-      // If we switched from silent to active, we restart timer to react faster
-      if (userActivityState.value === "active" && currentPollInterval > CONFIG.POLL_ACTIVE_INTERVAL) {
-         clearTimeout(pollTimer);
-         pollTimer = setTimeout(pollRemote, 0); 
-      }
-    }
+  if (conflictState.value.hasConflict) syncState.value = "conflict";
+  else if (!isNetworkOnline.value) syncState.value = "offline";
+  else {
+    const elapsed = Date.now() - lastInputAt.value;
+    if (isEditing.value && elapsed <= CONFIG.ACTIVE_INPUT_WINDOW) syncState.value = "inputting";
+    else if (isEditing.value || elapsed <= CONFIG.ACTIVE_INPUT_WINDOW + CONFIG.INPUT_COOLDOWN) syncState.value = "cooldown";
+    else syncState.value = "idle";
   }
 };
 
 const handleVisibilityChange = () => {
   isPageVisible.value = document.visibilityState === "visible";
   leaseNowMs.value = Date.now();
-  if (!isPageVisible.value) {
-    if (pollTimer) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-    return;
-  }
+  if (!isPageVisible.value) return;
   updateSyncMode();
-  if (pendingSave.value) {
-    void saveToServer(true);
-  } else if (store.isLogged && !isEditing.value && !(preferSocketSync.value && store.isConnected)) {
-    void pollRemote(true);
-  }
-};
-
-// --- Monitoring ---
-let activityTimer: ReturnType<typeof setTimeout> | null = null;
-const handleUserActivity = () => {
-  if (userActivityState.value === "silent") {
-    userActivityState.value = "active";
-    updateSyncMode();
-  }
-  if (activityTimer) clearTimeout(activityTimer);
-  activityTimer = setTimeout(() => {
-    userActivityState.value = "silent";
-    updateSyncMode();
-  }, 30000); // 30s silent -> active
+  if (pendingSave.value) void saveToServer(true);
 };
 
 const handleOnline = () => {
   isNetworkOnline.value = true;
   updateSyncMode();
-  if (pendingSave.value || syncState.value === "cooldown") {
+  if (pendingSave.value || hasUserEdited.value) {
     void saveToServer(true);
   }
 };
@@ -921,6 +732,8 @@ const handleBlur = () => {
   updateSyncMode();
   if (hasUserEdited.value || pendingSave.value) {
     saveToServer(true);
+  } else if (props.widget.data) {
+    applyRemotePayload(props.widget.data);
   }
   if (hasLeaseSupport()) {
     void releaseLease(false);
@@ -938,9 +751,7 @@ const handleInputActivity = () => {
       startLeaseRenewLoop();
     }
   }
-  handleUserActivity(); // Also trigger activity
   updateSyncMode();
-  scheduleBroadcast();
 };
 
 const handleInnerWheel = (e: WheelEvent) => {
@@ -1149,32 +960,6 @@ watch(
   },
 );
 
-// Socket 监听已迁移到 store
-let memoSocketBound = false;
-const bindMemoSocketListeners = () => {
-  memoSocketBound = true;
-};
-const unbindMemoSocketListeners = () => {
-  memoSocketBound = false;
-};
-
-watch(
-  [() => store.isLogged, preferSocketSync],
-  ([isLogged, useSocket]) => {
-    if (!isLogged) {
-      unbindMemoSocketListeners();
-      return;
-    }
-    if (useSocket) {
-      bindMemoSocketListeners();
-    } else {
-      unbindMemoSocketListeners();
-    }
-    void pollRemote(true);
-  },
-  { immediate: true },
-);
-
 onMounted(() => {
   updateSyncMode();
   idleCheckTimer = setInterval(() => {
@@ -1187,23 +972,17 @@ onMounted(() => {
   // Monitoring
   window.addEventListener("online", handleOnline);
   window.addEventListener("offline", handleOffline);
-  document.addEventListener("mousemove", handleUserActivity);
-  document.addEventListener("keydown", handleUserActivity);
-  document.addEventListener("touchstart", handleUserActivity);
   window.addEventListener("beforeunload", handleBeforeUnload);
-  handleUserActivity(); // Init
 
   refreshVersions();
 });
 
 onUnmounted(() => {
-  if (pollTimer) clearTimeout(pollTimer);
   if (idleCheckTimer) clearInterval(idleCheckTimer);
   stopLeaseRenewLoop();
   void releaseLease(true);
   if (serverSaveTimer) clearTimeout(serverSaveTimer);
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
-  if (broadcastTimer) clearTimeout(broadcastTimer);
   if (conflictRetryTimer) clearTimeout(conflictRetryTimer);
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   document.removeEventListener("pointerdown", handleDocPointerDown);
@@ -1211,14 +990,9 @@ onUnmounted(() => {
   // Cleanup monitoring
   window.removeEventListener("online", handleOnline);
   window.removeEventListener("offline", handleOffline);
-  document.removeEventListener("mousemove", handleUserActivity);
-  document.removeEventListener("keydown", handleUserActivity);
-  document.removeEventListener("touchstart", handleUserActivity);
   window.removeEventListener("beforeunload", handleBeforeUnload);
 
-  unbindMemoSocketListeners();
 
-  if (activityTimer) clearTimeout(activityTimer);
   if (hasUserEdited.value || pendingSave.value) {
     saveToServer(true, true);
   }

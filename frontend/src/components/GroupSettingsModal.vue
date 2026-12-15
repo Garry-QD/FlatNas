@@ -2,21 +2,33 @@
 import { computed } from "vue";
 import { useMainStore } from "../stores/main";
 import type { NavGroup } from "../types";
+import { horizontalCardLength } from "@/utils/gridLayout";
 import IconShape from "./IconShape.vue";
+import CanvasCard from "./CanvasCard.vue";
 import IconUploader from "./IconUploader.vue";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 
 const props = defineProps<{
   show: boolean;
   groupId: string | null;
+  processIcon: (icon: string) => string;
+  formatBytes: (bytes: number, decimals?: number) => string;
 }>();
 
 const emit = defineEmits(["update:show"]);
 const store = useMainStore();
-
+const anchors = [
+  "top-left", "top-center", "top-right", "middle-left", "middle-center",
+  "middle-right", "bottom-left", "bottom-center", "bottom-right",
+] as const;
+const anchorLabels = ["左上", "上方居中", "右上", "左侧", "正中", "右侧", "左下", "下方居中", "右下"];
 const group = computed(() => {
   return store.groups.find((g) => g.id === props.groupId);
 });
+const layout = computed(() => group.value?.cardLayout || store.appConfig.cardLayout || "vertical");
+const cardLength = computed(() => horizontalCardLength(
+  group.value?.cardLength, group.value?.cardSize ?? store.appConfig.cardSize ?? 120,
+));
 
 const close = () => emit("update:show", false);
 
@@ -45,6 +57,9 @@ const handleReset = () => {
     // Let's try setting them to undefined.
     store.updateGroup(id, {
       titleColor: undefined,
+      titleAnchor: undefined,
+      cardLength: undefined,
+      iconSize: undefined,
       cardLayout: undefined,
       cardSize: undefined,
       gridGap: undefined,
@@ -118,19 +133,19 @@ const bgAlpha = computed({
     panel-class="max-w-md"
     @close="close"
   >
-    <div class="bg-white rounded-2xl shadow-2xl w-full overflow-hidden">
+    <div class="bg-white rounded-2xl shadow-2xl w-full overflow-hidden flex flex-col max-h-[calc(100dvh-2rem)]">
       <!-- Header -->
       <div
         class="px-6 py-4 border-b border-gray-100 flex justify-between items-center bg-gray-50/50"
       >
         <h3 class="text-lg font-bold text-gray-800">分组设置</h3>
-        <button @click="close" class="text-gray-400 hover:text-gray-600 text-2xl leading-none">
+        <button aria-label="关闭分组设置" @click="close" class="w-10 h-10 text-gray-400 hover:text-gray-600 text-2xl leading-none">
           &times;
         </button>
       </div>
 
       <!-- Body -->
-      <div class="p-6 space-y-6 max-h-[70vh] overflow-y-auto">
+      <div class="p-3 sm:p-6 space-y-6 max-h-[70vh] overflow-y-auto overscroll-contain">
         <!-- Group Title -->
         <div>
           <label class="block text-sm font-bold text-gray-600 mb-2">分组标题</label>
@@ -139,7 +154,7 @@ const bgAlpha = computed({
               :value="group.title"
               @input="(e) => updateGroup({ title: (e.target as HTMLInputElement).value })"
               type="text"
-              class="flex-1 px-4 py-2 rounded-lg border border-gray-200 focus:border-blue-500 outline-none transition-colors"
+              class="flex-1 min-w-0 px-4 py-2 rounded-lg border border-gray-200 focus:border-blue-500 outline-none transition-colors"
             />
             <input
               type="color"
@@ -149,13 +164,12 @@ const bgAlpha = computed({
               title="标题颜色"
             />
           </div>
-
           <!-- Auto Hide Title Toggle -->
           <div
             class="flex items-center justify-between bg-gray-50 p-3 rounded-lg border border-gray-100"
           >
             <div class="flex flex-col">
-              <span class="text-xs font-bold text-gray-700">自动隐藏标题</span>
+              <span class="text-xs font-bold text-gray-700">自动隐藏分组标题</span>
               <span class="text-[10px] text-gray-400">鼠标悬停时才显示组名和操作按钮</span>
             </div>
             <label class="relative inline-flex items-center cursor-pointer">
@@ -181,7 +195,7 @@ const bgAlpha = computed({
           <h4 class="text-sm font-bold text-gray-800 mb-4 flex items-center gap-2">
             <span>📐 布局设置</span>
             <span
-              v-if="group.cardLayout"
+              v-if="group.cardLayout || group.titleAnchor || group.cardLength"
               class="text-[10px] px-2 py-0.5 bg-blue-100 text-blue-600 rounded-full"
               >已自定义</span
             >
@@ -194,26 +208,52 @@ const bgAlpha = computed({
               <div class="flex gap-2 bg-gray-100 p-1 rounded-lg">
                 <button
                   @click="updateGroup({ cardLayout: 'vertical' })"
-                  class="flex-1 py-1.5 text-xs rounded-md transition-all flex items-center justify-center gap-1"
+                  :aria-pressed="layout === 'vertical'"
+                  class="flex-1 min-h-10 text-sm rounded-md transition-all flex items-center justify-center gap-1"
                   :class="
-                    (group.cardLayout || store.appConfig.cardLayout) === 'vertical'
+                    layout === 'vertical'
                       ? 'bg-white shadow-sm text-blue-600 font-bold'
                       : 'text-gray-500 hover:text-gray-700'
                   "
                 >
-                  <span class="text-base">📱</span> 垂直
+                  <span aria-hidden="true" class="text-base">📱</span> 垂直
                 </button>
                 <button
                   @click="updateGroup({ cardLayout: 'horizontal' })"
-                  class="flex-1 py-1.5 text-xs rounded-md transition-all flex items-center justify-center gap-1"
+                  :aria-pressed="layout === 'horizontal'"
+                  class="flex-1 min-h-10 text-sm rounded-md transition-all flex items-center justify-center gap-1"
                   :class="
-                    (group.cardLayout || store.appConfig.cardLayout) === 'horizontal'
+                    layout === 'horizontal'
                       ? 'bg-white shadow-sm text-blue-600 font-bold'
                       : 'text-gray-500 hover:text-gray-700'
                   "
                 >
-                  <span class="text-base">💳</span> 水平
+                  <span aria-hidden="true" class="text-base">💳</span> 水平卡片
                 </button>
+              </div>
+            </div>
+            <div>
+              <div class="flex items-center justify-between mb-2">
+                <div class="text-xs font-bold text-gray-600">卡片标题位置</div>
+                <button type="button" class="px-2 min-h-10 rounded-lg text-xs bg-gray-100 aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
+                  :aria-pressed="!group.titleAnchor" @click="updateGroup({ titleAnchor: undefined })">跟随布局</button>
+              </div>
+              <div class="flex items-center justify-between gap-2">
+                <div class="flex-1 min-w-0 h-32 rounded-xl bg-slate-100 grid grid-cols-1 place-items-center overflow-hidden" inert>
+                  <div v-if="group.items[0]" class="title-preview pointer-events-none"
+                    :style="layout === 'horizontal' ? { width: cardLength + 'px', aspectRatio: '2.4' } : { width: '148px', height: '144px' }">
+                    <CanvasCard :item="group.items[0]" :group="group" :is-edit-mode="false"
+                      :process-icon="processIcon" :format-bytes="formatBytes" />
+                  </div>
+                  <span v-else class="text-xs text-gray-500">暂无卡片</span>
+                </div>
+                <div role="group" aria-label="卡片标题位置" class="grid grid-cols-3 gap-1 shrink-0">
+                  <button v-for="(value, index) in anchors" :key="value" type="button"
+                    :title="anchorLabels[index]" :aria-label="anchorLabels[index]" :data-title-anchor="value"
+                    :aria-pressed="group.titleAnchor === value"
+                    class="h-10 w-11 rounded-lg text-xs bg-gray-100 text-gray-400 hover:bg-blue-100 aria-pressed:bg-blue-600 aria-pressed:text-white"
+                    @click="updateGroup({ titleAnchor: value })">●</button>
+                </div>
               </div>
             </div>
           </div>
@@ -453,6 +493,13 @@ const bgAlpha = computed({
 </template>
 
 <style scoped>
+.title-preview {
+  zoom: 0.65;
+  min-width: 0;
+  max-width: 94%;
+  --card-bg-color: white;
+  --card-border-color: #e2e8f0;
+}
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
   height: 16px;

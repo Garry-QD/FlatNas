@@ -1,4 +1,10 @@
 {
+  "ambient": {
+    "loading": "Consultando el tiempo en Amap…",
+    "missing": "Configura la clave de Amap en los ajustes del tiempo.",
+    "unavailable": "La ubicación o el tiempo de Amap no están disponibles.",
+    "egress": "IP pública del servidor"
+  },
   "title": "Configuración",
   "tabs": {
     "style": "Apariencia y diseño",
@@ -100,7 +106,7 @@
     "dayMode": "Modo diurno",
     "dayModeDesc": "Día 6:00-18:00, Noche 18:00-6:00 ajuste automático de máscara a",
     "weatherEffect": "Efecto meteorológico",
-    "weatherEffectDesc": "Activar automáticamente el efecto de lluvia en el fondo en días de lluvia",
+    "weatherEffectDesc": "Consulta Amap cada hora por IP. Los efectos de lluvia, nieve y niebla a pantalla completa usan CPU y GPU y aumentan el consumo de batería en móviles y tabletas.",
     "setAsWallpaper": "Establecer como fondo de pantalla",
     "topBarLayout": "Diseño de barra superior",
     "standardLayout": "Estándar",
@@ -601,7 +607,7 @@
     "dayModeSection": "Modo día",
     "dayModeDescFull": "Día 6:00-18:00, noche 18:00-6:00 ajusta automáticamente la máscara a",
     "weatherEffectSection": "Efectos climáticos ambientales",
-    "weatherEffectDescFull": "Activar automáticamente efecto de lluvia en el fondo durante clima lluvioso",
+    "weatherEffectDescFull": "Consulta Amap cada hora por IP. Los efectos de lluvia, nieve y niebla a pantalla completa usan CPU y GPU y aumentan el consumo de batería en móviles y tabletas.",
     "bgImageLabel": "Imagen de fondo",
     "uploadMusicBtn": "Subir música",
     "refreshingList": "Actualizando...",

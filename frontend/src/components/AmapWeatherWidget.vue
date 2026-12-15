@@ -191,17 +191,9 @@ const weatherBgClass = computed(() => {
 });
 
 const init = async () => {
-  if (!props.widget.data) {
-    // eslint-disable-next-line vue/no-mutating-props
-    props.widget.data = {
-      city: "", // Default empty to trigger IP location
-      apiKey: "",
-    };
-  }
-  configForm.value.city = props.widget.data.city || "";
-  configForm.value.apiKey = props.widget.data.apiKey || "";
-
-  const effectiveKey = props.widget.data.apiKey || store.appConfig.amapKey;
+  configForm.value.city = props.widget.data?.city || "";
+  configForm.value.apiKey = props.widget.data?.apiKey || "";
+  const effectiveKey = configForm.value.apiKey || store.appConfig.amapKey;
 
   if (effectiveKey || !store.isLogged) {
     await fetchWeather();

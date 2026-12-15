@@ -1,4 +1,10 @@
 {
+  "ambient": {
+    "loading": "Checking Amap weather…",
+    "missing": "Set an Amap key in weather settings.",
+    "unavailable": "Amap location or weather is temporarily unavailable.",
+    "egress": "Using the server’s public IP"
+  },
   "title": "Settings",
   "tabs": {
     "style": "Appearance",
@@ -100,7 +106,7 @@
     "dayMode": "Day Mode",
     "dayModeDesc": "Day 6:00-18:00, Night 18:00-6:00 auto-adjust mask to",
     "weatherEffect": "Weather Effect",
-    "weatherEffectDesc": "Auto-enable rain effect on rainy days",
+    "weatherEffectDesc": "Checks Amap hourly using your IP. Full-screen rain, snow and fog effects use CPU and GPU resources and increase battery use on phones and tablets.",
     "setAsWallpaper": "Set as Wallpaper",
     "topBarLayout": "Top Bar Layout",
     "standardLayout": "Standard",
@@ -601,7 +607,7 @@
     "dayModeSection": "Day mode",
     "dayModeDescFull": "Day 6:00-18:00, night 18:00-6:00 automatically adjusts mask to",
     "weatherEffectSection": "Ambient weather effects",
-    "weatherEffectDescFull": "Auto-enable rain effect on background during rainy weather",
+    "weatherEffectDescFull": "Checks Amap hourly using your IP. Full-screen rain, snow and fog effects use CPU and GPU resources and increase battery use on phones and tablets.",
     "bgImageLabel": "Background image",
     "uploadMusicBtn": "Upload music",
     "refreshingList": "Refreshing...",

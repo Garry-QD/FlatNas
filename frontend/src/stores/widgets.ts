@@ -168,65 +168,39 @@ export const useWidgetsStore = defineStore("widgets", () => {
     getHeaders: () => Record<string, string>,
     dataVersion: { value: number },
     navVersion?: { value: number },
+    onConflict?: (version: number) => void,
+    onMissedUpdate?: () => void,
   ): Promise<boolean> => {
     try {
-      const w = widgets.value.find((x) => x.id === widgetId);
-      const widgetVersion = w ? Number((w as unknown as Record<string, unknown>)["widgetVersion"] ?? 0) : 0;
-      const body = { ...payload, version: dataVersion.value, widgetVersion };
-      const res = await fetch(`/api/widgets/${encodeURIComponent(widgetId)}`, {
-        method: "PUT",
-        headers: { ...getHeaders(), "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        const result = await res.json().catch(() => null);
-        if (result && typeof (result as { version?: number }).version !== "undefined") {
-          dataVersion.value = Math.max(0, Math.floor((result as { version?: number }).version!));
-        }
-        if (navVersion && result && typeof (result as { navVersion?: number }).navVersion !== "undefined") {
-          navVersion.value = Math.max(0, Math.floor((result as { navVersion?: number }).navVersion!));
-        }
-        if (w && result && typeof (result as { widgetVersion?: number }).widgetVersion !== "undefined") {
-          (w as unknown as Record<string, unknown>)["widgetVersion"] = (result as { widgetVersion?: number }).widgetVersion;
-        }
-        return true;
-      }
-      if (res.status === 409) {
-        const result = await res.json().catch(() => null);
-        const serverVersion = (result as { currentVersion?: number })?.currentVersion;
-        const serverWidgetVersion = (result as { widgetVersion?: number })?.widgetVersion;
-        if (typeof serverVersion === "number") {
-          dataVersion.value = serverVersion;
-        }
-        if (typeof serverWidgetVersion === "number" && serverWidgetVersion !== widgetVersion) {
-          // Concurrent modification to this exact widget on server; do not blindly overwrite
-          console.warn(
-            `[saveSingleWidget] Widget conflict for ${widgetId}: local v${widgetVersion}, server v${serverWidgetVersion}`,
-          );
-          return false;
-        }
-        // Only global data version moved (another widget/group changed); safe to retry with same widgetVersion
-        const retryBody = { ...payload, version: dataVersion.value, widgetVersion };
-        const retry = await fetch(`/api/widgets/${encodeURIComponent(widgetId)}`, {
+      const widget = widgets.value.find((x) => x.id === widgetId);
+      if (!widget) return false;
+      const widgetVersion = Number(widget.widgetVersion ?? 0);
+      const base = dataVersion.value;
+      let version = base;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetch(`/api/widgets/${encodeURIComponent(widgetId)}`, {
           method: "PUT",
           headers: { ...getHeaders(), "Content-Type": "application/json" },
-          body: JSON.stringify(retryBody),
+          body: JSON.stringify({ ...payload, version, widgetVersion }),
+          signal: AbortSignal.timeout(60000),
         });
-        if (retry.ok) {
-          const retryResult = await retry.json().catch(() => null);
-          if (retryResult && typeof (retryResult as { version?: number }).version !== "undefined") {
-            dataVersion.value = Math.max(0, Math.floor((retryResult as { version?: number }).version!));
-          }
-          if (navVersion && retryResult && typeof (retryResult as { navVersion?: number }).navVersion !== "undefined") {
-            navVersion.value = Math.max(0, Math.floor((retryResult as { navVersion?: number }).navVersion!));
-          }
-          if (w && retryResult && typeof (retryResult as { widgetVersion?: number }).widgetVersion !== "undefined") {
-            (w as unknown as Record<string, unknown>)["widgetVersion"] = (retryResult as { widgetVersion?: number }).widgetVersion;
+        const result = await res.json();
+        if (res.ok && typeof result.version === "number") {
+          if (typeof result.widgetVersion === "number") widget.widgetVersion = result.widgetVersion;
+          // Retrying against a newer version does not mean we have its other changes.
+          if (version === base && dataVersion.value === base && result.version >= base && result.version <= base + 1) {
+            dataVersion.value = result.version;
+            if (navVersion && typeof result.navVersion === "number") navVersion.value = result.navVersion;
+          } else {
+            onMissedUpdate?.();
           }
           return true;
         }
-        console.warn(`[saveSingleWidget] Retry after 409 also failed for ${widgetId}`);
+        if (res.status !== 409 || typeof result.currentVersion !== "number") return false;
+        version = result.currentVersion;
+        if (result.widgetVersion != null && result.widgetVersion !== widgetVersion) break;
       }
+      onConflict?.(version);
       return false;
     } catch (e) {
       console.error(`[saveSingleWidget] Failed for ${widgetId}:`, e);

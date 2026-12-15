@@ -10,7 +10,7 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: ${{ github.event_name == 'workflow_dispatch' && 'true' || '' }}
   DOCKER_IMAGE: qdnas/flatnas
-  APP_VERSION: 2.0.0
+  APP_VERSION: 2.0.1
 
 permissions:
   contents: write
@@ -41,6 +41,7 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64
           tags: ${{ env.DOCKER_IMAGE }}:amd64
+          labels: org.opencontainers.image.version=${{ env.APP_VERSION }}
           cache-from: type=gha
           outputs: type=docker,dest=docker_images/flatnas-amd64.tar
           build-args: |
@@ -54,6 +55,7 @@ jobs:
           file: ./Dockerfile
           platforms: linux/arm64
           tags: ${{ env.DOCKER_IMAGE }}:arm64
+          labels: org.opencontainers.image.version=${{ env.APP_VERSION }}
           cache-from: type=gha
           outputs: type=docker,dest=docker_images/flatnas-arm64.tar
           build-args: |
@@ -76,8 +78,8 @@ jobs:
       - name: Build Backend
         run: |
           cd backend
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o flatnas-server-amd64 .
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o flatnas-server-arm64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o flatnas-server-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o flatnas-server-arm64 .
 
       # 2. Build Frontend (Vue)
       - name: Set up Node.js
@@ -108,6 +110,11 @@ jobs:
           cp backend/flatnas-server-arm64 release_pack_arm64/flatnas-server
           cp -r frontend/dist/* release_pack_arm64/server/public/
           cp deploy_debian.sh release_pack_arm64/
+          chmod +x release_pack_{amd64,arm64}/{flatnas-server,deploy_debian.sh}
+          notes=".github/releases/v${APP_VERSION}.md"
+          if [ -f "$notes" ]; then
+            echo "RELEASE_NOTES=$notes" >> "$GITHUB_ENV"
+          fi
 
       # 4. Zip Artifacts
       - name: Create ZIP Archives
@@ -124,6 +131,8 @@ jobs:
           tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', env.APP_VERSION) }}
           name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', env.APP_VERSION) }}
           generate_release_notes: true
+          body_path: ${{ env.RELEASE_NOTES }}
+          fail_on_unmatched_files: true
           files: |
             flatnas-amd64.zip
             flatnas-arm64.zip

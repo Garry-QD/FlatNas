@@ -563,26 +563,26 @@ const submit = async () => {
     @close="close"
   >
     <div
-      class="rounded-2xl shadow-2xl w-full overflow-hidden"
+      class="rounded-2xl shadow-2xl w-full overflow-hidden flex flex-col max-h-[calc(100dvh-2rem)]"
       :class="isNightDaylightMode ? 'night-settings bg-slate-900/60 backdrop-blur-xl border border-white/10' : 'bg-white'"
     >
       <div
-        class="px-6 py-4 border-b border-gray-100 flex justify-between items-center bg-white select-none"
+        class="px-3 sm:px-6 py-2 sm:py-4 border-b border-gray-100 flex justify-between items-center bg-white select-none"
       >
-        <h3 class="text-lg font-bold text-gray-800">{{ data ? "修改项目" : "添加新项目" }}</h3>
+        <h3 class="text-base sm:text-lg font-bold text-gray-800">{{ data ? "修改项目" : "添加新项目" }}</h3>
 
-        <div class="flex items-center gap-2 ml-auto mr-4">
+        <div class="flex items-center gap-2 ml-auto sm:mr-4">
           <GroupSelector v-model="localGroupId" />
         </div>
 
-        <button @click="close" class="text-gray-400 hover:text-gray-600 text-2xl leading-none">
+        <button @click="close" aria-label="关闭卡片编辑" class="w-10 h-10 text-gray-400 hover:text-gray-600 text-2xl leading-none">
           &times;
         </button>
       </div>
 
-      <div class="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
+      <div class="p-3 sm:p-6 space-y-5 max-h-[70vh] overflow-y-auto overscroll-contain">
         <div class="flex gap-3">
-          <div class="flex-1">
+          <div class="flex-1 min-w-0">
             <label class="block text-sm font-medium text-gray-600 mb-1"
               >标题 <span class="text-red-500">*</span></label
             >

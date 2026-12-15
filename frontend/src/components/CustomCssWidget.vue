@@ -198,9 +198,7 @@ const save = async () => {
 
   try {
     const success = await store.saveSingleWidget(props.widget.id, { data: newData });
-    if (success) {
-      store.markDirty();
-    } else {
+    if (!success) {
       store.markDirty();
     }
   } catch (e) {

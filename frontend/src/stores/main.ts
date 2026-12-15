@@ -98,40 +98,10 @@ export const useMainStore = defineStore("main", () => {
   const refreshResources = configStore.refreshResources;
   const getAssetUrl = configStore.getAssetUrl;
   const resourceVersion = computed(() => configStore.resourceVersion);
+  // Only the script editor writes to the separate scripts resource.
   const updateCustomScripts = (doSave = true) => {
-    if (configStore.appConfig.customCssList) {
-      configStore.appConfig.customCss = configStore.appConfig.customCssList
-        .filter((item) => item.enable)
-        .map((item) => `/* ${item.name} */\n${item.content}`)
-        .join("\n\n");
-    }
-    if (configStore.appConfig.customJsList) {
-      configStore.appConfig.customJs = configStore.appConfig.customJsList
-        .filter((item) => item.enable)
-        .map((item) => `// ${item.name}\n${item.content}`)
-        .join("\n\n");
-    }
-    if (doSave) {
-      sync.markDirty();
-      saveCustomScripts();
-    }
-  };
-
-  const saveCustomScripts = async () => {
-    try {
-      if (!isLogged.value) return;
-      const res = await fetch("/api/custom-scripts", {
-        method: "POST",
-        headers: getHeaders(),
-        body: JSON.stringify({
-          css: configStore.appConfig.customCssList || [],
-          js: configStore.appConfig.customJsList || [],
-        }),
-      });
-      if (!res.ok) console.error("Failed to save custom scripts");
-    } catch (e) {
-      console.error("Error saving custom scripts", e);
-    }
+    if (doSave) sync.markDirty();
+    networkStore.updateCustomScripts(doSave);
   };
 
   // ---- Groups ----
@@ -210,28 +180,7 @@ export const useMainStore = defineStore("main", () => {
     await widgetsStore.saveWidget(id, data);
     sync.markDirty();
   };
-  const saveSingleWidget = (widgetId: string, payload: Record<string, unknown>) =>
-    widgetsStore.saveSingleWidget(
-      widgetId,
-      payload,
-      getHeaders,
-      {
-        get value() {
-          return sync.dataVersion;
-        },
-        set value(v: number) {
-          sync.dataVersion = v;
-        },
-      },
-      {
-        get value() {
-          return sync.navVersion;
-        },
-        set value(v: number) {
-          sync.navVersion = v;
-        },
-      },
-    );
+  const saveSingleWidget = sync.saveSingleWidget;
 
   // ---- Sync / WS ----
   const isConnected = computed(() => sync.isConnected);

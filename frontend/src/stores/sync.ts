@@ -1,8 +1,8 @@
-import { ref, computed, watch, nextTick } from "vue";
+import { ref, computed, watch, nextTick, toRef } from "vue";
 import { defineStore } from "pinia";
 import { useWebSocket } from "@vueuse/core";
 import { normalizeVersion } from "@/utils/storeHelpers";
-import type { LuckyStunData, SyncManifest, WidgetLease } from "@/types";
+import type { AppConfig, LuckyStunData, NavGroup, RssCategory, RssFeed, SyncManifest, WidgetConfig, WidgetLease } from "@/types";
 import { useAuthStore } from "./auth";
 import { useWidgetsStore } from "./widgets";
 import { useGroupsStore } from "./groups";
@@ -23,11 +23,12 @@ export const useSyncStore = defineStore("sync", () => {
   const networkStore = useNetworkStore();
 
   // ---- WebSocket ----
-  const lastWsUrl = ref("");
+  const socketReady = ref(false);
+  let failedHandshakes = 0;
   const wsUrl = computed(() => {
     if (typeof window === "undefined") return "";
     // In dev mode, connect directly to backend WS port to avoid Vite proxy issues
-    if (import.meta.env.DEV) {
+    if (import.meta.env.DEV && ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname) && location.protocol === "http:") {
       const backend = import.meta.env.VITE_BACKEND || "http://127.0.0.1:3000";
       const url = new URL(backend);
       const wsProtocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -37,18 +38,15 @@ export const useSyncStore = defineStore("sync", () => {
     return toWsUrl("/ws");
   });
 
-  const trackWsUrlChange = (url: string) => {
-    if (url && url !== lastWsUrl.value) {
-      lastWsUrl.value = url;
-    }
-  };
-
   const { status, data: wsRawData, send: wsSendRaw, open: wsOpen, close: wsClose } = useWebSocket(
     () => wsUrl.value,
     {
       autoReconnect: {
         retries: Infinity,
         delay: (attempt: number) => {
+          // Some relays accept the upgrade and immediately close it. VueUse
+          // resets its retry count on open, so also count failed handshakes.
+          attempt = Math.max(attempt, failedHandshakes);
           if (attempt <= 3) return 500 * (attempt + 1);
           const base = Math.min(1000 * Math.pow(2, Math.min(attempt, 15)), 30000);
           const jitter = base * 0.2 * (Math.random() * 2 - 1);
@@ -60,96 +58,38 @@ export const useSyncStore = defineStore("sync", () => {
         },
       },
       immediate: false,
-      heartbeat: {
-        message: JSON.stringify({ type: "ping" }),
-        interval: 15000,
-        pongTimeout: 8000,
-      },
-      onConnected: (ws) => {
-        if (ws?.url) trackWsUrlChange(ws.url);
-        wsContinuousFailures = 0;
-        rapidDisconnectCount = 0;
+      // network_heartbeat already keeps the backend's read deadline alive.
+      // The backend sends its own ping and does not answer a second client ping.
+      onMessage: (_, event) => {
         networkStore.markFresh();
+        handleMessage(event.data);
       },
+      onConnected: () => networkStore.markFresh(),
       onDisconnected: () => {
-        wsContinuousFailures++;
-        // Rapid failure detection: if 3+ disconnects within 5s, WS is likely blocked by proxy
-        const now = Date.now();
-        if (now - lastDisconnectTime < 5000) {
-          rapidDisconnectCount++;
-          if (rapidDisconnectCount >= 3 && auth.isLogged && !isHttpPollingActive) {
-            console.warn("[WS] Rapid failures detected (proxy env?), starting HTTP polling immediately");
-            startHttpPolling();
-          }
-        } else {
-          rapidDisconnectCount = 1;
-        }
-        lastDisconnectTime = now;
-        if (wsContinuousFailures > 6) {
-          console.warn(`[WS] ${wsContinuousFailures} consecutive disconnections, scheduling manifest sync`);
-          setTimeout(() => syncWithManifest({ allowCacheReuse: true }), 0);
-        }
+        if (!socketReady.value) failedHandshakes++;
+        socketReady.value = false;
+        networkStore.markStale();
+        if (auth.isLogged) startHttpPolling();
       },
     },
   );
 
-  // Rapid failure detection for proxy environments where WS upgrade is unsupported
-  let rapidDisconnectCount = 0;
-  let lastDisconnectTime = 0;
-
-  let wsHealthCheckTimer: ReturnType<typeof setInterval> | null = null;
-
-  const startWsHealthCheck = () => {
-    if (wsHealthCheckTimer) return;
-    wsHealthCheckTimer = setInterval(() => {
-      if (!auth.isLogged || status.value !== "OPEN") return;
-      if (networkStore.isStale(30000)) {
-        const elapsed = Date.now() - networkStore.lastPingAt;
-        console.warn(`[WS] Health check: pong stale for ${elapsed}ms, forcing reconnect`);
-        forceWsReconnect();
-      }
-    }, 10000);
-  };
-
-  const stopWsHealthCheck = () => {
-    if (wsHealthCheckTimer) {
-      clearInterval(wsHealthCheckTimer);
-      wsHealthCheckTimer = null;
-    }
-  };
-
+  let reopenTimer: ReturnType<typeof setTimeout> | undefined;
   const forceWsReconnect = () => {
-    if (!auth.isLogged) return;
-    const currentUrl = wsUrl.value;
-    if (!currentUrl) return;
-    console.log(`[WS] Force reconnect: currentUrl=${currentUrl}`);
-    lastWsUrl.value = currentUrl;
-    stopWsHealthCheck();
+    if (!auth.isLogged || !wsUrl.value || reopenTimer) return;
     networkStore.markStale();
     wsClose();
-    setTimeout(() => {
-      if (auth.isLogged) {
-        wsOpen();
-        startWsHealthCheck();
-      }
-    }, 2000);
-  };
-
-  const getWsNetworkSignature = (): { url: string; hostname: string; isDev: boolean } => {
-    const current = wsUrl.value;
-    try {
-      const parsed = new URL(current);
-      return { url: current, hostname: parsed.hostname, isDev: import.meta.env.DEV };
-    } catch {
-      return { url: current, hostname: "", isDev: import.meta.env.DEV };
-    }
+    reopenTimer = setTimeout(() => {
+      reopenTimer = undefined;
+      if (auth.isLogged && status.value === "CLOSED") wsOpen();
+    }, 1000);
   };
 
   const wsSend = (message: Record<string, unknown>) => {
     if (status.value === "OPEN") wsSendRaw(JSON.stringify(message));
   };
 
-  const isConnected = computed(() => status.value === "OPEN");
+  const isConnected = computed(() => status.value === "OPEN" && socketReady.value);
 
   // ---- Device identity & manifest/lease state ----
   const initClientId = (): string => {
@@ -183,8 +123,8 @@ export const useSyncStore = defineStore("sync", () => {
   const widgetVersions = ref<Record<string, number>>({});
   const widgetLeases = ref<Record<string, WidgetLease>>({});
   const pendingServerVersion = ref(0);
-  const rssFeeds = ref([]);
-  const rssCategories = ref([]);
+  const rssFeeds = ref<RssFeed[]>([]);
+  const rssCategories = ref<RssCategory[]>([]);
   const luckyStunData = ref<LuckyStunData | null>(null);
 
   const setWidgetLease = (widgetId: string, lease: WidgetLease | null) => {
@@ -199,12 +139,8 @@ export const useSyncStore = defineStore("sync", () => {
   };
 
   // ---- State flags ----
-  let wsMessageHandlerBound = false;
   let visibilityVersionCheckBound = false;
   let isInitializing = false;
-  let isFirstConnect = true;
-  let wsWasConnectedBefore = false;
-  let wsContinuousFailures = 0;
   let applyingServerDepth = 0;
   const isApplyingServerData = () => applyingServerDepth > 0;
   const runWithServerDataApply = async (fn: () => void | Promise<void>) => {
@@ -217,7 +153,6 @@ export const useSyncStore = defineStore("sync", () => {
     }
   };
   const initCompleted = ref(false);
-  const WS_FALLBACK_THRESHOLD = 5;
   let isHttpPollingActive = false;
   const isHttpPollingDesired = ref(false);
   const isHttpPollingActiveRef = computed(() => isHttpPollingActive || isHttpPollingDesired.value);
@@ -229,22 +164,10 @@ export const useSyncStore = defineStore("sync", () => {
   // ---- Guest/Auth dual state tree isolation ----
   // Tracks the source role of the current active layout state
   let activeStateRole: "auth" | "guest" | "unknown" = "unknown";
-  // True if the current active layout contains non-public widgets/groups
-  let hasNonPublicLayout = false;
-
-  const detectHasNonPublicLayout = (): boolean => {
-    const widgets = widgetsStore.widgets;
-    const hasNonPublicWidget = widgets.some((w: any) => w.isPublic !== true);
-    const groups = groupsStore.groups;
-    const hasNonPublicGroup = (groups || []).some((g: any) => g.isPublic !== true);
-    return hasNonPublicWidget || hasNonPublicGroup;
-  };
-
   const detectResponseRole = (data: Record<string, unknown>): "auth" | "guest" => {
     if (data.username && data.version !== undefined) return "auth";
-    if (Array.isArray(data.widgets)) {
-      const allPublic = (data.widgets as any[]).every((w: any) => w.isPublic === true);
-      if (allPublic && (data.widgets as any[]).length > 0) return "guest";
+    if (Array.isArray(data.widgets) && data.widgets.length > 0) {
+      if (data.widgets.every(w => w?.isPublic === true)) return "guest";
     }
     return "auth";
   };
@@ -322,16 +245,16 @@ export const useSyncStore = defineStore("sync", () => {
   };
 
   const ensureHttpPollingTimer = () => {
-    if (!isHttpPollingDesired.value || status.value === "OPEN" || !auth.isLogged) return;
+    if (!isHttpPollingDesired.value || isConnected.value || !auth.isLogged) return;
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
       pauseHttpPollingTimer();
       return;
     }
     if (httpPollTimer) return;
     isHttpPollingActive = true;
-    console.log("[HTTP polling] Foreground manifest poll active (12s interval)");
+    const interval = configStore.forceNetworkMode === "latency" ? 25000 : 12000;
     httpPollTimer = setInterval(async () => {
-      if (!isHttpPollingDesired.value || status.value === "OPEN" || !auth.isLogged) {
+      if (!isHttpPollingDesired.value || isConnected.value || !auth.isLogged) {
         stopHttpPolling();
         return;
       }
@@ -342,17 +265,17 @@ export const useSyncStore = defineStore("sync", () => {
       try {
         await syncWithManifest({ allowCacheReuse: true });
       } catch (e) { console.warn("[HTTP polling] Manifest poll failed:", e); }
-    }, 12000);
+    }, interval);
   };
 
   const startHttpPolling = () => {
-    if (status.value === "OPEN" || !auth.isLogged) return;
+    if (isConnected.value || !auth.isLogged) return;
     isHttpPollingDesired.value = true;
     ensureHttpPollingTimer();
   };
 
   // ---- handleDataUpdate ----
-  const handleDataUpdate = (data: Record<string, unknown>) => {
+  const handleDataUpdate = (data: Record<string, unknown>, discardLocal = false) => {
     applyingServerDepth++;
     try {
       // Route by role: guest responses must never overwrite auth state layout
@@ -381,7 +304,7 @@ export const useSyncStore = defineStore("sync", () => {
       }
 
       if (Array.isArray(data.groups)) {
-        groupsStore.groups = (data.groups as any[]).map((g) =>
+        groupsStore.groups = (data.groups as NavGroup[]).map((g) =>
           g && typeof g === "object" && !isFreeCanvasGroup(g) && typeof g.isPublic !== "boolean"
             ? { ...g, isPublic: true }
             : g,
@@ -390,8 +313,8 @@ export const useSyncStore = defineStore("sync", () => {
         groupsStore.groups = [];
       }
 
-      const normalizedWidgets = widgetsStore.normalizeIncomingWidgets(data.widgets as any, auth.isLogged);
-      widgetsStore.applyServerWidgets(normalizedWidgets, auth.isLogged, widgetsStore.layoutEditInProgress);
+      const normalizedWidgets = widgetsStore.normalizeIncomingWidgets(data.widgets as WidgetConfig[] | undefined, auth.isLogged);
+      widgetsStore.applyServerWidgets(normalizedWidgets, auth.isLogged, !discardLocal && widgetsStore.layoutEditInProgress);
       migrateDivCardsToCanvas(widgetsStore.widgets, groupsStore.groups);
       syncWidgetVersionsFromWidgets(widgetsStore.widgets);
 
@@ -445,14 +368,19 @@ export const useSyncStore = defineStore("sync", () => {
       if (typeof configStore.appConfig.widgetAreaRows !== "number") {
         configStore.appConfig.widgetAreaRows = typeof configStore.appConfig.widgetAreaSize === "number" ? configStore.appConfig.widgetAreaSize : 4;
       }
-      if (data.rssFeeds) rssFeeds.value = data.rssFeeds as any;
-      if (data.rssCategories) rssCategories.value = data.rssCategories as any;
+      if (Array.isArray(data.rssFeeds)) rssFeeds.value = data.rssFeeds;
+      if (Array.isArray(data.rssCategories)) rssCategories.value = data.rssCategories;
 
       // Update dual state tree role tracking
       activeStateRole = responseRole;
-      hasNonPublicLayout = detectHasNonPublicLayout();
 
-      networkStore.fetchCustomScripts();
+      saveStore.recordSnapshot(dataVersion.value, rssFeeds.value, rssCategories.value);
+      const config = configStore.appConfig;
+      void networkStore.fetchCustomScripts().then(() => {
+        if (config === configStore.appConfig && !blocked.value) {
+          saveStore.recordSnapshot(dataVersion.value, rssFeeds.value, rssCategories.value);
+        }
+      });
       widgetsStore.updateLastSavedLayout();
       cacheStore.saveToCache(buildCacheSnapshot(data));
       saveStore.hasUnsavedChanges = false;
@@ -463,285 +391,226 @@ export const useSyncStore = defineStore("sync", () => {
     }
   };
 
-  // ---- fetchAndProcessData ----
-  const fetchAndProcessData = async () => {
-    if (cacheStore.isFetchingData) return;
+  // All automatic paths (WS, other tabs, visibility and HTTP) share one queue.
+  const widgetWrites = ref(0);
+  const blocked = computed(() => saveStore.hasUnsavedChanges || saveStore.isSaving ||
+    saveStore.saveTimer !== null || widgetWrites.value > 0 || saveStore.conflictState.show ||
+    configStore.isServerSyncLocked || widgetsStore.layoutEditInProgress ||
+    (cacheStore.hasServerSnapshot && widgetsStore.layoutDirty));
+  let syncTimer: ReturnType<typeof setTimeout> | undefined;
+  let needsCheck = false;
+  const flushPending = () => {
+    if (pendingServerVersion.value <= dataVersion.value) pendingServerVersion.value = 0;
+    if ((!needsCheck && !pendingServerVersion.value) || !auth.isLogged || isInitializing ||
+        blocked.value || document.visibilityState === "hidden" || syncTimer ||
+        activeManifestSyncPromise || cacheStore.isFetchingData) return;
+    syncTimer = setTimeout(() => {
+      syncTimer = undefined;
+      if (blocked.value || !auth.isLogged || document.visibilityState === "hidden") return;
+      if (needsCheck || pendingServerVersion.value > dataVersion.value) void syncWithManifest({ allowCacheReuse: true });
+    }, configStore.forceNetworkMode === "latency" ? 500 : 150);
+  };
+  const scheduleSync = (version?: number) => {
+    if (version) pendingServerVersion.value = Math.max(version, pendingServerVersion.value);
+    else needsCheck = true;
+    flushPending();
+  };
+
+  const fetchAndProcessData = async (discardLocal = false): Promise<void> => {
+    if (cacheStore.isFetchingData && discardLocal) throw new Error("刷新中，请稍后重试");
+    if (cacheStore.isFetchingData || (blocked.value && !discardLocal)) {
+      needsCheck = true;
+      return;
+    }
     cacheStore.isFetchingData = true;
+    const token = auth.token;
     try {
-      const headers: Record<string, string> = {};
-      if (auth.token) headers["Authorization"] = `Bearer ${auth.token}`;
-      const res = await fetch(`/api/data`, { headers, cache: "no-store" });
-      if (!res.ok) return;
+      const res = await fetch("/api/data", {
+        headers: networkStore.getHeaders(), cache: "no-store", signal: AbortSignal.timeout(60000),
+      });
+      if (!res.ok) throw new Error(`Data fetch failed: ${res.status}`);
       const data = await res.json();
-      if (configStore.isServerSyncLocked && saveStore.hasUnsavedChanges) return;
-      if (saveStore.saveTimer !== null || saveStore.isSaving) return;
-      if (widgetsStore.layoutDirty) {
-        if (!confirm("检测到云端数据更新，但您当前有未保存的布局修改。\n是否放弃本地修改并使用云端版本覆盖？")) return;
-      }
-      handleDataUpdate(data);
-      widgetsStore.updateLastSavedLayout();
-      if (!cacheStore.hasServerSnapshot) {
-        cacheStore.markServerSnapshotReady();
-      }
-    } catch (e) { console.error("Fetch data failed", e); }
-    finally { cacheStore.isFetchingData = false; }
-  };
-
-  // ---- 增量合并：批量拉取变化的 widget ----
-  const fetchAndMergeWidgets = async (changedIds: string[], deletedIds: string[], targetVersion?: number) => {
-    try {
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (auth.token) headers["Authorization"] = `Bearer ${auth.token}`;
-      const res = await fetch("/api/widgets/batch", {
-        method: "POST",
-        headers,
-        cache: "no-store",
-        body: JSON.stringify({ ids: changedIds }),
-      });
-      if (!res.ok) throw new Error(`Batch fetch failed: ${res.status}`);
-      const result = await res.json() as { success?: boolean; widgets?: any[] };
-      if (!result.success || !Array.isArray(result.widgets)) throw new Error("Invalid batch response");
-
-      await runWithServerDataApply(() => {
-        for (const sw of result.widgets!) {
-          const idx = widgetsStore.widgets.findIndex((x: any) => x.id === sw.id);
-          if (idx >= 0) {
-            widgetsStore.widgets[idx] = { ...widgetsStore.widgets[idx], ...sw };
-          } else {
-            widgetsStore.widgets.push(sw);
-          }
-          if (sw.type === "memo") {
-            const d = (sw.data || {}) as Record<string, unknown>;
-            widgetVersions.value[sw.id] = normalizeVersion(d.server_ts ?? d.serverTs ?? 0);
-          } else {
-            widgetVersions.value[sw.id] = normalizeVersion(sw.widgetVersion);
-          }
-        }
-        // 删除已移除的 widget
-        if (deletedIds.length > 0) {
-          const delSet = new Set(deletedIds);
-          widgetsStore.widgets = widgetsStore.widgets.filter((w: any) => !delSet.has(w.id));
-          for (const delId of deletedIds) {
-            delete widgetVersions.value[delId];
-          }
-        }
-        if (typeof targetVersion === "number" && targetVersion > dataVersion.value) {
-          dataVersion.value = targetVersion;
-        }
-      });
-      cacheStore.saveToCache(buildCacheSnapshot({}));
+      if (token !== auth.token) return;
+      if (!discardLocal && blocked.value) { needsCheck = true; return; }
+      if (cacheStore.hasServerSnapshot && auth.isLogged && activeStateRole === "auth" &&
+          normalizeVersion(data.version) < dataVersion.value) return;
+      handleDataUpdate(data, discardLocal);
+      cacheStore.markServerSnapshotReady();
     } catch (e) {
-      // 增量失败，降级全量
-      console.warn("[DeltaPush] Incremental failed, fallback to full sync", e);
-      await fetchAndProcessData();
+      console.warn("Fetch data failed", e);
+      if (discardLocal) throw e;
+    } finally {
+      cacheStore.isFetchingData = false;
+      if (!activeManifestSyncPromise) flushPending();
     }
   };
 
-  // ---- 按需拉取单个 Memo ----
-  const fetchSingleMemo = async (widgetId: string): Promise<boolean> => {
-    if (!auth.isLogged) return false;
-    try {
-      const headers: Record<string, string> = {};
-      if (auth.token) headers["Authorization"] = `Bearer ${auth.token}`;
-      const res = await fetch(`/api/memo/${encodeURIComponent(widgetId)}`, {
-        method: "GET",
-        headers,
-        cache: "no-store",
-      });
-      if (!res.ok) return false;
-      const json = (await res.json()) as { success?: boolean; data?: Record<string, unknown> };
-      if (!json?.success || !json.data) return false;
-      const remoteTs = normalizeVersion(json.data.server_ts ?? json.data.serverTs ?? 0);
-      await runWithServerDataApply(() => {
-        const w = widgetsStore.widgets.find((x: any) => x.id === widgetId);
-        if (w) {
-          w.data = json.data;
-        }
-        widgetVersions.value[widgetId] = remoteTs;
-      });
-      cacheStore.saveToCache(buildCacheSnapshot({}));
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  // ---- 轻量版本清单同步：navVersion 一致直接 0 正文传输复用缓存，仅拉取落后组件 ----
+  // Compare versions first. Validate the entire response before committing a new
+  // version so a partial batch or a slow response never acknowledges missing data.
   const syncWithManifest = async (options?: { allowCacheReuse?: boolean }): Promise<boolean> => {
     if (activeManifestSyncPromise) return activeManifestSyncPromise;
+    if (blocked.value || cacheStore.isFetchingData) { needsCheck = true; return true; }
+    needsCheck = false;
+    const token = auth.token;
+    const targetAtStart = pendingServerVersion.value;
+    const startedAtVersion = dataVersion.value;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), configStore.forceNetworkMode === "latency" ? 45000 : 15000);
+    const request = { signal: controller.signal, cache: "no-store" as const, headers: networkStore.getHeaders() };
+    const canApply = () => {
+      if (token !== auth.token) return false;
+      if (blocked.value || startedAtVersion !== dataVersion.value) { needsCheck = true; return false; }
+      return true;
+    };
     activeManifestSyncPromise = (async () => {
       try {
         lastManifestSyncAt = Date.now();
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 10000);
-        activePollAbortController = controller;
-        const headers: Record<string, string> = {};
-        if (auth.token) headers["Authorization"] = `Bearer ${auth.token}`;
-        const res = await fetch("/api/sync/manifest", {
-          method: "GET",
-          headers,
-          cache: "no-store",
-          signal: controller.signal,
-        }).finally(() => {
-          clearTimeout(timeout);
-          if (activePollAbortController === controller) activePollAbortController = null;
-        });
+        const res = await fetch("/api/sync/manifest", request);
         if (!res.ok) return false;
-        const manifest = (await res.json()) as SyncManifest;
-        if (!manifest?.success) return false;
-
-        widgetLeases.value = manifest.leases ? { ...manifest.leases } : {};
-
-        if (configStore.isServerSyncLocked && saveStore.hasUnsavedChanges) return true;
-        if (saveStore.saveTimer !== null || saveStore.isSaving) return true;
-
-        const remoteNavVer = normalizeVersion(manifest.navVersion || manifest.version);
-        const remoteVer = normalizeVersion(manifest.version);
-        const canReuseCache =
-          (Boolean(options?.allowCacheReuse) || cacheStore.hasServerSnapshot) &&
-          navVersion.value > 0 &&
-          remoteNavVer === navVersion.value &&
-          (widgetsStore.widgets.length > 0 || groupsStore.groups.length > 0);
-
-        if (!canReuseCache) {
-          if (saveStore.hasUnsavedChanges) {
-            if (remoteVer > pendingServerVersion.value) pendingServerVersion.value = remoteVer;
-            return true;
-          }
+        const manifest = await res.json() as SyncManifest;
+        if (!manifest?.success || !canApply()) return false;
+        const version = normalizeVersion(manifest.version);
+        if (version < startedAtVersion) return false;
+        widgetLeases.value = { ...manifest.leases };
+        const nav = normalizeVersion(manifest.navVersion || version);
+        const local = new Map(widgetsStore.widgets.map(w => [w.id, w]));
+        const entries = Object.entries(manifest.widgets || {});
+        if ((!options?.allowCacheReuse && !cacheStore.hasServerSnapshot) || !nav || nav !== navVersion.value ||
+            entries.some(([id]) => !local.has(id))) {
           await fetchAndProcessData();
-          return true;
+          return cacheStore.hasServerSnapshot && dataVersion.value >= version;
         }
-
-        // 导航骨架版本一致：0 /api/data 正文传输，直接激活本地缓存快照
-        if (!cacheStore.hasServerSnapshot) {
-          widgetsStore.updateLastSavedLayout();
-          cacheStore.markServerSnapshotReady();
+        const changed: string[] = [];
+        const memos: string[] = [];
+        for (const [id, remote] of entries) {
+          if (normalizeVersion(remote) <= (widgetVersions.value[id] ?? 0)) continue;
+          if (local.get(id)?.type === "memo") memos.push(id);
+          else changed.push(id);
         }
-        if (remoteVer > dataVersion.value) {
-          dataVersion.value = remoteVer;
-        }
-
-        // 比对各组件版本，按需仅拉取落后组件
-        const manifestWidgets = manifest.widgets || {};
-        const laggingWidgetIds: string[] = [];
-        const laggingMemoIds: string[] = [];
-        const localMap = new Map(widgetsStore.widgets.map((w: any) => [w.id, w]));
-
-        for (const [id, remoteWVer] of Object.entries(manifestWidgets)) {
-          const localW = localMap.get(id) as Record<string, unknown> | undefined;
-          const localKnownVer = widgetVersions.value[id] ?? 0;
-          if (!localW) {
-            laggingWidgetIds.push(id);
-            continue;
-          }
-          if (localW.type === "memo") {
-            const memoData = (localW.data || {}) as Record<string, unknown>;
-            const localMemoTs = Math.max(
-              localKnownVer,
-              normalizeVersion(memoData.server_ts ?? memoData.serverTs ?? 0),
-            );
-            if (normalizeVersion(remoteWVer) > localMemoTs) {
-              laggingMemoIds.push(id);
-            }
-          } else {
-            const localVer = Math.max(localKnownVer, normalizeVersion(localW.widgetVersion));
-            if (normalizeVersion(remoteWVer) > localVer) {
-              laggingWidgetIds.push(id);
-            }
-          }
-        }
-
-        if (laggingWidgetIds.length === 0 && laggingMemoIds.length === 0) {
-          return true;
-        }
-
-        if (!auth.isLogged) {
-          // 访客模式没有 /api/widgets/batch 与 /api/memo/:id 权限，按需拉公开全量
+        if (!auth.isLogged && (changed.length || memos.length)) {
           await fetchAndProcessData();
-          return true;
+          return cacheStore.hasServerSnapshot;
         }
-
-        if (laggingWidgetIds.length > 0) {
-          await fetchAndMergeWidgets(laggingWidgetIds, [], remoteVer);
+        const updates = new Map<string, { data: unknown; version: number }>();
+        if (changed.length) {
+          const batch = await fetch("/api/widgets/batch", {
+            ...request, method: "POST", body: JSON.stringify({ ids: changed }),
+          });
+          const result = batch.ok && await batch.json();
+          if (!result?.success || !Array.isArray(result.widgets)) throw new Error("Invalid widget batch");
+          for (const w of result.widgets) {
+            const rev = normalizeVersion(w.widgetVersion);
+            if (rev >= normalizeVersion(manifest.widgets?.[w.id])) updates.set(w.id, { data: w.data, version: rev });
+          }
+          if (changed.some(id => !updates.has(id))) throw new Error("Incomplete widget batch");
         }
-        for (const memoId of laggingMemoIds) {
-          await fetchSingleMemo(memoId);
+        for (const id of memos) {
+          const response = await fetch(`/api/memo/${encodeURIComponent(id)}`, request);
+          const memo = response.ok && await response.json();
+          const rev = normalizeVersion(memo?.data?.server_ts ?? memo?.data?.serverTs);
+          if (!memo?.success || rev < normalizeVersion(manifest.widgets?.[id])) throw new Error("Incomplete memo");
+          updates.set(id, { data: memo.data, version: rev });
+        }
+        if (!canApply()) return false;
+        if (updates.size || version !== startedAtVersion || !cacheStore.hasServerSnapshot) {
+          await runWithServerDataApply(() => {
+            for (const [id, update] of updates) {
+              const widget = local.get(id);
+              if (!widget || update.version <= (widgetVersions.value[id] ?? 0)) continue;
+              widget.data = update.data;
+              if (widget.type !== "memo") widget.widgetVersion = update.version;
+              widgetVersions.value[id] = update.version;
+            }
+            dataVersion.value = version;
+            saveStore.recordSnapshot(version, rssFeeds.value, rssCategories.value);
+            cacheStore.saveToCache(buildCacheSnapshot({}));
+            widgetsStore.updateLastSavedLayout();
+            cacheStore.markServerSnapshotReady();
+          });
         }
         return true;
       } catch (e) {
-        console.warn("[Manifest] syncWithManifest failed:", e);
+        console.warn("[Manifest] Synchronization failed", e);
+        if (!controller.signal.aborted && canApply() && pendingServerVersion.value > startedAtVersion) {
+          await fetchAndProcessData();
+        }
         return false;
       } finally {
+        clearTimeout(timeout);
         activeManifestSyncPromise = null;
+        // Only retry immediately if a new notification arrived during this request.
+        if (needsCheck || pendingServerVersion.value > targetAtStart) flushPending();
+        else if (pendingServerVersion.value <= dataVersion.value) pendingServerVersion.value = 0;
       }
     })();
     return activeManifestSyncPromise;
   };
 
   // ---- WebSocket connect watch ----
-  watch(status, async (newStatus) => {
-    if (newStatus === "OPEN") {
-      console.log("WS connected");
-      stopHttpPolling();
-      wsContinuousFailures = 0;
-      const isReconnect = wsWasConnectedBefore;
-      if (!isReconnect) isFirstConnect = false;
-      wsWasConnectedBefore = true;
-      if (auth.isLogged && auth.token) wsSend({ type: "auth", payload: { token: auth.token } });
-      networkStore.startNetworkHeartbeat(wsSend);
-      startWsHealthCheck();
-      startVersionCheck();
-      if (isFirstConnect) return;
-      try {
-        await syncWithManifest({ allowCacheReuse: true });
-        if (saveStore.hasUnsavedChanges) { saveStore.hasPendingSave = true; setTimeout(() => saveData(), 2000); }
-      } catch (e) { console.warn("[WS reconnect] Failed to sync manifest:", e); }
-      const oldMode = configStore.systemConfig.authMode;
-      await networkStore.fetchSystemConfig();
-      if (configStore.systemConfig.authMode !== oldMode) {
-        setTimeout(async () => {
-          await networkStore.fetchSystemConfig();
-          if (configStore.systemConfig.authMode !== oldMode) { if (auth.isLogged) doLogout(); else init(); }
-        }, 500);
-      }
-    } else if (newStatus === "CLOSED") {
-      if (newStatus === "CLOSED") { console.log("WS disconnected"); wsContinuousFailures++; }
+  let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+  watch(status, (newStatus) => {
+    clearTimeout(handshakeTimer);
+    if (newStatus === "CLOSED") {
       networkStore.stopNetworkHeartbeat();
       stopVersionCheck();
-      // Only trigger HTTP polling fallback when authenticated; guests use HTTP-only mode
-      if (auth.isLogged && wsContinuousFailures >= WS_FALLBACK_THRESHOLD && !isHttpPollingActive) startHttpPolling();
+      return;
     }
+    if (!auth.isLogged) { wsClose(); return; }
+    handshakeTimer = setTimeout(() => {
+      if (!isConnected.value && auth.isLogged) {
+        startHttpPolling();
+        forceWsReconnect();
+      }
+    }, configStore.forceNetworkMode === "latency" ? 30000 : 10000);
+    if (newStatus === "OPEN") wsSend({ type: "auth", payload: { token: auth.token } });
   });
 
-  // ---- WebSocket message watch ----
-  watch(wsRawData, (rawMsg) => {
-    if (!rawMsg || !wsMessageHandlerBound) return;
+  const onSocketReady = async () => {
+    clearTimeout(handshakeTimer);
+    if (socketReady.value) return;
+    socketReady.value = true;
+    failedHandshakes = 0;
+    stopHttpPolling();
+    networkStore.startNetworkHeartbeat(wsSend);
+    startVersionCheck();
+    if (isInitializing || !initCompleted.value) return;
+    scheduleSync();
+    const oldMode = configStore.systemConfig.authMode;
+    await networkStore.fetchSystemConfig();
+    if (configStore.systemConfig.authMode !== oldMode) {
+      setTimeout(async () => {
+        await networkStore.fetchSystemConfig();
+        if (configStore.systemConfig.authMode !== oldMode) { if (auth.isLogged) doLogout(); else init(); }
+      }, 500);
+    }
+  };
+
+  // Process every frame, including consecutive identical heartbeat messages.
+  function handleMessage(rawMsg: string) {
+    if (!rawMsg || !auth.isLogged) return;
     let msg: { type?: string; payload?: Record<string, unknown> };
     try { msg = JSON.parse(rawMsg); } catch { return; }
     if (!msg?.type) return;
     switch (msg.type) {
-      case "auth_success": break;
-      case "memo_updated": case "todo_updated": case "bookmarks_updated": {
+      case "auth_success": void onSocketReady(); break;
+      case "memo_updated": {
         const p = msg.payload || {};
-        if (p.username !== auth.username && !(auth.username === "admin" && p.username === "admin")) return;
-        if (p.widgetId && typeof p.widgetId === "string") {
-          const wid = p.widgetId;
-          if (msg.type === "memo_updated" && p.content && typeof p.content === "object") {
-            const memoContent = p.content as Record<string, unknown>;
-            const remoteTs = normalizeVersion(memoContent.server_ts ?? memoContent.serverTs ?? 0);
-            if (remoteTs > 0) widgetVersions.value[wid] = remoteTs;
-          } else if (typeof p.widgetVersion !== "undefined") {
-            widgetVersions.value[wid] = normalizeVersion(p.widgetVersion);
-          }
-          const w = widgetsStore.widgets.find((x) => x.id === wid);
-          if (w) {
-            void runWithServerDataApply(() => {
-              w.data = p.content;
-            });
-          }
+        if (p.username !== auth.username || typeof p.widgetId !== "string") break;
+        const content = p.content as Record<string, unknown> | undefined;
+        const ts = normalizeVersion(content?.server_ts ?? content?.serverTs);
+        const id = p.widgetId;
+        if (!ts || ts <= (widgetVersions.value[id] ?? 0)) break;
+        const w = widgetsStore.widgets.find(x => x.id === id && x.type === "memo");
+        if (w) {
+          widgetVersions.value[id] = ts;
+          w.data = content;
         }
         break;
       }
+      case "todo_updated": case "bookmarks_updated":
+        // Older servers can send unversioned events. Read the persisted revision.
+        if (msg.payload?.username === auth.username) scheduleSync();
+        break;
       case "widget_lease_updated": {
         const p = (msg.payload || {}) as { username?: string; widgetId?: string; lease?: WidgetLease | null };
         if (p.username && p.username !== auth.username && !(auth.username === "admin" && p.username === "admin")) return;
@@ -754,29 +623,13 @@ export const useSyncStore = defineStore("sync", () => {
         const p = msg.payload || {};
         if (p.username !== auth.username && !(auth.username === "admin" && p.username === "admin")) return;
         const sv = typeof p.version !== "undefined" ? normalizeVersion(p.version) : 0;
-        if (sv <= dataVersion.value) break;
-        if (saveStore.hasUnsavedChanges || saveStore.saveTimer !== null || saveStore.isSaving) {
-          if (sv > pendingServerVersion.value) pendingServerVersion.value = sv; return;
-        }
-
-        const structureChanged = p.structureChanged === true;
-        const changedWidgets = (p.changedWidgets || []) as string[];
-        const deletedWidgets = (p.deletedWidgets || []) as string[];
-
-        if (!structureChanged && changedWidgets.length > 0 && changedWidgets.length <= 5) {
-          // 增量路径：批量拉取变化的 widget（成功后才更新 dataVersion）
-          fetchAndMergeWidgets(changedWidgets, deletedWidgets, sv);
-        } else {
-          // 全量路径（含向后兼容：老后端无 changedWidgets 字段时走此分支）
-          fetchAndProcessData();
-        }
+        if (sv > dataVersion.value) scheduleSync(sv);
         break;
       }
       case "network_heartbeat": networkStore.lastNetworkHeartbeatAt = Date.now(); networkStore.isNetworkSyncActive = true; break;
       case "lucky:stun": luckyStunData.value = (msg.payload || {}) as LuckyStunData; break;
-      case "ping": networkStore.lastPingAt = Date.now(); break;
     }
-  });
+  }
 
   // ---- BroadcastChannel: 同浏览器多 Tab 即时同步 ----
   let bc: BroadcastChannel | null = null;
@@ -792,11 +645,7 @@ export const useSyncStore = defineStore("sync", () => {
       switch (msg.type) {
         case "saved": {
           const sv = normalizeVersion(msg.version);
-          if (sv > dataVersion.value && !isApplyingServerData()) {
-            console.log(`[BC] Tab saved v${sv}, syncing manifest...`);
-            // jitter 防止多 Tab 同时请求（惊群效应）
-            setTimeout(() => syncWithManifest({ allowCacheReuse: true }), Math.random() * 500);
-          }
+          if (msg.username === auth.username && sv > dataVersion.value) scheduleSync(sv);
           break;
         }
         case "logout": {
@@ -805,11 +654,11 @@ export const useSyncStore = defineStore("sync", () => {
         }
       }
     };
-    window.addEventListener("beforeunload", () => { bc?.close(); });
+    window.addEventListener("pagehide", event => { if (!event.persisted) bc?.close(); });
   };
 
   const broadcastSaved = (version: number) => {
-    bc?.postMessage({ type: "saved", version });
+    bc?.postMessage({ type: "saved", version, username: auth.username });
   };
 
   // ---- 心跳版本校验（WS 在线时的安全网） ----
@@ -839,7 +688,7 @@ export const useSyncStore = defineStore("sync", () => {
     initCompleted.value = false;
     initBroadcastChannel();
     // Only open WS when authenticated; avoid meaningless guest reconnect loops
-    if (typeof window !== "undefined" && auth.isLogged && status.value !== "OPEN") wsOpen();
+    if (typeof window !== "undefined" && auth.isLogged && status.value === "CLOSED") wsOpen();
     cacheStore.hasServerSnapshot = false;
     cacheStore.cacheLoadedAt = null;
     cacheStore.deferredSaveRequested = false;
@@ -882,50 +731,34 @@ export const useSyncStore = defineStore("sync", () => {
     } finally {
       isInitializing = false;
       initCompleted.value = true;
-      if (!wsMessageHandlerBound) {
-        wsMessageHandlerBound = true;
-        if (typeof document !== "undefined" && !visibilityVersionCheckBound) {
-          visibilityVersionCheckBound = true;
+      flushPending();
+      if (typeof document !== "undefined" && !visibilityVersionCheckBound) {
+        visibilityVersionCheckBound = true;
 
-          const onWakeUp = (delayMs = 300) => {
-            if (!auth.isLogged) return;
-            if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-            if (Date.now() - lastManifestSyncAt < 1500) return;
-            setTimeout(async () => {
-              if (!auth.isLogged) return;
-              if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-              try {
-                await syncWithManifest({ allowCacheReuse: true });
-              } catch { /* ignore */ }
-              if (isHttpPollingDesired.value && status.value !== "OPEN") {
-                ensureHttpPollingTimer();
-              }
-              // WS 断了就重连
-              if (status.value !== "OPEN" && status.value !== "CONNECTING") {
-                console.log("[WakeUp] WS not connected, reopening...");
-                wsOpen();
-              }
-            }, delayMs);
-          };
+        const onWakeUp = () => {
+          if (!auth.isLogged) return;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+          if (Date.now() - lastManifestSyncAt >= 1500 || pendingServerVersion.value) scheduleSync();
+          if (status.value === "CLOSED") wsOpen();
+        };
 
-          // 前台页才保留低频 manifest 轮询，切后台立刻停轮询
-          document.addEventListener("visibilitychange", () => {
-            if (document.visibilityState === "hidden") {
-              pauseHttpPollingTimer();
-            } else {
-              if (isHttpPollingDesired.value && status.value !== "OPEN") {
-                ensureHttpPollingTimer();
-              }
-              onWakeUp(300);
+        // 前台页才保留低频 manifest 轮询，切后台立刻停轮询
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "hidden") {
+            pauseHttpPollingTimer();
+          } else {
+            if (isHttpPollingDesired.value && !isConnected.value) {
+              ensureHttpPollingTimer();
             }
-          });
+            onWakeUp();
+          }
+        });
 
-          window.addEventListener("focus", () => onWakeUp(150));
-          window.addEventListener("online", () => onWakeUp(250));
-          window.addEventListener("pageshow", (e) => {
-            if ((e as PageTransitionEvent).persisted) onWakeUp(300);
-          });
-        }
+        window.addEventListener("focus", () => onWakeUp());
+        window.addEventListener("online", () => onWakeUp());
+        window.addEventListener("pageshow", (e) => {
+          if ((e as PageTransitionEvent).persisted) onWakeUp();
+        });
       }
     }
   };
@@ -933,14 +766,18 @@ export const useSyncStore = defineStore("sync", () => {
   // ---- Logout ----
   const doLogout = async () => {
     // Explicitly close WS to stop reconnect storms
-    if (status.value === "OPEN") wsClose();
+    wsClose();
     networkStore.stopNetworkHeartbeat();
     stopHttpPolling();
-    stopPingCheck();
+    clearTimeout(syncTimer);
+    syncTimer = undefined;
+    pendingServerVersion.value = 0;
+    needsCheck = false;
     stopVersionCheck();
     bc?.postMessage({ type: "logout" });
     auth.token = "";
     auth.username = "";
+    dataVersion.value = 0;
     navVersion.value = 0;
     widgetVersions.value = {};
     widgetLeases.value = {};
@@ -950,23 +787,51 @@ export const useSyncStore = defineStore("sync", () => {
     await init();
   };
 
-  // ---- saveData wrapper ----
-  const saveData = async (immediate = false, force = false) => {
-    const result = await saveStore.saveData(immediate, force, dataVersion, rssFeeds, rssCategories, fetchAndProcessData, navVersion);
-    if (result === "saved") {
-      broadcastSaved(dataVersion.value);
-      if (pendingServerVersion.value > 0 && pendingServerVersion.value > dataVersion.value) {
-        const psv = pendingServerVersion.value;
-        pendingServerVersion.value = 0;
-        dataVersion.value = psv;
-        await syncWithManifest({ allowCacheReuse: true });
+  // Serialize component writes so rapid edits use the previous acknowledgement.
+  let writeTail = Promise.resolve();
+  const saveSingleWidget = (id: string, payload: Record<string, unknown>) => {
+    const submitted = JSON.parse(JSON.stringify(payload));
+    const token = auth.token;
+    widgetWrites.value++;
+    const result = writeTail.then(async () => {
+      if (!token || token !== auth.token || saveStore.conflictState.show) return false;
+      const base = dataVersion.value;
+      let missed = false;
+      const patch = saveStore.widgetPatch(id, submitted);
+      const ok = await widgetsStore.saveSingleWidget(id, patch, networkStore.getHeaders, dataVersion, navVersion, version => {
+        saveStore.conflictState = { show: true, serverVersion: version, clientVersion: base };
+      }, () => { missed = true; });
+      if (auth.token !== token) return false;
+      if (!ok) { saveStore.markDirty(); return false; }
+      const w = widgetsStore.widgets.find(item => item.id === id);
+      if (typeof w?.widgetVersion === "number") {
+        patch.widgetVersion = w.widgetVersion;
+        widgetVersions.value[id] = w.widgetVersion;
       }
+      saveStore.acknowledgeWidget(id, patch, dataVersion.value, rssFeeds.value, rssCategories.value);
+      if (missed) scheduleSync();
+      else if (dataVersion.value > base) {
+        if (!saveStore.hasUnsavedChanges) cacheStore.saveToCache(buildCacheSnapshot({}));
+        broadcastSaved(dataVersion.value);
+      }
+      return true;
+    }).finally(() => { widgetWrites.value--; });
+    writeTail = result.then(() => {}, () => {});
+    return result;
+  };
+
+  const saveData = async (immediate = false, force = false, configPatch?: Partial<AppConfig>) => {
+    if (widgetWrites.value) await writeTail;
+    const result = await saveStore.saveData(immediate, force, dataVersion, rssFeeds, rssCategories, fetchAndProcessData, navVersion, configPatch);
+    if (result === "saved") {
+      syncWidgetVersionsFromWidgets(widgetsStore.widgets);
+      broadcastSaved(dataVersion.value);
     }
     return result;
   };
 
   const resolveConflict = (action: "remote" | "local") =>
-    saveStore.resolveConflict(action, fetchAndProcessData, saveData);
+    saveStore.resolveConflict(action, () => fetchAndProcessData(true), saveData);
 
   const confirmSyncFromServer = () => saveStore.confirmSyncFromServer(fetchAndProcessData);
   const dismissSyncConfirm = () => saveStore.dismissSyncConfirm();
@@ -978,48 +843,31 @@ export const useSyncStore = defineStore("sync", () => {
   if (typeof window !== "undefined") {
     networkStore.initEventBindings(
       wsOpen,
-      wsClose,
       () => status.value,
       () => saveStore.triggerOfflineQueueReplay(fetchVersionOnly, dataVersion, networkStore.getHeaders),
     );
   }
-
-  // ---- Ping Timeout Detection ----
-  const WS_PING_TIMEOUT_MS = 25000;
-  let pingCheckTimer: ReturnType<typeof setInterval> | null = null;
-  const startPingCheck = () => {
-    if (pingCheckTimer) clearInterval(pingCheckTimer);
-    pingCheckTimer = setInterval(() => {
-      if (status.value !== "OPEN") return;
-      const elapsed = Date.now() - networkStore.lastPingAt;
-      if (networkStore.lastPingAt > 0 && elapsed > WS_PING_TIMEOUT_MS) {
-        console.warn(`[Ping timeout] No server ping for ${elapsed}ms, reconnecting...`);
-        wsContinuousFailures++;
-        wsClose();
-      }
-    }, 5000);
-  };
-  const stopPingCheck = () => { if (pingCheckTimer) clearInterval(pingCheckTimer); pingCheckTimer = null; };
 
   // ---- Watches ----
   watch(() => configStore.forceNetworkMode, (mode, prev) => {
     if (!mode || mode === prev) return;
     const ok = ["auto", "lan", "wan", "latency"].includes(mode);
     if (!ok) return;
-    if (isConnected.value) { networkStore.stopNetworkHeartbeat(); networkStore.startNetworkHeartbeat(wsSend); }
+    if (isConnected.value) networkStore.startNetworkHeartbeat(wsSend);
+    if (isHttpPollingDesired.value) { pauseHttpPollingTimer(); ensureHttpPollingTimer(); }
   });
 
   // Gate WS lifecycle on auth state changes to prevent guest reconnect storms
   watch(() => auth.isLogged, (logged) => {
     if (logged) {
-      if (typeof window !== "undefined" && status.value !== "OPEN") wsOpen();
+      if (typeof window !== "undefined" && status.value === "CLOSED") wsOpen();
       stopHttpPolling();
       fetchAndProcessData();
     } else {
       // Guest mode: stop WS, polling, and ping checks to avoid reconnect storms
-      if (status.value === "OPEN") wsClose();
+      wsClose();
       stopHttpPolling();
-      stopPingCheck();
+      networkStore.stopNetworkHeartbeat();
     }
   });
   const markDirtyIfActive = () => {
@@ -1027,19 +875,14 @@ export const useSyncStore = defineStore("sync", () => {
       saveStore.markDirty();
     }
   };
-  watch(configStore.appConfig, markDirtyIfActive, { deep: true });
-  watch(widgetsStore.widgets, markDirtyIfActive, { deep: true });
+  // Runtime component data (clock, weather, progress, memo) is not a user edit.
+  // Widget/config editors explicitly mark changes, and RSS edits use these refs.
   watch(rssFeeds, markDirtyIfActive, { deep: true });
   watch(rssCategories, markDirtyIfActive, { deep: true });
-  watch(() => saveStore.hasUnsavedChanges, (dirty, wasDirty) => {
-    if (wasDirty && !dirty && pendingServerVersion.value > 0 && pendingServerVersion.value > dataVersion.value && !saveStore.isSaving) {
-      const psv = pendingServerVersion.value;
-      pendingServerVersion.value = 0;
-      dataVersion.value = psv;
-      fetchAndProcessData();
-    }
+  watch(blocked, busy => { if (!busy) flushPending(); });
+  watch(() => networkStore.isNetworkSyncActive, active => {
+    if (!active && isConnected.value) forceWsReconnect();
   });
-  watch(status, (newStatus) => { if (newStatus === "OPEN") { networkStore.lastPingAt = Date.now(); startPingCheck(); } else { stopPingCheck(); stopWsHealthCheck(); } });
 
   watch(wsUrl, (newUrl, oldUrl) => {
     if (!newUrl || !oldUrl || newUrl === oldUrl) return;
@@ -1055,27 +898,30 @@ export const useSyncStore = defineStore("sync", () => {
     status, wsRawData, wsSend, wsSendRaw, wsOpen, isConnected, forceWsReconnect,
     dataVersion, navVersion, widgetVersions, widgetLeases, clientId, deviceLabel, setWidgetLease, syncWithManifest,
     pendingServerVersion, rssFeeds, rssCategories, luckyStunData,
-    isSaving: saveStore.isSaving, hasPendingSave: saveStore.hasPendingSave, hasUnsavedChanges: saveStore.hasUnsavedChanges,
-    markDirty: saveStore.markDirty, saveData, resolveConflict,
-    conflictState: saveStore.conflictState,
-    isServerSnapshotReady: cacheStore.isServerSnapshotReady, isClientReady: computed(() => cacheStore.isClientReady || initCompleted.value),
+    isSaving: toRef(saveStore, "isSaving"),
+    hasPendingSave: computed(() => saveStore.hasPendingSave || saveStore.saveTimer !== null),
+    hasUnsavedChanges: toRef(saveStore, "hasUnsavedChanges"),
+    markDirty: saveStore.markDirty, saveData, saveSingleWidget, resolveConflict,
+    conflictState: toRef(saveStore, "conflictState"),
+    isServerSnapshotReady: toRef(cacheStore, "isServerSnapshotReady"), isClientReady: computed(() => cacheStore.isClientReady || initCompleted.value),
     cacheLoadedAt: cacheStore.cacheLoadedAt, hasServerSnapshot: cacheStore.hasServerSnapshot,
     offlineQueueCount: saveStore.offlineQueueCount, offlineQueueConflictState: saveStore.offlineQueueConflictState,
     resolveOfflineQueueConflict, discardOfflineQueue,
     init, fetchData: fetchAndProcessData, fetchVersionOnly,
     doLogout,
     syncConfirmModal: saveStore.syncConfirmModal, confirmSyncFromServer, dismissSyncConfirm,
-    lastPingAt: networkStore.lastPingAt, isNetworkSyncActive: networkStore.isNetworkSyncActive,
+    lastPingAt: toRef(networkStore, "lastPingAt"), isNetworkSyncActive: toRef(networkStore, "isNetworkSyncActive"),
     startNetworkHeartbeat: () => networkStore.startNetworkHeartbeat(wsSend), stopNetworkHeartbeat: networkStore.stopNetworkHeartbeat,
     detectWeatherNetworkStatus: networkStore.detectWeatherNetworkStatus,
     registerDashboardPulse: networkStore.registerDashboardPulse, unregisterDashboardPulse: networkStore.unregisterDashboardPulse,
     startDashboardPulse: networkStore.startDashboardPulse, stopDashboardPulse: networkStore.stopDashboardPulse,
-    lockServerSync: configStore.lockServerSync, unlockServerSync: configStore.unlockServerSync, isServerSyncLocked: configStore.isServerSyncLocked,
-    wallpaperListPc: networkStore.wallpaperListPc, wallpaperListMobile: networkStore.wallpaperListMobile,
+    lockServerSync: configStore.lockServerSync, unlockServerSync: configStore.unlockServerSync, isServerSyncLocked: toRef(configStore, "isServerSyncLocked"),
+    wallpaperListPc: toRef(networkStore, "wallpaperListPc"),
+    wallpaperListMobile: toRef(networkStore, "wallpaperListMobile"),
     fetchWallpaperLists: networkStore.fetchWallpaperLists,
     globalDrag: networkStore.globalDrag, initGlobalDrag: networkStore.initGlobalDrag,
     fetchSystemConfig: networkStore.fetchSystemConfig, fetchLuckyStunData: networkStore.fetchLuckyStunData,
-    layoutDirty: widgetsStore.layoutDirty, layoutEditInProgress: widgetsStore.layoutEditInProgress,
+    layoutDirty: toRef(widgetsStore, "layoutDirty"), layoutEditInProgress: toRef(widgetsStore, "layoutEditInProgress"),
     lastSavedLayoutSignature: widgetsStore.lastSavedLayoutSignature,
     undoLayout: () => widgetsStore.undoLayout(saveData),
     isHttpPollingActive: isHttpPollingActiveRef,

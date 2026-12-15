@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"flatnasgo-backend/config"
@@ -78,18 +77,6 @@ type OpenMeteoWeatherResponse struct {
 		Temperature2mMin []float64 `json:"temperature_2m_min"`
 	} `json:"daily"`
 }
-
-type cachedAmapResponse struct {
-	Body        []byte
-	Timestamp   time.Time
-	StatusCode  int
-	ContentType string
-}
-
-var (
-	amapRawCache = make(map[string]cachedAmapResponse)
-	amapRawMutex sync.RWMutex
-)
 
 // AmapResponse maps the response from Amap
 type AmapResponse struct {
@@ -276,66 +263,42 @@ func GetAmapWeather(c *gin.Context) {
 	if key == "" {
 		key, _, _, _ = resolveServerWeatherCredentials(c, widgetID)
 	}
-	if city == "" || key == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"status": "0", "info": "City and Key are required"})
+	ambient := c.Query("location") == "ip"
+	if key == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "0", "info": "AMAP_NOT_CONFIGURED"})
 		return
 	}
-
-	cacheKey := city + "|" + key + "|" + extensions
-	amapRawMutex.RLock()
-	if item, ok := amapRawCache[cacheKey]; ok {
-		if time.Since(item.Timestamp) < 2*time.Hour {
-			if item.ContentType != "" {
-				c.Header("Content-Type", item.ContentType)
-			}
-			c.Status(item.StatusCode)
-			_, _ = c.Writer.Write(item.Body)
-			amapRawMutex.RUnlock()
-			return
-		}
-	}
-	amapRawMutex.RUnlock()
-
-	targetURL := fmt.Sprintf(
-		"https://restapi.amap.com/v3/weather/weatherInfo?city=%s&key=%s&extensions=%s",
-		url.QueryEscape(city),
-		url.QueryEscape(key),
-		url.QueryEscape(extensions),
-	)
 
 	client, err := getSharedProxyClient()
 	if err != nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	resp, err := client.Get(targetURL)
+	if ambient {
+		// Never let a reverse proxy reuse one visitor's location for another.
+		c.Header("Cache-Control", "private, no-store")
+		extensions = "base"
+		ip, _ := extractClientIP(c.Request)
+		publicIP := amapLocationIP(ip)
+		if publicIP == "" {
+			c.Header("X-Weather-Location", "egress")
+		}
+		city, err = amapAdcode(client, key, publicIP)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, gin.H{"status": "0", "info": "IP_LOCATION_FAILED"})
+			return
+		}
+	}
+	if city == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "0", "info": "City is required"})
+		return
+	}
+
+	item, err := amapWeatherResponse(client, key, city, extensions)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"status": "0", "info": "Failed to connect to Amap API"})
 		return
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"status": "0", "info": "Failed to read Amap API response"})
-		return
-	}
-
-	if resp.StatusCode == http.StatusOK {
-		amapRawMutex.Lock()
-		amapRawCache[cacheKey] = cachedAmapResponse{
-			Body:        body,
-			Timestamp:   time.Now(),
-			StatusCode:  resp.StatusCode,
-			ContentType: resp.Header.Get("Content-Type"),
-		}
-		amapRawMutex.Unlock()
-	}
-
-	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
-		c.Header("Content-Type", contentType)
-	}
-	c.Status(resp.StatusCode)
-	_, _ = c.Writer.Write(body)
+	c.Data(item.StatusCode, item.ContentType, item.Body)
 }
 
 // ProxyAmapIP proxies requests to Amap IP API

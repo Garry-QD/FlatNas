@@ -37,14 +37,21 @@ export function getWidgetGridKey(widgetId: string) {
   return `widget:${widgetId}`;
 }
 
+export const MIN_CARD_LENGTH = 200;
+export const MAX_CARD_LENGTH = 640;
+
+export function horizontalCardLength(length: number | undefined, size: number) {
+  const pixels = length && Number.isFinite(length) ? length : Math.round(size * 2.5);
+  return Math.max(MIN_CARD_LENGTH, Math.min(MAX_CARD_LENGTH, pixels));
+}
+
 export function getDefaultCardGridSize(
   group: NavGroup | undefined,
   appConfig: Partial<AppConfig> | undefined,
   colNum: number,
-  deviceKey: "desktop" | "tablet" | "mobile",
 ): { w: number; h: number } {
   const layoutMode = group?.cardLayout || appConfig?.cardLayout || "vertical";
-  if (deviceKey === "mobile" || layoutMode === "horizontal") {
+  if (layoutMode === "horizontal") {
     return { w: Math.min(colNum, 1), h: 1 };
   }
   return { w: Math.min(colNum, 0.5), h: 1 };

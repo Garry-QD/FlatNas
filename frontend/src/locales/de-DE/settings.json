@@ -1,4 +1,10 @@
 {
+  "ambient": {
+    "loading": "Amap-Wetter wird abgerufen…",
+    "missing": "Amap-Schlüssel in den Wettereinstellungen eintragen.",
+    "unavailable": "Amap-Standort oder Wetter derzeit nicht verfügbar.",
+    "egress": "Standort über öffentliche Server-IP"
+  },
   "title": "Einstellungen",
   "tabs": {
     "style": "Erscheinungsbild & Layout",
@@ -100,7 +106,7 @@
     "dayMode": "Tagesmodus",
     "dayModeDesc": "Tag 6:00-18:00, Nacht 18:00-6:00 automatische Maskenanpassung auf",
     "weatherEffect": "Wettereffekt",
-    "weatherEffectDesc": "Bei Regen automatisch Regeneffekt im Hintergrund aktivieren",
+    "weatherEffectDesc": "Stündliche Amap-Abfrage per IP. Vollbildeffekte für Regen, Schnee und Nebel belasten CPU und GPU und verbrauchen auf Mobilgeräten mehr Akku.",
     "setAsWallpaper": "Als Hintergrundbild festlegen",
     "topBarLayout": "Obere Leiste Layout",
     "standardLayout": "Standard",
@@ -601,7 +607,7 @@
     "dayModeSection": "Tag-Modus",
     "dayModeDescFull": "Tag 6:00-18:00, Nacht 18:00-6:00 passt Maske automatisch an",
     "weatherEffectSection": "Umgebungswettereffekte",
-    "weatherEffectDescFull": "Regeneffekt im Hintergrund bei Regenwetter automatisch aktivieren",
+    "weatherEffectDescFull": "Stündliche Amap-Abfrage per IP. Vollbildeffekte für Regen, Schnee und Nebel belasten CPU und GPU und verbrauchen auf Mobilgeräten mehr Akku.",
     "bgImageLabel": "Hintergrundbild",
     "uploadMusicBtn": "Musik hochladen",
     "refreshingList": "Aktualisieren...",

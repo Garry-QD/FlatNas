@@ -1,6 +1,6 @@
 import { watch, onMounted, onUnmounted, ref, computed } from "vue";
 import { useMainStore } from "../stores/main";
-
+import { wallpaperHash, readWallpaper, wallpaperPaused } from "@/utils/wallpaper";
 const STORAGE_KEY_LAST_HASH_PC = "flatnas_wallpaper_last_hash_pc";
 const STORAGE_KEY_LAST_HASH_MOBILE = "flatnas_wallpaper_last_hash_mobile";
 const STORAGE_KEY_LAST_PATH_PC = "flatnas_wallpaper_last_api_path_pc";
@@ -16,6 +16,8 @@ export function useWallpaperRotation() {
   let mobileInterval: ReturnType<typeof setInterval> | null = null;
   let apiUpdateTimer: ReturnType<typeof setInterval> | null = null;
   let dailyRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+  let startupTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
 
   const apiUpdateError = ref("");
   let consecutiveFailures = 0;
@@ -23,7 +25,6 @@ export function useWallpaperRotation() {
   let backoffMultiplier = 1;
   const maxBackoffMultiplier = 8;
   let errorTimer: ReturnType<typeof setTimeout> | null = null;
-  let isPausedDueToFailures = false;
 
   const isLoggedIn = computed(() => !!store.isLogged);
 
@@ -42,17 +43,6 @@ export function useWallpaperRotation() {
         apiUpdateError.value = "";
         errorTimer = null;
       }, 5000);
-    }
-  };
-
-  const computeBlobHash = async (blob: Blob): Promise<string> => {
-    try {
-      const buf = await blob.arrayBuffer();
-      const hashBuf = await crypto.subtle.digest("SHA-256", buf);
-      const hashArray = Array.from(new Uint8Array(hashBuf));
-      return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
-    } catch {
-      return `${blob.size}-${blob.type}`;
     }
   };
 
@@ -100,7 +90,8 @@ export function useWallpaperRotation() {
   // 判断用户是否已手动切换壁纸：
   // 当前 background 与上次 API 自动设置的路径不一致，说明用户已手动改过
   const userManuallyChangedWallpaper = (type: "pc" | "mobile"): boolean => {
-    const lastApiPath = getStoredApiPath(type);
+    const config = type === "pc" ? store.appConfig.wallpaperConfig : store.appConfig.mobileWallpaperConfig;
+    const lastApiPath = config?.imagePath || getStoredApiPath(type);
     if (!lastApiPath) return false; // 还没记录过 API 路径，不算"用户改了"
     const currentBg = stripQueryParams(
       type === "pc" ? store.appConfig.background || "" : store.appConfig.mobileBackground || "",
@@ -197,6 +188,7 @@ export function useWallpaperRotation() {
       };
     }
     store.markDirty();
+    void store.saveData();
     console.info(`[Wallpaper] Disabled API auto-update for ${type} (user manually changed)`);
   };
 
@@ -208,7 +200,7 @@ export function useWallpaperRotation() {
     }
 
     // 失败暂停时仅由每日恢复 timer 触发重试
-    if (isPausedDueToFailures) {
+    if (wallpaperPaused.value) {
       console.warn("[Wallpaper] Auto-update paused due to consecutive failures");
       return;
     }
@@ -250,7 +242,7 @@ export function useWallpaperRotation() {
         // 登录失效：暂停，等待登录后由 watch 自动恢复
         consecutiveFailures = 0;
         backoffMultiplier = 1;
-        isPausedDueToFailures = false;
+        wallpaperPaused.value = false;
         return;
       }
       if (result === "failed") {
@@ -265,7 +257,7 @@ export function useWallpaperRotation() {
     if (anyFailed) {
       if (consecutiveFailures >= maxConsecutiveFailures) {
         // 达到上限：标记暂停，启动每日恢复 timer
-        isPausedDueToFailures = true;
+        wallpaperPaused.value = true;
         console.warn(
           `[Wallpaper] Pausing auto-update after ${maxConsecutiveFailures} consecutive failures, will retry in 24h`,
         );
@@ -282,7 +274,7 @@ export function useWallpaperRotation() {
     // 全部成功：重置状态
     consecutiveFailures = 0;
     backoffMultiplier = 1;
-    isPausedDueToFailures = false;
+    wallpaperPaused.value = false;
     stopDailyRecoveryTimer();
     apiUpdateError.value = "";
     clearErrorTimer();
@@ -303,18 +295,19 @@ export function useWallpaperRotation() {
 
       if (!proxyRes.ok) {
         console.error(`[Wallpaper] Proxy request failed with status ${proxyRes.status}`);
-        if (proxyRes.status === 401 || proxyRes.status === 403) {
+        if (proxyRes.status === 401) {
           return "auth_failed";
         }
         return "failed";
       }
 
-      const blob = await proxyRes.blob();
-
-      // 内容校验：与上次同 hash 则跳过上传，但仍更新 lastUpdated 避免重复请求
-      const currentHash = await computeBlobHash(blob);
-      const lastHash = getStoredHash(type);
-      if (currentHash && lastHash && currentHash === lastHash) {
+      const blob = await readWallpaper(proxyRes);
+      const active = () => type === "pc" ? store.appConfig.wallpaperConfig : store.appConfig.mobileWallpaperConfig;
+      const stale = () => disposed || !isLoggedIn.value || !active()?.enabled || active()?.url !== url || userManuallyChangedWallpaper(type);
+      const currentHash = await wallpaperHash(blob);
+      if (stale()) return "no_change";
+      const lastHash = active()?.imageHash ?? getStoredHash(type);
+      if (currentHash && currentHash === lastHash) {
         console.info(`[Wallpaper] ${type} content unchanged, skipping upload`);
         updateLastUpdatedOnly(type);
         return "no_change";
@@ -351,23 +344,25 @@ export function useWallpaperRotation() {
       // 后端返回 { success: true, files: [{ filename, path }] }
       const uploadedPath: string | undefined = data?.files?.[0]?.path;
       if (data?.success && uploadedPath) {
+        if (stale()) return "no_change";
         if (type === "pc") {
           store.appConfig.background = uploadedPath;
           store.appConfig.wallpaperConfig = {
             ...store.appConfig.wallpaperConfig!,
-            lastUpdated: Date.now(),
+            imagePath: uploadedPath, imageHash: currentHash, lastUpdated: Date.now(),
           };
         } else {
           store.appConfig.mobileBackground = uploadedPath;
           store.appConfig.mobileWallpaperConfig = {
             ...store.appConfig.mobileWallpaperConfig!,
-            lastUpdated: Date.now(),
+            imagePath: uploadedPath, imageHash: currentHash, lastUpdated: Date.now(),
           };
         }
         // 记录 API 自动设置的路径，用于下次检测"用户是否手动改过"
         setStoredApiPath(type, uploadedPath);
         if (currentHash) setStoredHash(type, currentHash);
         store.markDirty();
+        await store.saveData();
         store.refreshResources();
         await store.fetchWallpaperLists();
         console.info(`[Wallpaper] ${type} auto-update success: ${uploadedPath}`);
@@ -395,6 +390,7 @@ export function useWallpaperRotation() {
       };
     }
     store.markDirty();
+    void store.saveData();
   };
 
   const updatePcInterval = () => {
@@ -439,7 +435,7 @@ export function useWallpaperRotation() {
       console.info("[Wallpaper] Daily recovery attempt: resetting failure state");
       consecutiveFailures = 0;
       backoffMultiplier = 1;
-      isPausedDueToFailures = false;
+      wallpaperPaused.value = false;
       apiUpdateError.value = "";
       updateApiScheduler();
       void checkAndUpdateApiWallpaper();
@@ -458,7 +454,7 @@ export function useWallpaperRotation() {
     apiUpdateError.value = "";
     consecutiveFailures = 0;
     backoffMultiplier = 1;
-    isPausedDueToFailures = false;
+    wallpaperPaused.value = false;
     stopDailyRecoveryTimer();
   };
 
@@ -481,6 +477,8 @@ export function useWallpaperRotation() {
     () => [
       store.appConfig.wallpaperConfig?.enabled,
       store.appConfig.mobileWallpaperConfig?.enabled,
+      store.appConfig.wallpaperConfig?.sourceUrl,
+      store.appConfig.mobileWallpaperConfig?.sourceUrl,
     ],
     () => {
       resetError();
@@ -511,10 +509,11 @@ export function useWallpaperRotation() {
     resetError();
 
     store.fetchWallpaperLists().finally(() => {
+      if (disposed) return;
       updatePcInterval();
       updateMobileInterval();
       // 延迟 5 秒再启动 API 调度器，给页面加载时间
-      setTimeout(() => {
+      startupTimer = setTimeout(() => {
         updateApiScheduler();
         // 启动后立即检查一次（处理"启动时已经跨天"的场景）
         if (isLoggedIn.value) {
@@ -525,6 +524,8 @@ export function useWallpaperRotation() {
   });
 
   onUnmounted(() => {
+    disposed = true;
+    clearTimeout(startupTimer);
     if (pcInterval) clearInterval(pcInterval);
     if (mobileInterval) clearInterval(mobileInterval);
     if (apiUpdateTimer) clearInterval(apiUpdateTimer);

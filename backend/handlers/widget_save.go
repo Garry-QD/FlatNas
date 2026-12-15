@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"flatnasgo-backend/config"
 	"flatnasgo-backend/utils"
 	"flatnasgo-backend/ws"
@@ -66,6 +67,12 @@ func SaveSingleWidget(c *gin.Context) {
 	}
 
 	found := false
+	navChanged := false
+	navVer := normalizeVersion(userData["navVersion"])
+	if navVer == 0 {
+		navVer = existingVersion
+	}
+	var newWidgetVersion int64
 	oldWeatherCity := ""
 	newWeatherCity := ""
 	isWeatherWidget := false
@@ -98,32 +105,32 @@ func SaveSingleWidget(c *gin.Context) {
 			}
 		}
 
-		// Merge widget data
-		if widgetData, ok := payload["data"]; ok {
-			widgetMap["data"] = widgetData
-			if isWeatherWidget {
-				newWeatherCity = extractWeatherWidgetCity(widgetData)
+		// Clients often include enable even on content-only saves.
+		changed := false
+		for _, key := range []string{"data", "enable", "x", "y", "w", "h"} {
+			next, supplied := payload[key]
+			if !supplied {
+				continue
 			}
+			before, _ := json.Marshal(widgetMap[key])
+			after, _ := json.Marshal(next)
+			if string(before) == string(after) {
+				continue
+			}
+			changed = true
+			navChanged = navChanged || key != "data"
+			widgetMap[key] = next
 		}
-		if enable, ok := payload["enable"]; ok {
-			widgetMap["enable"] = enable
+		newWidgetVersion = normalizeVersion(widgetMap["widgetVersion"])
+		if !changed {
+			c.JSON(http.StatusOK, gin.H{"success": true, "version": existingVersion, "navVersion": navVer, "widgetVersion": newWidgetVersion, "unchanged": true})
+			return
 		}
-		if x, ok := payload["x"]; ok {
-			widgetMap["x"] = x
+		if isWeatherWidget {
+			newWeatherCity = extractWeatherWidgetCity(widgetMap["data"])
 		}
-		if y, ok := payload["y"]; ok {
-			widgetMap["y"] = y
-		}
-		if w, ok := payload["w"]; ok {
-			widgetMap["w"] = w
-		}
-		if h, ok := payload["h"]; ok {
-			widgetMap["h"] = h
-		}
-
-		// Bump widget-level version
-		widgetMap["widgetVersion"] = normalizeVersion(widgetMap["widgetVersion"]) + 1
-
+		newWidgetVersion++
+		widgetMap["widgetVersion"] = newWidgetVersion
 		widgets[i] = widgetMap
 		break
 	}
@@ -136,20 +143,10 @@ func SaveSingleWidget(c *gin.Context) {
 	// Increment global version; only bump navVersion if layout/enable changed
 	newVersion := existingVersion + 1
 	userData["version"] = newVersion
-	_, hasEnable := payload["enable"]
-	_, hasX := payload["x"]
-	_, hasY := payload["y"]
-	_, hasW := payload["w"]
-	_, hasH := payload["h"]
-	if hasEnable || hasX || hasY || hasW || hasH {
-		navVer := normalizeVersion(userData["navVersion"])
-		if navVer == 0 {
-			navVer = existingVersion
-		}
-		userData["navVersion"] = navVer + 1
-	} else if normalizeVersion(userData["navVersion"]) == 0 {
-		userData["navVersion"] = existingVersion
+	if navChanged || navVer == 0 {
+		navVer++
 	}
+	userData["navVersion"] = navVer
 
 	// Write back to file with lock
 	if err := utils.WriteJSON(userFile, userData); err != nil {
@@ -162,34 +159,10 @@ func SaveSingleWidget(c *gin.Context) {
 		sharedWeatherPoller.TriggerPollForNewCities([]string{oldWeatherCity}, []string{newWeatherCity})
 	}
 
-	// Broadcast update via WebSocket
-	wType := ""
-	var newWidgetVersion int64
-	if widgets, ok := userData["widgets"].([]interface{}); ok {
-		for _, w := range widgets {
-			if wm, ok := w.(map[string]interface{}); ok {
-				if id, _ := wm["id"].(string); id == widgetID {
-					wType, _ = wm["type"].(string)
-					newWidgetVersion = normalizeVersion(wm["widgetVersion"])
-					break
-				}
-			}
-		}
-	}
-
-	switch wType {
-	case "memo":
-		if b := ws.GetBroadcaster(); b != nil {
-			ws.BroadcastMemoUpdated(b.Manager, username, widgetID, payload["data"])
-		}
-	case "todo":
-		if b := ws.GetBroadcaster(); b != nil {
-			ws.BroadcastTodoUpdated(b.Manager, username, widgetID, payload["data"])
-		}
-	case "bookmarks":
-		if b := ws.GetBroadcaster(); b != nil {
-			ws.BroadcastBookmarksUpdated(b.Manager, username, widgetID, payload["data"])
-		}
+	// One versioned notification for every widget type. Peers fetch the
+	// persisted content once, even if several writes arrive together.
+	if b := ws.GetBroadcaster(); b != nil {
+		ws.BroadcastDataUpdated(b.Manager, username, newVersion, []string{widgetID}, nil, navChanged)
 	}
 
 	resp := gin.H{

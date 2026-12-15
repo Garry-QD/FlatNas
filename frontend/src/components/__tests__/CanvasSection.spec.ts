@@ -16,17 +16,6 @@ if (typeof globalThis.localStorage === "undefined" || typeof globalThis.localSto
   });
 }
 
-vi.mock("grid-layout-plus", () => ({
-  GridLayout: {
-    template:
-      '<div class="grid-layout-stub" :data-col-num="colNum" :data-row-height="rowHeight" :data-margin-x="margin?.[0]" :data-margin-y="margin?.[1]"><slot /></div>',
-    props: ["layout", "col-num", "row-height", "is-draggable", "is-resizable", "vertical-compact", "use-css-transforms", "margin"],
-  },
-  GridItem: {
-    template: '<div class="grid-item-stub" :data-grid-i="i" :data-x="x" :data-y="y" :data-w="w" :data-h="h"><slot /></div>',
-    props: ["x", "y", "w", "h", "i", "drag-allow-from", "drag-ignore-from"],
-  },
-}));
 
 import CanvasSection from "../CanvasSection.vue";
 import { useMainStore } from "@/stores/main";
@@ -85,7 +74,7 @@ describe("CanvasSection & Cross-Section Store Operations", () => {
       },
     });
 
-    const items = wrapper.findAll(".grid-item-stub");
+    const items = wrapper.findAll("[data-grid-key]");
     expect(items).toHaveLength(2);
     expect(wrapper.find(".widget-stub").text()).toContain("w-clock");
     expect(wrapper.find(".card-item").text()).toContain("NAS");
@@ -285,6 +274,24 @@ describe("CanvasSection & Cross-Section Store Operations", () => {
     await iconInput.setValue("30");
     await iconInput.trigger("keydown.escape");
     expect(store.groups[0]?.iconSize).toBe(64);
+
+    const lengthSelector = '[data-testid="group-slider-cardLength"]';
+    expect(wrapper.find(lengthSelector).exists()).toBe(false);
+    store.updateGroup("g1", { cardLayout: "horizontal" });
+    await wrapper.vm.$nextTick();
+    const length = wrapper.get(".group-header " + lengthSelector);
+    expect((length.element as HTMLInputElement).value).toBe("355");
+    (length.element as HTMLInputElement).value = "217";
+    await length.trigger("input");
+    expect(store.groups[0]?.cardLength).toBeUndefined();
+    expect(wrapper.get('[data-testid="group-slider-value-cardLength"]').text()).toBe("217px");
+    await length.trigger("change");
+    expect(store.groups[0]?.cardLength).toBe(217);
+    await wrapper.get('[aria-label="自动调整卡片长度"]').trigger("click");
+    expect(store.groups[0]?.cardLength).toBeUndefined();
+    expect((length.element as HTMLInputElement).value).toBe("355");
+    await wrapper.setProps({ isEditMode: false });
+    expect(wrapper.find(lengthSelector).exists()).toBe(false);
   });
 
   it("scales both width and height proportionally with cardSize, keeps card size constant under gridGap, and auto-wraps columns", async () => {
@@ -347,21 +354,21 @@ describe("CanvasSection & Cross-Section Store Operations", () => {
       const gridEl = wrapper.find('[data-canvas-grid-el="g1"]');
       const styleWidthMatch = (gridEl.attributes("style") || "").match(/width:\s*(\d+)px/);
       const containerW = styleWidthMatch ? Number(styleWidthMatch[1]) : 1280;
-      const stub = wrapper.find(".grid-layout-stub");
-      const subCols = Number(stub.attributes("data-col-num"));
-      const rowHeight = Number(stub.attributes("data-row-height"));
-      const marginX = Number(stub.attributes("data-margin-x"));
-      const marginY = Number(stub.attributes("data-margin-y"));
+      const { style } = wrapper.get<HTMLElement>(".vgl-layout").element;
+      const subCols = Number(style.gridTemplateColumns.match(/repeat\((\d+),/)?.[1]);
+      const rowHeight = parseFloat(style.gridAutoRows);
+      const marginX = parseFloat(style.columnGap);
+      const marginY = parseFloat(style.rowGap);
       const cardW = Math.round((containerW - marginX * (subCols + 1)) / subCols);
       const cardH = Math.round(rowHeight * gridScale + (gridScale - 1) * marginY);
       return { containerW, subCols, marginX, marginY, cardW, cardH };
     };
 
     const getItemPos = (index: number) => {
-      const el = wrapper.find(`[data-grid-i="card:app-${index}"]`);
+      const { style } = wrapper.get<HTMLElement>(`[data-grid-key="card:app-${index}"]`).element;
       return {
-        x: Number(el.attributes("data-x")),
-        y: Number(el.attributes("data-y")),
+        x: Number(style.gridColumnStart) - 1,
+        y: Number(style.gridRowStart) - 1,
       };
     };
 

@@ -19,14 +19,17 @@ export function useDevice(deviceMode?: Ref<"auto" | "desktop" | "tablet" | "mobi
     const mode = deviceMode?.value || "auto";
     if (mode !== "auto") return mode as "desktop" | "tablet" | "mobile";
 
+    // iPadOS can report the desktop Safari UA. Keep the same layout key on rotation.
+    const touchTablet = typeof window !== "undefined" &&
+      (window.matchMedia?.("(pointer: coarse)").matches ||
+        (uaLower.includes("macintosh") && navigator.maxTouchPoints > 0));
     const treatAsHandheld =
-      isHarmony || isHuaweiBrowser || isAndroid || isiOS || isMobileUA || isAlook;
+      isHarmony || isHuaweiBrowser || isAndroid || isiOS || isMobileUA || isAlook || touchTablet;
 
     if (treatAsHandheld) {
       const minSide = Math.min(w, h);
-      if (minSide < 768) return "mobile" as const;
-      if (minSide < 1024) return "tablet" as const;
-      return "desktop" as const;
+      if (minSide < 600) return "mobile" as const;
+      return "tablet" as const;
     }
 
     if (w < 768) return "mobile" as const;
