@@ -362,6 +362,7 @@ export const useSyncStore = defineStore("sync", () => {
       }
       if (!configStore.appConfig.defaultSearchEngine) configStore.appConfig.defaultSearchEngine = "google";
       if (typeof configStore.appConfig.rememberLastEngine !== "boolean") configStore.appConfig.rememberLastEngine = true;
+      if (typeof configStore.appConfig.stickyHeader !== "boolean") configStore.appConfig.stickyHeader = true;
       if (typeof configStore.appConfig.widgetAreaCols !== "number") {
         configStore.appConfig.widgetAreaCols = typeof configStore.appConfig.widgetAreaSize === "number" ? configStore.appConfig.widgetAreaSize : 4;
       }
@@ -491,7 +492,7 @@ export const useSyncStore = defineStore("sync", () => {
           await fetchAndProcessData();
           return cacheStore.hasServerSnapshot;
         }
-        const updates = new Map<string, { data: unknown; version: number }>();
+        const updates = new Map<string, { data: unknown; alias?: string; version: number }>();
         if (changed.length) {
           const batch = await fetch("/api/widgets/batch", {
             ...request, method: "POST", body: JSON.stringify({ ids: changed }),
@@ -500,7 +501,10 @@ export const useSyncStore = defineStore("sync", () => {
           if (!result?.success || !Array.isArray(result.widgets)) throw new Error("Invalid widget batch");
           for (const w of result.widgets) {
             const rev = normalizeVersion(w.widgetVersion);
-            if (rev >= normalizeVersion(manifest.widgets?.[w.id])) updates.set(w.id, { data: w.data, version: rev });
+            if (rev >= normalizeVersion(manifest.widgets?.[w.id])) {
+              const alias = typeof w.alias === "string" && w.alias.trim() ? w.alias : undefined;
+              updates.set(w.id, { data: w.data, alias, version: rev });
+            }
           }
           if (changed.some(id => !updates.has(id))) throw new Error("Incomplete widget batch");
         }
@@ -518,7 +522,10 @@ export const useSyncStore = defineStore("sync", () => {
               const widget = local.get(id);
               if (!widget || update.version <= (widgetVersions.value[id] ?? 0)) continue;
               widget.data = update.data;
-              if (widget.type !== "memo") widget.widgetVersion = update.version;
+              if (widget.type !== "memo") {
+                widget.widgetVersion = update.version;
+                widget.alias = update.alias;
+              }
               widgetVersions.value[id] = update.version;
             }
             dataVersion.value = version;

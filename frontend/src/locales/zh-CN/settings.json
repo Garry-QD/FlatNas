@@ -112,6 +112,7 @@
     "standardLayout": "标准布局",
     "invertedLayout": "反转布局",
     "hideHeaderOnMobile": "手机隐藏顶部",
+    "stickyHeader": "锁定顶部功能栏",
     "titleSizeLabel": "标题大小",
     "titleColorLabel": "标题颜色",
     "webLayout": "WEB端布局",

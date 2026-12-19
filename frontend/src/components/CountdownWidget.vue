@@ -22,6 +22,7 @@ initData();
 
 const showConfig = ref(false);
 const formData = ref({
+  alias: "",
   targetDate: "",
   title: "",
   style: "card",
@@ -33,7 +34,7 @@ const openConfig = () => {
     title: "重要时刻",
     style: "card",
   };
-  formData.value = { ...data };
+  formData.value = { alias: props.widget.alias || "", ...data };
   showConfig.value = true;
 };
 
@@ -52,16 +53,20 @@ const onOverlayMouseUp = (e: MouseEvent) => {
 };
 
 const saveConfig = async () => {
+  const { alias, ...dataFields } = formData.value;
+  const nextAlias = alias.trim() || undefined;
   const w = store.widgets.find((item) => item.id === props.widget.id);
   if (w) {
-    w.data = { ...w.data, ...formData.value };
+    w.alias = nextAlias;
+    w.data = { ...w.data, ...dataFields };
     store.markDirty();
     calculate();
   }
   showConfig.value = false;
   try {
     await store.saveSingleWidget(props.widget.id, {
-      data: { ...w?.data, ...formData.value },
+      alias: nextAlias ?? "",
+      data: { ...w?.data, ...dataFields },
       enable: props.widget.enable,
     });
   } catch {
@@ -180,6 +185,17 @@ const formatNum = (num: number) => num.toString().padStart(2, "0");
           </div>
 
           <div class="p-5 flex flex-col gap-4">
+            <div>
+              <label class="text-xs font-bold text-gray-500 uppercase tracking-wider block mb-1.5"
+                >实例标记（可选）</label
+              >
+              <input
+                v-model="formData.alias"
+                maxlength="32"
+                class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 outline-none transition-all"
+                placeholder="便于在编辑模式与管理列表中区分"
+              />
+            </div>
             <div>
               <label class="text-xs font-bold text-gray-500 uppercase tracking-wider block mb-1.5"
                 >标题</label

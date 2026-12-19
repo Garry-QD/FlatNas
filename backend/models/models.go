@@ -11,10 +11,14 @@ type User struct {
 }
 
 type Group struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	IsPublic bool   `json:"isPublic"`
-	Items    []Item `json:"items"`
+	ID             string `json:"id"`
+	Title          string `json:"title"`
+	IsPublic       bool   `json:"isPublic"`
+	Items          []Item `json:"items"`
+	MobileColumns  int    `json:"mobileColumns,omitempty"`
+	MobileGridGap  *int   `json:"mobileGridGap,omitempty"`
+	MobileCardSize *int   `json:"mobileCardSize,omitempty"`
+	MobileIconSize *int   `json:"mobileIconSize,omitempty"`
 }
 
 type Item struct {
@@ -43,6 +47,7 @@ type Item struct {
 type Widget struct {
 	ID       string                  `json:"id"`
 	Type     string                  `json:"type"`
+	Alias    string                  `json:"alias,omitempty"`
 	Enable   bool                    `json:"enable"`
 	IsPublic bool                    `json:"isPublic"`
 	Data     any                     `json:"data"` // Flexible

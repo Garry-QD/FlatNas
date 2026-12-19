@@ -103,7 +103,7 @@ export const useSaveStore = defineStore("save", () => {
     if (!lastSavedJson) return submitted;
     const baseline = JSON.parse(lastSavedJson).widgets.find((w: SavedWidget) => w.id === id);
     if (!baseline) return submitted;
-    for (const key of ["enable", "x", "y", "w", "h"]) {
+    for (const key of ["enable", "alias", "x", "y", "w", "h"]) {
       if (submitted[key] === baseline[key]) delete submitted[key];
     }
     return submitted;

@@ -186,6 +186,7 @@ win/
 
 # Archives
 *.zip
+!frontend/public/flatnas-helper.zip
 *.tar.gz
 flatnas-helper/
 

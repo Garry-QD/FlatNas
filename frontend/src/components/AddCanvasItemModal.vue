@@ -10,9 +10,12 @@ import {
   WIDGET_CATALOG,
   type WidgetCatalogItem,
   createCanvasWidgetConfig,
+  getWidgetInstanceLabel,
+  getWidgetShortBadge,
   isSingleOpenWidgetType,
   isUnknownWidgetType,
 } from "@/utils/widgetRegistry";
+import { toAppUrl } from "@/utils/runtimeUrls";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
 import ProxyToggle from "./ProxyToggle.vue";
 import RssSettings from "./RssSettings.vue";
@@ -31,6 +34,7 @@ const emit = defineEmits<{
   (e: "add-card", sectionId: string): void;
   (e: "add-widget", payload: { catalog: WidgetCatalogItem; sectionId: string }): void;
   (e: "move-widget-here", payload: { widgetId: string; sectionId: string }): void;
+  (e: "locate-widget", widgetId: string): void;
   (e: "add-section"): void;
 }>();
 
@@ -246,7 +250,18 @@ const addCustomCssWidget = () => {
 };
 
 // --- Multi-open widgets management (migrated from SettingsModal) ---
+const browserHelperDownloadUrl = computed(() => toAppUrl("/flatnas-helper.zip"));
 const tempInputs = ref<Record<string, string>>({});
+
+const handleLocateWidget = (widgetId: string) => {
+  emit("locate-widget", widgetId);
+};
+
+const updateWidgetAlias = (w: { alias?: string }, value: string) => {
+  const trimmed = value.trim();
+  w.alias = trimmed || undefined;
+  persistWidgetChange();
+};
 
 const updateTempInput = (key: string, value: string) => {
   tempInputs.value[key] = value;
@@ -937,11 +952,33 @@ const uploadMusic = async (event: Event) => {
                   {{ $t("settings.widgetAbbr.iframe") }}
                 </div>
                 <div class="flex flex-col">
-                  <span class="font-bold text-gray-700">{{ $t("settings.extraSections.universalWindow") }}</span>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold text-gray-700">{{ $t("settings.extraSections.universalWindow") }}</span>
+                    <button
+                      type="button"
+                      data-testid="locate-multi-widget"
+                      :disabled="!w.enable"
+                      @click="handleLocateWidget(w.id)"
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors"
+                      :class="w.enable ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 cursor-pointer' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'"
+                      :title="w.enable ? '点击定位到画布对应实例' : '组件未启用，无法定位'"
+                    >
+                      {{ getWidgetInstanceLabel(w, store.widgets) }}
+                    </button>
+                  </div>
                   <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
                 </div>
               </div>
-              <div class="flex items-center gap-6">
+              <div class="flex items-center gap-4">
+                <button
+                  type="button"
+                  :disabled="!w.enable"
+                  @click="handleLocateWidget(w.id)"
+                  class="text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 text-xs px-1.5"
+                  :title="w.enable ? '在画布中高亮定位' : '组件未启用'"
+                >
+                  定位
+                </button>
                 <button
                   type="button"
                   @click="deleteWidget(w.id)"
@@ -1001,6 +1038,17 @@ const uploadMusic = async (event: Event) => {
             </div>
             <div class="w-full bg-white/75 p-3 rounded-lg border border-gray-100 space-y-3">
               <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">实例标记</label>
+                <input
+                  :value="w.alias || ''"
+                  @change="(e: Event) => updateWidgetAlias(w, (e.target as HTMLInputElement).value)"
+                  type="text"
+                  maxlength="32"
+                  :placeholder="`自定义标记（默认 ${getWidgetShortBadge(w, store.widgets)}）`"
+                  class="w-full px-3 py-1.5 border border-gray-200 rounded-lg text-xs focus:border-indigo-500 outline-none bg-white/90"
+                />
+              </div>
+              <div>
                 <div class="flex justify-between items-center mb-1">
                   <label class="block text-xs font-bold text-gray-600">{{
                     $t("settings.extraSections.publicNetworkUrl")
@@ -1052,9 +1100,8 @@ const uploadMusic = async (event: Event) => {
               </div>
               <p class="text-[10px] text-gray-500 mt-1">
                 点击<a
-                  href="/flatnas-helper.zip"
+                  :href="browserHelperDownloadUrl"
                   download="flatnas-helper.zip"
-                  target="_blank"
                   class="text-blue-500 underline mx-1"
                   >{{ $t("settings.extraSections.downloadBrowserPlugin") }}</a
                 >{{ $t("settings.extraSections.removeRestriction") }}
@@ -1098,11 +1145,33 @@ const uploadMusic = async (event: Event) => {
                   {{ $t("settings.widgetAbbr.amap-weather") }}
                 </div>
                 <div class="flex flex-col">
-                  <span class="font-bold text-gray-700">{{ $t("settings.extraSections.amapWeatherFull") }}</span>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold text-gray-700">{{ $t("settings.extraSections.amapWeatherFull") }}</span>
+                    <button
+                      type="button"
+                      data-testid="locate-multi-widget"
+                      :disabled="!w.enable"
+                      @click="handleLocateWidget(w.id)"
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors"
+                      :class="w.enable ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 cursor-pointer' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'"
+                      :title="w.enable ? '点击定位到画布对应实例' : '组件未启用，无法定位'"
+                    >
+                      {{ getWidgetInstanceLabel(w, store.widgets) }}
+                    </button>
+                  </div>
                   <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
                 </div>
               </div>
-              <div class="flex items-center gap-6">
+              <div class="flex items-center gap-4">
+                <button
+                  type="button"
+                  :disabled="!w.enable"
+                  @click="handleLocateWidget(w.id)"
+                  class="text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 text-xs px-1.5"
+                  :title="w.enable ? '在画布中高亮定位' : '组件未启用'"
+                >
+                  定位
+                </button>
                 <button
                   type="button"
                   @click="deleteWidget(w.id)"
@@ -1160,6 +1229,17 @@ const uploadMusic = async (event: Event) => {
                 </div>
               </div>
             </div>
+            <div class="w-full bg-white/75 p-3 rounded-lg border border-gray-100">
+              <label class="block text-xs font-bold text-gray-600 mb-1">实例标记</label>
+              <input
+                :value="w.alias || ''"
+                @change="(e: Event) => updateWidgetAlias(w, (e.target as HTMLInputElement).value)"
+                type="text"
+                maxlength="32"
+                :placeholder="`自定义标记（默认 ${getWidgetShortBadge(w, store.widgets)}）`"
+                class="w-full px-3 py-1.5 border border-gray-200 rounded-lg text-xs focus:border-indigo-500 outline-none bg-white/90"
+              />
+            </div>
           </div>
         </template>
 
@@ -1195,11 +1275,33 @@ const uploadMusic = async (event: Event) => {
                   {{ $t("settings.widgetAbbr.countdown") }}
                 </div>
                 <div class="flex flex-col">
-                  <span class="font-bold text-gray-700">{{ $t("settings.extraSections.countdownSection") }}</span>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold text-gray-700">{{ $t("settings.extraSections.countdownSection") }}</span>
+                    <button
+                      type="button"
+                      data-testid="locate-multi-widget"
+                      :disabled="!w.enable"
+                      @click="handleLocateWidget(w.id)"
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors"
+                      :class="w.enable ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 cursor-pointer' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'"
+                      :title="w.enable ? '点击定位到画布对应实例' : '组件未启用，无法定位'"
+                    >
+                      {{ getWidgetInstanceLabel(w, store.widgets) }}
+                    </button>
+                  </div>
                   <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
                 </div>
               </div>
-              <div class="flex items-center gap-6">
+              <div class="flex items-center gap-4">
+                <button
+                  type="button"
+                  :disabled="!w.enable"
+                  @click="handleLocateWidget(w.id)"
+                  class="text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 text-xs px-1.5"
+                  :title="w.enable ? '在画布中高亮定位' : '组件未启用'"
+                >
+                  定位
+                </button>
                 <button
                   type="button"
                   @click="deleteWidget(w.id)"
@@ -1258,6 +1360,17 @@ const uploadMusic = async (event: Event) => {
               </div>
             </div>
             <div class="w-full bg-white/75 p-3 rounded-lg border border-gray-100 space-y-3">
+              <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">实例标记</label>
+                <input
+                  :value="w.alias || ''"
+                  @change="(e: Event) => updateWidgetAlias(w, (e.target as HTMLInputElement).value)"
+                  type="text"
+                  maxlength="32"
+                  :placeholder="`自定义标记（默认 ${getWidgetShortBadge(w, store.widgets)}）`"
+                  class="w-full px-3 py-1.5 border border-gray-200 rounded-lg text-xs focus:border-indigo-500 outline-none bg-white/90"
+                />
+              </div>
               <div>
                 <label class="block text-xs font-bold text-gray-600 mb-1">标题</label>
                 <input
@@ -1313,11 +1426,33 @@ const uploadMusic = async (event: Event) => {
                   正
                 </div>
                 <div class="flex flex-col">
-                  <span class="font-bold text-gray-700">{{ $t("settings.extraSections.countupSection") }}</span>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold text-gray-700">{{ $t("settings.extraSections.countupSection") }}</span>
+                    <button
+                      type="button"
+                      data-testid="locate-multi-widget"
+                      :disabled="!w.enable"
+                      @click="handleLocateWidget(w.id)"
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors"
+                      :class="w.enable ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 cursor-pointer' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'"
+                      :title="w.enable ? '点击定位到画布对应实例' : '组件未启用，无法定位'"
+                    >
+                      {{ getWidgetInstanceLabel(w, store.widgets) }}
+                    </button>
+                  </div>
                   <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
                 </div>
               </div>
-              <div class="flex items-center gap-6">
+              <div class="flex items-center gap-4">
+                <button
+                  type="button"
+                  :disabled="!w.enable"
+                  @click="handleLocateWidget(w.id)"
+                  class="text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 text-xs px-1.5"
+                  :title="w.enable ? '在画布中高亮定位' : '组件未启用'"
+                >
+                  定位
+                </button>
                 <button
                   type="button"
                   @click="deleteWidget(w.id)"
@@ -1376,6 +1511,17 @@ const uploadMusic = async (event: Event) => {
               </div>
             </div>
             <div class="w-full bg-white/75 p-3 rounded-lg border border-gray-100 space-y-3">
+              <div>
+                <label class="block text-xs font-bold text-gray-600 mb-1">实例标记</label>
+                <input
+                  :value="w.alias || ''"
+                  @change="(e: Event) => updateWidgetAlias(w, (e.target as HTMLInputElement).value)"
+                  type="text"
+                  maxlength="32"
+                  :placeholder="`自定义标记（默认 ${getWidgetShortBadge(w, store.widgets)}）`"
+                  class="w-full px-3 py-1.5 border border-gray-200 rounded-lg text-xs focus:border-indigo-500 outline-none bg-white/90"
+                />
+              </div>
               <div>
                 <label class="block text-xs font-bold text-gray-600 mb-1">标题</label>
                 <input
@@ -1432,11 +1578,33 @@ const uploadMusic = async (event: Event) => {
                   {{ $t("settings.widgetAbbr.custom-css") }}
                 </div>
                 <div class="flex flex-col">
-                  <span class="font-bold text-gray-700">{{ w.data?.title || $t("settings.widgetTypes.custom-css") }}</span>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-bold text-gray-700">{{ w.data?.title || $t("settings.widgetTypes.custom-css") }}</span>
+                    <button
+                      type="button"
+                      data-testid="locate-multi-widget"
+                      :disabled="!w.enable"
+                      @click="handleLocateWidget(w.id)"
+                      class="px-2 py-0.5 rounded-full text-[11px] font-semibold border transition-colors"
+                      :class="w.enable ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100 cursor-pointer' : 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'"
+                      :title="w.enable ? '点击定位到画布对应实例' : '组件未启用，无法定位'"
+                    >
+                      {{ getWidgetInstanceLabel(w, store.widgets) }}
+                    </button>
+                  </div>
                   <span class="text-[10px] text-gray-400 font-mono">ID: {{ w.id }}</span>
                 </div>
               </div>
-              <div class="flex items-center gap-6">
+              <div class="flex items-center gap-4">
+                <button
+                  type="button"
+                  :disabled="!w.enable"
+                  @click="handleLocateWidget(w.id)"
+                  class="text-indigo-600 hover:text-indigo-700 disabled:text-gray-300 text-xs px-1.5"
+                  :title="w.enable ? '在画布中高亮定位' : '组件未启用'"
+                >
+                  定位
+                </button>
                 <button
                   type="button"
                   @click="deleteWidget(w.id)"
@@ -1493,6 +1661,17 @@ const uploadMusic = async (event: Event) => {
                   </label>
                 </div>
               </div>
+            </div>
+            <div class="w-full bg-white/75 p-3 rounded-lg border border-gray-100">
+              <label class="block text-xs font-bold text-gray-600 mb-1">实例标记</label>
+              <input
+                :value="w.alias || ''"
+                @change="(e: Event) => updateWidgetAlias(w, (e.target as HTMLInputElement).value)"
+                type="text"
+                maxlength="32"
+                :placeholder="`自定义标记（默认 ${getWidgetShortBadge(w, store.widgets)}）`"
+                class="w-full px-3 py-1.5 border border-gray-200 rounded-lg text-xs focus:border-indigo-500 outline-none bg-white/90"
+              />
             </div>
           </div>
         </template>

@@ -13,6 +13,7 @@ const isEditing = ref(false);
 const canEdit = computed(() => store.isLogged);
 const activeTab = ref<"html" | "css" | "js">("html");
 
+const aliasContent = ref(props.widget.alias || "");
 const titleContent = ref(props.widget.data?.title || "自定义组件");
 const htmlContent = ref(
   props.widget.data?.html || '<div class="my-component">Hello Custom Widget</div>',
@@ -186,6 +187,7 @@ const save = async () => {
   const widget = store.widgets.find((w) => w.id === props.widget.id);
   if (!widget) return;
 
+  const nextAlias = aliasContent.value.trim() || undefined;
   const newData = {
     title: titleContent.value,
     html: htmlContent.value,
@@ -193,11 +195,15 @@ const save = async () => {
     js: jsContent.value,
   };
 
+  widget.alias = nextAlias;
   widget.data = newData;
   isSaving.value = true;
 
   try {
-    const success = await store.saveSingleWidget(props.widget.id, { data: newData });
+    const success = await store.saveSingleWidget(props.widget.id, {
+      alias: nextAlias ?? "",
+      data: newData,
+    });
     if (!success) {
       store.markDirty();
     }
@@ -245,6 +251,7 @@ const toggleEdit = () => {
   if (!canEdit.value) return;
   isEditing.value = !isEditing.value;
   if (isEditing.value) {
+    aliasContent.value = props.widget.alias || "";
     titleContent.value = props.widget.data?.title || "自定义组件";
     htmlContent.value = props.widget.data?.html || "";
     cssContent.value = props.widget.data?.css || "";
@@ -371,14 +378,25 @@ watch(
         </div>
       </div>
 
-      <!-- Title Field -->
-      <div class="px-3 pt-2 pb-1 flex-shrink-0">
-        <label class="text-xs font-semibold text-gray-500 block mb-1">标题</label>
-        <input
-          v-model="titleContent"
-          class="w-full p-1.5 border rounded text-xs focus:border-blue-500 outline-none text-gray-900"
-          placeholder="自定义组件"
-        />
+      <!-- Title & Alias Fields -->
+      <div class="px-3 pt-2 pb-1 flex-shrink-0 grid grid-cols-2 gap-2">
+        <div>
+          <label class="text-xs font-semibold text-gray-500 block mb-1">标题</label>
+          <input
+            v-model="titleContent"
+            class="w-full p-1.5 border rounded text-xs focus:border-blue-500 outline-none text-gray-900"
+            placeholder="自定义组件"
+          />
+        </div>
+        <div>
+          <label class="text-xs font-semibold text-gray-500 block mb-1">实例标记（可选）</label>
+          <input
+            v-model="aliasContent"
+            maxlength="32"
+            class="w-full p-1.5 border rounded text-xs focus:border-blue-500 outline-none text-gray-900"
+            placeholder="区分多开实例"
+          />
+        </div>
       </div>
 
       <!-- Tabs -->

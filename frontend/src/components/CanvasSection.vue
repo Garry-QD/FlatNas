@@ -6,15 +6,19 @@ import {
   type CanvasGridItem,
   resolveLayoutCollisions,
   generateSectionLayout,
+  compactReadingOrderLayout,
   getCardGridKey,
   getWidgetGridKey,
   getDefaultCardGridSize,
   horizontalCardLength,
+  resolveMobileCardColumns,
+  getAutoMobileCardGap,
+  getAutoMobileCardSize,
   MIN_CARD_LENGTH,
   MAX_CARD_LENGTH,
   FREE_CANVAS_GROUP_ID,
 } from "@/utils/gridLayout";
-import { isMultiOpenWidgetType } from "@/utils/widgetRegistry";
+import { getWidgetShortBadge, isMultiOpenWidgetType } from "@/utils/widgetRegistry";
 import CanvasCard, { type ContainerStatusInfo } from "./CanvasCard.vue";
 import CanvasWidgetRenderer, { type IpInfoState } from "./CanvasWidgetRenderer.vue";
 import SizeSelector, { type AnchorRect } from "./SizeSelector.vue";
@@ -38,6 +42,7 @@ const props = defineProps<{
   searchText?: string;
   minHeightPx?: number;
   activeResizeKey: string | null;
+  highlightedWidgetId?: string | null;
   isDropTarget?: boolean;
   draggedItemKey?: string | null;
   // Shared card/widget helpers from GridPanel
@@ -92,7 +97,83 @@ const showReflow = ref(false);
 const showTools = ref(false);
 const horizontal = computed(() => !props.isFreeCanvas &&
   (props.group?.cardLayout || store.appConfig.cardLayout) === "horizontal");
-const minCardCols = computed(() => horizontal.value ? 1 : 0.5);
+const isMobilePureCardGroup = computed(
+  () => props.deviceKey === "mobile" && !props.isFreeCanvas && !!props.group && props.widgets.length === 0,
+);
+const mobileViewportWidth = computed(() => {
+  if (outerGridWidth.value > 0) return outerGridWidth.value + 20;
+  return typeof window !== "undefined" ? window.innerWidth : 390;
+});
+const mobileColumnOptions = computed(() =>
+  horizontal.value
+    ? [
+        { label: "自动", value: 0 },
+        { label: "1栏", value: 1 },
+        { label: "2栏", value: 2 },
+        { label: "3栏", value: 3 },
+      ]
+    : [
+        { label: "自动", value: 0 },
+        { label: "2栏", value: 2 },
+        { label: "3栏", value: 3 },
+        { label: "4栏", value: 4 },
+        { label: "5栏", value: 5 },
+      ],
+);
+const activeMobileColumnSetting = computed(() => {
+  const raw = props.group?.mobileColumns;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  return resolveMobileCardColumns(horizontal.value ? "horizontal" : "vertical", mobileViewportWidth.value, raw);
+});
+const mobileCardColumns = computed(() =>
+  resolveMobileCardColumns(
+    horizontal.value ? "horizontal" : "vertical",
+    mobileViewportWidth.value,
+    props.group?.mobileColumns,
+  ),
+);
+const mobileGap = computed(
+  () =>
+    preview.value.mobileGridGap ??
+    props.group?.mobileGridGap ??
+    getAutoMobileCardGap(horizontal.value ? "horizontal" : "vertical", mobileCardColumns.value),
+);
+const mobileCardSize = computed(
+  () =>
+    preview.value.mobileCardSize ??
+    props.group?.mobileCardSize ??
+    getAutoMobileCardSize(horizontal.value ? "horizontal" : "vertical", mobileCardColumns.value),
+);
+const mobileHorizScale = computed(() =>
+  horizontal.value ? Math.max(0.66, Math.min(1.75, mobileCardSize.value / 72)) : 1,
+);
+const mobileEffectiveIconSize = computed(() => {
+  if (preview.value.mobileIconSize !== undefined) return preview.value.mobileIconSize;
+  if (props.group?.mobileIconSize !== undefined) return props.group.mobileIconSize;
+  if (horizontal.value) return Math.round(36 * mobileHorizScale.value);
+  return props.group?.iconSize ?? store.appConfig.iconSize ?? (mobileCardColumns.value >= 5 ? 38 : 42);
+});
+const setMobileLayoutMode = (mode: "vertical" | "horizontal") => {
+  if (!props.group) return;
+  const currentCols = props.group.mobileColumns;
+  // Clamp existing manual column setting when switching layout direction (or keep 0/undefined for auto)
+  const nextCols =
+    typeof currentCols === "number" && currentCols > 0
+      ? resolveMobileCardColumns(mode, mobileViewportWidth.value, currentCols)
+      : undefined;
+  store.updateGroup(props.sectionId, {
+    cardLayout: mode,
+    mobileColumns: nextCols,
+    // Reset mobileCardSize override only if switching mode leaves extreme value; keep it intuitive
+    mobileCardSize: undefined,
+    mobileIconSize: undefined,
+  });
+};
+const setMobileColumns = (value: number) => {
+  if (!props.group) return;
+  store.updateGroup(props.sectionId, { mobileColumns: value > 0 ? value : undefined });
+};
+const minCardCols = computed(() => (horizontal.value && props.deviceKey !== "mobile") ? 1 : 0.5);
 const isCollapsed = computed(() => !props.isFreeCanvas && !!props.group?.collapsed);
 
 const effectiveGridGap = computed(() =>
@@ -125,6 +206,7 @@ const selectGap = (event: Event) => {
 };
 
 const effectiveMargin = computed<[number, number]>(() => {
+  if (isMobilePureCardGroup.value) return [mobileGap.value, mobileGap.value];
   if (props.isFreeCanvas || !props.group) return props.gridMargin;
   const x = preview.value.columnGap ?? props.group.columnGap;
   const y = preview.value.rowGap ?? props.group.rowGap;
@@ -150,6 +232,9 @@ const cardScaleFactor = computed(() => {
 const customCardLength = computed(() => preview.value.cardLength ?? props.group?.cardLength);
 const targetCardLength = computed(() => horizontalCardLength(customCardLength.value, effectiveCardSize.value));
 const effectiveRowHeight = computed(() => {
+  if (horizontal.value && props.deviceKey === "mobile" && !props.widgets.length) {
+    return effectiveCardSize.value <= 0 ? 0 : Math.min(effectiveCardSize.value, 80);
+  }
   if (horizontal.value && effectiveCardSize.value <= 120) return effectiveCardSize.value;
   const height = Math.max(48, Math.round(props.rowHeight * cardScaleFactor.value));
   // Keep large card sizes from turning a single row into a square on narrow screens.
@@ -168,6 +253,15 @@ const trailingGapY = computed(() =>
   horizontal.value && effectiveRowHeight.value < effectiveMargin.value[1] ? effectiveMargin.value[1] : 0);
 const rowPitch = computed(() => (effectiveRowHeight.value + effectiveMargin.value[1]) / props.gridScale);
 const gridStyle = computed(() => {
+  if (isMobilePureCardGroup.value) {
+    const gap = mobileGap.value;
+    return {
+      gridAutoRows: mobileCardSize.value + "px",
+      columnGap: gap + "px",
+      rowGap: gap + "px",
+      padding: Math.min(gap, 8) + "px 0",
+    };
+  }
   const [x, y] = effectiveMargin.value;
   const columnGap = x - trailingGapX.value;
   const rowGap = y - trailingGapY.value;
@@ -190,6 +284,9 @@ const getSlotMetrics = () => {
 };
 
 const effectiveSubCols = computed<number>(() => {
+  if (isMobilePureCardGroup.value) {
+    return mobileCardColumns.value;
+  }
   const { baseSubCols, baseWidth, targetSlotW, gap } = getSlotMetrics();
   if (horizontal.value) {
     const pitch = targetCardLength.value + gap;
@@ -202,9 +299,12 @@ const effectiveSubCols = computed<number>(() => {
   return Math.max(1, Math.floor((baseWidth - gap + 1e-6) / (targetSlotW + gap)));
 });
 
-const effectiveColNum = computed<number>(() => effectiveSubCols.value / props.gridScale);
+const effectiveColNum = computed<number>(() =>
+  isMobilePureCardGroup.value ? mobileCardColumns.value : effectiveSubCols.value / props.gridScale,
+);
 
 const gridLayoutWidth = computed<number | undefined>(() => {
+  if (isMobilePureCardGroup.value) return undefined;
   if (horizontal.value) {
     if (props.deviceKey === "mobile" && customCardLength.value == null && targetCardLength.value > 0) return undefined;
     const gap = effectiveMargin.value[0];
@@ -218,7 +318,14 @@ const gridLayoutWidth = computed<number | undefined>(() => {
   return Math.min(outerGridWidth.value || 1280, Math.round(targetSlotW * cols + gap * (cols + 1)));
 });
 
-type GroupSliderField = GapField | "cardSize" | "cardLength" | "iconSize";
+type GroupSliderField =
+  | GapField
+  | "cardSize"
+  | "cardLength"
+  | "iconSize"
+  | "mobileGridGap"
+  | "mobileCardSize"
+  | "mobileIconSize";
 
 const onGroupSliderInput = (field: GroupSliderField, event: Event) => {
   if (!props.group || props.isFreeCanvas) return;
@@ -232,7 +339,14 @@ const onGroupSliderCommit = (field: GroupSliderField) => {
   if (val === undefined) return;
   store.updateGroup(props.sectionId, { [field]: val });
   delete preview.value[field];
-  if (field !== "iconSize") showReflow.value = true;
+  if (
+    field !== "iconSize" &&
+    field !== "mobileGridGap" &&
+    field !== "mobileCardSize" &&
+    field !== "mobileIconSize"
+  ) {
+    showReflow.value = true;
+  }
 };
 
 const resetCardLength = () => {
@@ -253,47 +367,81 @@ type GroupSlider = {
   inputMax?: number;
 };
 
-const groupSliderConfigs = computed<GroupSlider[]>(() => ([
-  {
-    field: gapField.value,
-    label: gapLabels[gapField.value],
-    min: 0,
-    max: 32,
-    step: 1,
-    value: gapField.value === "gridGap" ? effectiveGridGap.value
-      : preview.value[gapField.value] ?? props.group?.[gapField.value] ?? effectiveGridGap.value,
-    widthClass: "w-10",
-  },
-  {
-    field: "cardSize",
-    label: "卡片大小",
-    min: horizontal.value ? 0 : 60,
-    max: horizontal.value ? 120 : 216,
-    inputMax: 216,
-    step: horizontal.value ? 1 : 4,
-    value: effectiveCardSize.value,
-    widthClass: "w-11",
-  },
-  {
-    field: "cardLength",
-    label: "卡片长度",
-    min: MIN_CARD_LENGTH,
-    max: 400,
-    inputMax: MAX_CARD_LENGTH,
-    step: 1,
-    value: targetCardLength.value,
-    widthClass: "w-11",
-  },
-  {
-    field: "iconSize",
-    label: "图标大小",
-    min: horizontal.value ? 0 : 20,
-    max: horizontal.value ? 200 : 100,
-    step: horizontal.value ? 1 : 2,
-    value: effectiveIconSize.value,
-    widthClass: "w-10",
-  },
-] satisfies GroupSlider[]).filter(slider => slider.field !== "cardLength" || horizontal.value));
+const groupSliderConfigs = computed<GroupSlider[]>(() => {
+  if (isMobilePureCardGroup.value) {
+    return [
+      {
+        field: "mobileGridGap",
+        label: "卡片间距",
+        min: 0,
+        max: 24,
+        step: 1,
+        value: mobileGap.value,
+        widthClass: "w-10",
+      },
+      {
+        field: "mobileCardSize",
+        label: horizontal.value ? "卡片大小" : "卡片高度",
+        min: horizontal.value ? 48 : 60,
+        max: horizontal.value ? 140 : 180,
+        inputMax: 200,
+        step: 2,
+        value: mobileCardSize.value,
+        widthClass: "w-11",
+      },
+      {
+        field: "mobileIconSize",
+        label: "图标大小",
+        min: 16,
+        max: 100,
+        step: 2,
+        value: mobileEffectiveIconSize.value,
+        widthClass: "w-10",
+      },
+    ];
+  }
+  return ([
+    {
+      field: gapField.value,
+      label: gapLabels[gapField.value],
+      min: 0,
+      max: 32,
+      step: 1,
+      value: gapField.value === "gridGap" ? effectiveGridGap.value
+        : preview.value[gapField.value] ?? props.group?.[gapField.value] ?? effectiveGridGap.value,
+      widthClass: "w-10",
+    },
+    {
+      field: "cardSize",
+      label: "卡片大小",
+      min: horizontal.value ? 0 : 60,
+      max: horizontal.value ? 120 : 216,
+      inputMax: 216,
+      step: horizontal.value ? 1 : 4,
+      value: effectiveCardSize.value,
+      widthClass: "w-11",
+    },
+    {
+      field: "cardLength",
+      label: "卡片长度",
+      min: MIN_CARD_LENGTH,
+      max: 400,
+      inputMax: MAX_CARD_LENGTH,
+      step: 1,
+      value: targetCardLength.value,
+      widthClass: "w-11",
+    },
+    {
+      field: "iconSize",
+      label: "图标大小",
+      min: horizontal.value ? 0 : 20,
+      max: horizontal.value ? 200 : 100,
+      step: horizontal.value ? 1 : 2,
+      value: effectiveIconSize.value,
+      widthClass: "w-10",
+    },
+  ] satisfies GroupSlider[]).filter(slider => slider.field !== "cardLength" || horizontal.value);
+});
 
 const editingSliderField = ref<GroupSliderField | null>(null);
 const editingSliderDraft = ref("");
@@ -346,6 +494,30 @@ const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
   const key = props.deviceKey;
   const colNum = effectiveColNum.value;
 
+  if (isMobilePureCardGroup.value) {
+    const ordered = [...props.cards].sort((a, b) => {
+      const ay = a.layouts?.mobile?.y ?? Number.MAX_SAFE_INTEGER;
+      const by = b.layouts?.mobile?.y ?? Number.MAX_SAFE_INTEGER;
+      if (ay !== by) return ay - by;
+      const ax = a.layouts?.mobile?.x ?? Number.MAX_SAFE_INTEGER;
+      const bx = b.layouts?.mobile?.x ?? Number.MAX_SAFE_INTEGER;
+      return ax - bx;
+    });
+    const cols = mobileCardColumns.value;
+    return ordered.map((card, idx) => ({
+      i: getCardGridKey(card.id),
+      kind: "card" as const,
+      entityId: card.id,
+      sectionId: props.sectionId,
+      x: idx % cols,
+      y: Math.floor(idx / cols),
+      w: 1,
+      h: 1,
+      card,
+      group: props.group,
+    }));
+  }
+
   const widgetInputs = props.widgets.map((w) => {
     const spec = w.layouts?.[key];
     const minSize = getItemMinSize({ kind: "widget", widget: w });
@@ -369,18 +541,29 @@ const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
     };
   });
 
+  const hasExplicitMobileHalfCard =
+    key === "mobile" &&
+    horizontal.value &&
+    props.cards.some((c) => {
+      const mw = c.layouts?.mobile?.w;
+      return typeof mw === "number" && mw < 1;
+    });
   let repackCards = false;
   const cardInputs = props.cards.map((card) => {
     const spec = card.layouts?.[key];
-    const defaults = getDefaultCardGridSize(props.group, store.appConfig, colNum);
+    const defaults = getDefaultCardGridSize(props.group, store.appConfig, colNum, key);
     const savedWidth = spec?.w ?? (key === "desktop" ? card.w : undefined) ?? defaults.w;
-    const width = Math.min(colNum, Math.max(minCardCols.value, savedWidth));
+    const isLegacyMobileFullCard =
+      key === "mobile" && horizontal.value && !hasExplicitMobileHalfCard && savedWidth >= 1;
+    const width = isLegacyMobileFullCard
+      ? Math.min(colNum, 0.5)
+      : Math.min(colNum, Math.max(minCardCols.value, savedWidth));
     const height = spec?.h ?? (key === "desktop" ? card.h : undefined) ?? defaults.h;
     const x = spec?.x ?? (key === "desktop" ? card.x : undefined);
     const y = spec?.y ?? (key === "desktop" ? card.y : undefined);
-    // Project old half-width cards in reading order instead of moving every
-    // second card to the end when the horizontal layout widens them.
-    if (horizontal.value && (savedWidth < minCardCols.value || (x ?? 0) + width > colNum)) {
+    // Project old half-width cards (desktop) or legacy forced full-width mobile horizontal cards
+    // in reading order without mutating persisted coordinates.
+    if (horizontal.value && (isLegacyMobileFullCard || savedWidth < minCardCols.value || (x ?? 0) + width > colNum)) {
       repackCards = true;
     }
     return {
@@ -396,6 +579,12 @@ const buildLayoutFromProps = (forceReflow = false): CanvasGridItem[] => {
       group: props.group,
     };
   });
+
+  // Pure view-layer compaction for guest/read-only mode: eliminates gaps from hidden items
+  // strictly in memory without mutating source objects or persisting anything.
+  if (!store.isLogged) {
+    return compactReadingOrderLayout([...widgetInputs, ...cardInputs], colNum, props.gridScale);
+  }
 
   // Sort combined items by reading order (y, then x) before layout generation
   const combined = [...widgetInputs, ...cardInputs].sort((a, b) => {
@@ -530,6 +719,40 @@ const isEmpireCloudWidget = (type: string) =>
   ["bookmarks", "countdown", "rss", "todo", "calendar", "hot"].includes(type);
 
 const isMultiWidgetType = (type: string) => isMultiOpenWidgetType(type);
+
+const editingAliasWidgetId = ref<string | null>(null);
+const editingAliasDraft = ref("");
+const aliasInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
+
+const getMultiWidgetBadge = (widget: WidgetConfig) => getWidgetShortBadge(widget, store.widgets);
+
+const startAliasEdit = (widget: WidgetConfig) => {
+  editingAliasWidgetId.value = widget.id;
+  editingAliasDraft.value = typeof widget.alias === "string" ? widget.alias : "";
+  nextTick(() => {
+    const raw = aliasInputRef.value;
+    const el = Array.isArray(raw) ? raw[0] : raw;
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  });
+};
+
+const commitAliasEdit = (widget: WidgetConfig) => {
+  if (editingAliasWidgetId.value !== widget.id) return;
+  const trimmed = editingAliasDraft.value.trim();
+  const nextAlias = trimmed || undefined;
+  editingAliasWidgetId.value = null;
+  const target = store.widgets.find((w) => w.id === widget.id);
+  if (!target || target.alias === nextAlias) return;
+  target.alias = nextAlias;
+  store.markDirty();
+};
+
+const cancelAliasEdit = () => {
+  editingAliasWidgetId.value = null;
+};
 
 const onRemoveItemClick = (item: CanvasGridItem) => {
   if (item.kind === "card") {
@@ -768,20 +991,59 @@ defineExpose({
       <div
         v-if="isEditMode && (!isHandheld || showTools)"
         data-group-sliders
-        :class="{ 'with-length': horizontal }"
+        :class="{ 'with-length': horizontal && !isMobilePureCardGroup, 'mobile-group-tools': isMobilePureCardGroup }"
         @pointerdown.stop
         @mousedown.stop
         @touchstart.stop
         @click.stop
         class="group-tools ml-auto flex items-center gap-3 px-3 py-1.5 rounded-xl bg-black/25 backdrop-blur-md border border-white/15 text-xs text-white/90 shadow-sm"
       >
+        <!-- Mobile-exclusive intuitive controls: Layout direction -> Mobile columns -->
+        <template v-if="isMobilePureCardGroup">
+          <div class="flex items-center justify-between gap-2 min-w-0">
+            <span class="text-[11px] text-white/80 whitespace-nowrap select-none">布局方向</span>
+            <div class="flex gap-1 bg-white/10 p-0.5 rounded-lg" role="group" aria-label="布局方向">
+              <button
+                type="button"
+                data-testid="mobile-layout-vertical"
+                :aria-pressed="!horizontal"
+                @click="setMobileLayoutMode('vertical')"
+                class="px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors"
+                :class="!horizontal ? 'bg-blue-500 text-white' : 'text-white/75 hover:text-white'"
+              >垂直</button>
+              <button
+                type="button"
+                data-testid="mobile-layout-horizontal"
+                :aria-pressed="horizontal"
+                @click="setMobileLayoutMode('horizontal')"
+                class="px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors"
+                :class="horizontal ? 'bg-blue-500 text-white' : 'text-white/75 hover:text-white'"
+              >水平</button>
+            </div>
+          </div>
+          <div class="flex items-center justify-between gap-2 min-w-0">
+            <span class="text-[11px] text-white/80 whitespace-nowrap select-none">移动端分栏</span>
+            <div class="flex gap-1 bg-white/10 p-0.5 rounded-lg flex-wrap" role="group" aria-label="移动端分栏">
+              <button
+                v-for="opt in mobileColumnOptions"
+                :key="opt.value"
+                type="button"
+                :data-testid="`mobile-cols-${opt.value}`"
+                :aria-pressed="activeMobileColumnSetting === opt.value"
+                @click="setMobileColumns(opt.value)"
+                class="px-2 py-1 rounded-md text-[11px] font-medium transition-colors"
+                :class="activeMobileColumnSetting === opt.value ? 'bg-blue-500 text-white' : 'text-white/75 hover:text-white'"
+              >{{ opt.label }}</button>
+            </div>
+          </div>
+        </template>
         <div
           v-for="slider in groupSliderConfigs"
           :key="slider.field"
           class="flex items-center gap-1.5 min-w-0"
         >
           <select
-            v-if="slider.field === gapField"
+            v-if="!isMobilePureCardGroup && slider.field === gapField"
             aria-label="间距调节方式"
             :value="gapField"
             title="卡片间距同时调整横纵间隔，宽距和行高分别调整列间距和行间距"
@@ -874,13 +1136,13 @@ defineExpose({
       >
       <!-- Subtle edit-mode column guides so blank cells are easy to target -->
       <div
-        v-if="isEditMode && effectiveSubCols >= 1 && !trailingGapX && (!horizontal || targetCardLength > 0)"
+        v-if="isEditMode && effectiveSubCols >= 1 && !trailingGapX && (isMobilePureCardGroup || !horizontal || targetCardLength > 0)"
         class="pointer-events-none absolute inset-0 grid opacity-35"
         :style="{
           gridTemplateColumns: `repeat(${Math.max(1, Math.floor(effectiveSubCols))}, minmax(0, 1fr))`,
           columnGap: effectiveMargin[0] + 'px',
           rowGap: effectiveMargin[1] + 'px',
-          padding: `${effectiveMargin[1]}px ${effectiveMargin[0]}px`,
+          padding: isMobilePureCardGroup ? `${Math.min(effectiveMargin[1], 8)}px 0` : `${effectiveMargin[1]}px ${effectiveMargin[0]}px`,
         }"
       >
         <div
@@ -899,8 +1161,9 @@ defineExpose({
 
       <div
         v-if="layoutData.length > 0"
-        :key="deviceKey"
+        :key="isMobilePureCardGroup ? `mobile-${mobileCardColumns}-${horizontal ? 'h' : 'v'}` : deviceKey"
         class="vgl-layout text-white select-none"
+        :data-mobile-columns="isMobilePureCardGroup ? mobileCardColumns : undefined"
         :style="{
           gridTemplateColumns: 'repeat(' + effectiveSubCols + ', minmax(0, 1fr))',
           ...gridStyle,
@@ -909,16 +1172,20 @@ defineExpose({
         <div
           v-for="item in layoutData"
           :key="item.i"
-          :style="{
-            gridColumnStart: 1 + scaleGridValue(item.x),
-            gridRowStart: 1 + scaleGridValue(item.y),
-            gridColumnEnd: 'span ' + scaleGridValue(item.w),
-            gridRowEnd: 'span ' + scaleGridValue(item.h),
-            marginRight: trailingGapX + 'px',
-            marginBottom: trailingGapY + 'px',
-            overflow: horizontal && item.kind === 'card' && (targetCardLength < 72 || effectiveCardSize < 40) ? 'clip' : undefined,
-            visibility: horizontal && item.kind === 'card' && (!targetCardLength || !effectiveCardSize) ? 'hidden' : undefined,
-          }"
+          :style="
+            isMobilePureCardGroup
+              ? undefined
+              : {
+                  gridColumnStart: 1 + scaleGridValue(item.x),
+                  gridRowStart: 1 + scaleGridValue(item.y),
+                  gridColumnEnd: 'span ' + scaleGridValue(item.w),
+                  gridRowEnd: 'span ' + scaleGridValue(item.h),
+                  marginRight: trailingGapX + 'px',
+                  marginBottom: trailingGapY + 'px',
+                  overflow: horizontal && item.kind === 'card' && (targetCardLength < 72 || effectiveCardSize < 40) ? 'clip' : undefined,
+                  visibility: horizontal && item.kind === 'card' && (!targetCardLength || !effectiveCardSize) ? 'hidden' : undefined,
+                }
+          "
           :data-grid-key="item.i"
           @dragstart="isEditMode && !($event.target as HTMLElement).closest('[draggable=true]') && $event.preventDefault()"
           @pointerdown="(e: PointerEvent) => onGridItemPointerDown(e, item)"
@@ -930,6 +1197,9 @@ defineExpose({
             item.kind === 'widget' && item.widget?.hideOnMobile ? 'hidden md:block' : '',
             activeResizeKey === item.i ? '!z-[1000]' : '',
             draggedItemKey === item.i ? 'opacity-60' : '',
+            item.kind === 'widget' && highlightedWidgetId === item.entityId
+              ? 'widget-locate-highlight rounded-2xl'
+              : '',
             item.kind === 'widget' &&
             item.widget &&
             store.appConfig.empireMode &&
@@ -943,7 +1213,10 @@ defineExpose({
             v-if="item.kind === 'card' && item.card"
             :item="item.card"
             :is-free-canvas="isFreeCanvas"
-            :compact="item.h * gridScale * rowPitch - effectiveMargin[1] < 80"
+            :compact="!isMobilePureCardGroup && item.h * gridScale * rowPitch - effectiveMargin[1] < 80"
+            :mobile-card-mode="isMobilePureCardGroup ? (horizontal ? 'horizontal' : 'vertical') : undefined"
+            :mobile-scale="isMobilePureCardGroup && horizontal ? mobileHorizScale : undefined"
+            :icon-size-override="isMobilePureCardGroup ? mobileEffectiveIconSize : undefined"
             :group="preview.iconSize != null && group ? { ...group, iconSize: preview.iconSize } : group"
             :is-edit-mode="isEditMode"
             :container-status="getContainerStatus(item.card)"
@@ -1036,9 +1309,48 @@ defineExpose({
             ✕
           </button>
 
+          <!-- Multi-open widget instance alias badge (Edit Mode only) -->
+          <template v-if="isEditMode && item.kind === 'widget' && item.widget && isMultiWidgetType(item.widget.type)">
+            <div
+              v-if="editingAliasWidgetId === item.widget.id"
+              data-widget-alias-editor
+              @pointerdown.stop
+              @mousedown.stop
+              @touchstart.stop
+              @click.stop
+              class="absolute bottom-1.5 left-1.5 z-[85] flex items-center"
+            >
+              <input
+                ref="aliasInputRef"
+                v-model="editingAliasDraft"
+                type="text"
+                maxlength="32"
+                placeholder="输入实例标记"
+                @keydown.enter.prevent="commitAliasEdit(item.widget)"
+                @keydown.escape.prevent="cancelAliasEdit"
+                @blur="commitAliasEdit(item.widget)"
+                class="w-28 px-2 py-0.5 rounded-md bg-slate-900/90 text-white text-[11px] font-medium border border-blue-400 outline-none shadow-lg"
+              />
+            </div>
+            <button
+              v-else
+              type="button"
+              data-widget-alias-badge
+              @pointerdown.stop
+              @mousedown.stop
+              @touchstart.stop
+              @click.stop="!isHandheld && startAliasEdit(item.widget)"
+              class="absolute bottom-1.5 left-1.5 z-[80] max-w-[calc(100%-3.5rem)] truncate px-2 py-0.5 rounded-md bg-indigo-600/90 hover:bg-indigo-500 text-white text-[11px] font-semibold border border-white/25 shadow-md backdrop-blur-sm transition-colors select-none"
+              :class="isHandheld ? 'pointer-events-none' : 'cursor-pointer'"
+              :title="isHandheld ? getMultiWidgetBadge(item.widget) : `${getMultiWidgetBadge(item.widget)}（点击修改实例标记）`"
+            >
+              {{ getMultiWidgetBadge(item.widget) }}
+            </button>
+          </template>
+
           <!-- Resize / Handheld Drag Handle (rendered after content with z-[80]) -->
           <button
-            v-if="isEditMode"
+            v-if="isEditMode && !(isMobilePureCardGroup && item.kind === 'card')"
             type="button"
             @pointerdown.stop="(e) => { onHandlePointerDown(e); if (isHandheld && !activeResizeKey) emit('item-drag-pointerdown', e, item); }"
             @mousedown.stop
@@ -1105,6 +1417,28 @@ defineExpose({
   max-width: max-content;
 }
 .group-tools.with-length { flex-basis: 650px; }
+.group-tools.mobile-group-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 100%;
+  max-width: 100%;
+  gap: 8px;
+  padding: 10px 12px;
+}
+.group-tools.mobile-group-tools input[type=range] {
+  flex: 1;
+  min-width: 0;
+}
+[data-handheld] .group-tools.mobile-group-tools button {
+  min-width: 0;
+  min-height: 32px;
+  height: 32px;
+  padding-inline: 8px;
+  font-size: 12px;
+}
+[data-handheld] .group-tools.mobile-group-tools > div {
+  gap: 8px;
+}
 .gap-select { color-scheme: dark; border-radius: 4px; }
 .gap-select:hover { background: rgb(255 255 255 / .1); }
 .gap-select option { color: white; background: #1e293b; }
@@ -1160,5 +1494,17 @@ defineExpose({
   border-radius: 16px;
   box-shadow: none;
   opacity: 1;
+}
+.widget-locate-highlight {
+  animation: flatnas-widget-locate-pulse 0.8s ease-in-out 3;
+  z-index: 45;
+}
+@keyframes flatnas-widget-locate-pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(99, 102, 241, 0), 0 0 0 2px rgba(99, 102, 241, 0.9);
+  }
+  50% {
+    box-shadow: 0 0 0 8px rgba(99, 102, 241, 0.35), 0 0 24px 4px rgba(59, 130, 246, 0.65);
+  }
 }
 </style>

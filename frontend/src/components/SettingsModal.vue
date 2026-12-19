@@ -13,7 +13,7 @@ import SystemStatusWidget from "./SystemStatusWidget.vue";
 import PortScanSettings from "./PortScanSettings.vue";
 import ScriptManager from "./ScriptManager.vue";
 import OverlayMotion from "@/components/base/OverlayMotion.vue";
-import { toApiUrl } from "@/utils/runtimeUrls";
+import { toApiUrl, toAppUrl } from "@/utils/runtimeUrls";
 import { normalizeIncomingWidgets } from "@/utils/widgetUtils";
 import { stripForceNetworkMode } from "@/utils/storeHelpers";
 
@@ -928,6 +928,7 @@ const getWebhookUrl = () => {
   return toApiUrl("/api/webhook/lucky/stun");
 };
 
+const browserHelperDownloadUrl = computed(() => toAppUrl("/flatnas-helper.zip"));
 const browserHelperHandshakeLink = computed(() => {
   if (typeof window === "undefined") return "";
   const token = localStorage.getItem("flat-nas-token") || "";
@@ -1634,7 +1635,21 @@ const onSectionChange = (section: string) => {
           </div>
           <label class="pref-row">
             {{ $t('settings.sections.hideHeaderOnMobile') }}
-            <input type="checkbox" v-model="store.appConfig.hideHeaderOnMobile" />
+            <input type="checkbox" v-model="store.appConfig.hideHeaderOnMobile" @change="store.markDirty()" />
+          </label>
+          <label class="pref-row">
+            {{ $t('settings.sections.stickyHeader') }}
+            <input
+              type="checkbox"
+              data-testid="toggle-sticky-header"
+              :checked="store.appConfig.stickyHeader !== false"
+              @change="
+                (e) => {
+                  store.appConfig.stickyHeader = (e.target as HTMLInputElement).checked;
+                  store.markDirty();
+                }
+              "
+            />
           </label>
           <label class="pref-row">
             {{ $t('settings.sections.titleSizeLabel') }}
@@ -1951,9 +1966,8 @@ const onSectionChange = (section: string) => {
                 打开握手页
               </button>
               <a
-                href="https://qdnas.icu/c/8/g/14"
-                target="_blank"
-                rel="noopener noreferrer"
+                :href="browserHelperDownloadUrl"
+                download="flatnas-helper.zip"
                 class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg transition-colors inline-block"
               >
                 下载浏览器助手

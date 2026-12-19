@@ -412,4 +412,325 @@ describe("CanvasSection & Cross-Section Store Operations", () => {
     expect(getItemPos(11)).toEqual({ x: 10, y: 0 });
     expect(getItemPos(12)).toEqual({ x: 0, y: 2 });
   });
+
+  it("compacts guest view purely in memory and restores saved coordinates on login", async () => {
+    localStorage.removeItem("flat-nas-token");
+    const store = useMainStore();
+    store.groups.push({
+      id: "g1",
+      title: "常用",
+      isPublic: true,
+      items: [
+        { id: "c1", title: "One", url: "https://one.local", icon: "", isPublic: true, x: 1, y: 0, w: 0.5, h: 1 },
+        { id: "c2", title: "Two", url: "https://two.local", icon: "", isPublic: true, x: 3, y: 2, w: 0.5, h: 1 },
+      ],
+    });
+
+    const wrapper = mount(CanvasSection, {
+      props: {
+        sectionId: "g1",
+        title: "常用",
+        group: store.groups[0],
+        widgets: [],
+        cards: store.groups[0]!.items,
+        colNum: 4,
+        rowHeight: 140,
+        gridMargin: [24, 24],
+        gridScale: 2,
+        deviceKey: "desktop",
+        isEditMode: false,
+        isHandheld: false,
+        effectiveIsLan: false,
+        activeResizeKey: null,
+        getContainerStatus: () => undefined,
+        isItemUpdating: () => false,
+        processIcon: (s) => s,
+        formatBytes: (b) => `${b}B`,
+        ipInfo: { wanIp: "", lanIp: "", location: "", clientIp: "", clientIpSource: "", baiduLatency: "--" },
+        formattedLocation: "",
+        hasWanIp: false,
+        hasLanIp: false,
+        displayIp: "",
+        copiedToast: "",
+        copyToClipboard: vi.fn(),
+        fetchIp: vi.fn(),
+      },
+      global: { stubs: { CanvasWidgetRenderer: true, IconShape: true } },
+    });
+
+    const c1El = () => wrapper.get<HTMLElement>('[data-grid-key="card:c1"]').element.style;
+    const c2El = () => wrapper.get<HTMLElement>('[data-grid-key="card:c2"]').element.style;
+    // Guest mode compacts strictly in view layer: (0,0) and (0.5,0) => column starts 1 and 2
+    expect(c1El().gridColumnStart).toBe("1");
+    expect(c1El().gridRowStart).toBe("1");
+    expect(c2El().gridColumnStart).toBe("2");
+    expect(c2El().gridRowStart).toBe("1");
+    // Underlying coordinates must be untouched
+    expect(store.groups[0]!.items[0]).toMatchObject({ x: 1, y: 0 });
+    expect(store.groups[0]!.items[1]).toMatchObject({ x: 3, y: 2 });
+
+    // Simulate login: exact saved positions restore immediately
+    store.setToken("logged-token");
+    await wrapper.vm.$nextTick();
+    expect(c1El().gridColumnStart).toBe("3"); // x=1 => 1 + 1*2 = 3
+    expect(c1El().gridRowStart).toBe("1");
+    expect(c2El().gridColumnStart).toBe("7"); // x=3 => 1 + 3*2 = 7
+    expect(c2El().gridRowStart).toBe("5"); // y=2 => 1 + 2*2 = 5
+    localStorage.removeItem("flat-nas-token");
+  });
+
+  it("renders mobile horizontal cards in two columns by default", () => {
+    const store = useMainStore();
+    store.groups.push({
+      id: "g-horiz",
+      title: "卡片组",
+      cardLayout: "horizontal",
+      isPublic: true,
+      items: [
+        { id: "h1", title: "Alpha", url: "https://a.local", icon: "", isPublic: true },
+        { id: "h2", title: "Beta", url: "https://b.local", icon: "", isPublic: true },
+      ],
+    });
+    const wrapper = mount(CanvasSection, {
+      props: {
+        sectionId: "g-horiz",
+        title: "卡片组",
+        group: store.groups[0],
+        widgets: [],
+        cards: store.groups[0]!.items,
+        colNum: 1,
+        rowHeight: 120,
+        gridMargin: [12, 12],
+        gridScale: 2,
+        deviceKey: "mobile",
+        isEditMode: false,
+        isHandheld: true,
+        effectiveIsLan: false,
+        activeResizeKey: null,
+        getContainerStatus: () => undefined,
+        isItemUpdating: () => false,
+        processIcon: (s) => s,
+        formatBytes: (b) => `${b}B`,
+        ipInfo: { wanIp: "", lanIp: "", location: "", clientIp: "", clientIpSource: "", baiduLatency: "--" },
+        formattedLocation: "",
+        hasWanIp: false,
+        hasLanIp: false,
+        displayIp: "",
+        copiedToast: "",
+        copyToClipboard: vi.fn(),
+        fetchIp: vi.fn(),
+      },
+      global: { stubs: { CanvasWidgetRenderer: true, IconShape: true } },
+    });
+
+    const layoutStyle = wrapper.get<HTMLElement>(".vgl-layout").element.style;
+    expect(layoutStyle.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
+    expect(wrapper.get<HTMLElement>(".vgl-layout").attributes("data-mobile-columns")).toBe("2");
+    expect(wrapper.findAll("[data-grid-key]")).toHaveLength(2);
+    expect(wrapper.get<HTMLElement>(".card-item").attributes("data-mobile-card")).toBe("horizontal");
+  });
+
+  it("projects legacy mobile horizontal cards with saved w=1 into two columns without mutating store", () => {
+    const store = useMainStore();
+    store.groups.push({
+      id: "g-horiz-legacy",
+      title: "历史卡片组",
+      cardLayout: "horizontal",
+      isPublic: true,
+      items: [
+        { id: "hl1", title: "Legacy1", url: "https://a.local", icon: "", isPublic: true, layouts: { mobile: { x: 0, y: 0, w: 1, h: 1 } } },
+        { id: "hl2", title: "Legacy2", url: "https://b.local", icon: "", isPublic: true, layouts: { mobile: { x: 0, y: 1, w: 1, h: 1 } } },
+      ],
+    });
+    const wrapper = mount(CanvasSection, {
+      props: {
+        sectionId: "g-horiz-legacy",
+        title: "历史卡片组",
+        group: store.groups[0],
+        widgets: [],
+        cards: store.groups[0]!.items,
+        colNum: 1,
+        rowHeight: 120,
+        gridMargin: [12, 12],
+        gridScale: 2,
+        deviceKey: "mobile",
+        isEditMode: false,
+        isHandheld: true,
+        effectiveIsLan: false,
+        activeResizeKey: null,
+        getContainerStatus: () => undefined,
+        isItemUpdating: () => false,
+        processIcon: (s) => s,
+        formatBytes: (b) => `${b}B`,
+        ipInfo: { wanIp: "", lanIp: "", location: "", clientIp: "", clientIpSource: "", baiduLatency: "--" },
+        formattedLocation: "",
+        hasWanIp: false,
+        hasLanIp: false,
+        displayIp: "",
+        copiedToast: "",
+        copyToClipboard: vi.fn(),
+        fetchIp: vi.fn(),
+      },
+      global: { stubs: { CanvasWidgetRenderer: true, IconShape: true } },
+    });
+
+    const layoutStyle = wrapper.get<HTMLElement>(".vgl-layout").element.style;
+    expect(layoutStyle.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
+    expect(wrapper.get<HTMLElement>(".vgl-layout").attributes("data-mobile-columns")).toBe("2");
+    // Persisted mobile layouts remain untouched
+    expect(store.groups[0]!.items[0]!.layouts?.mobile).toEqual({ x: 0, y: 0, w: 1, h: 1 });
+    expect(store.groups[0]!.items[1]!.layouts?.mobile).toEqual({ x: 0, y: 1, w: 1, h: 1 });
+  });
+
+  it("supports mobile vertical/horizontal column selection, holistic horizontal scaling, live icon resizing, and desktop isolation", async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+    try {
+      const store = useMainStore();
+      store.setToken("test-token");
+      store.groups.push({
+        id: "g-mobile-flex",
+        title: "移动分组",
+        cardLayout: "vertical",
+        isPublic: true,
+        items: [
+          { id: "m1", title: "One", url: "https://1.local", icon: "", isPublic: true },
+          { id: "m2", title: "Two", url: "https://2.local", icon: "", isPublic: true },
+          { id: "m3", title: "Three", url: "https://3.local", icon: "", isPublic: true },
+          { id: "m4", title: "Four", url: "https://4.local", icon: "", isPublic: true },
+        ],
+      });
+
+      const baseProps = {
+        sectionId: "g-mobile-flex",
+        title: "移动分组",
+        group: store.groups[0],
+        widgets: [],
+        cards: store.groups[0]!.items,
+        colNum: 1,
+        rowHeight: 120,
+        gridMargin: [12, 12] as [number, number],
+        gridScale: 2,
+        deviceKey: "mobile" as const,
+        isEditMode: true,
+        isHandheld: true,
+        effectiveIsLan: false,
+        activeResizeKey: null,
+        getContainerStatus: () => undefined,
+        isItemUpdating: () => false,
+        processIcon: (s: string) => s,
+        formatBytes: (b: number) => `${b}B`,
+        ipInfo: { wanIp: "", lanIp: "", location: "", clientIp: "", clientIpSource: "", baiduLatency: "--" },
+        formattedLocation: "",
+        hasWanIp: false,
+        hasLanIp: false,
+        displayIp: "",
+        copiedToast: "",
+        copyToClipboard: vi.fn(),
+        fetchIp: vi.fn(),
+      };
+      const stubs = { CanvasWidgetRenderer: true, IconShape: true };
+
+      const wrapper = mount(CanvasSection, { props: baseProps, global: { stubs } });
+      // Auto vertical columns on 390px phone => 4 cols
+      expect(wrapper.get<HTMLElement>(".vgl-layout").element.style.gridTemplateColumns).toBe("repeat(4, minmax(0, 1fr))");
+
+      // Expand mobile layout tools
+      await wrapper.get('button[aria-expanded="false"]').trigger("click");
+      // Desktop-only cardLength slider must not appear
+      expect(wrapper.find('[data-testid="group-slider-cardLength"]').exists()).toBe(false);
+      // Vertical mode size slider label is 卡片高度
+      expect(wrapper.get('[data-testid="group-slider-mobileCardSize"]').attributes("aria-label")).toBe("卡片高度");
+
+      // Switch to 3 columns then 5 columns
+      await wrapper.get('[data-testid="mobile-cols-3"]').trigger("click");
+      expect(wrapper.get<HTMLElement>(".vgl-layout").element.style.gridTemplateColumns).toBe("repeat(3, minmax(0, 1fr))");
+      await wrapper.get('[data-testid="mobile-cols-5"]').trigger("click");
+      expect(wrapper.get<HTMLElement>(".vgl-layout").element.style.gridTemplateColumns).toBe("repeat(5, minmax(0, 1fr))");
+
+      // Drag mobile icon size slider in vertical mode => updates --icon-size directly
+      await wrapper.get('[data-testid="group-slider-mobileIconSize"]').setValue("64");
+      expect(wrapper.get<HTMLElement>(".card-item").element.style.getPropertyValue("--icon-size")).toBe("64px");
+
+      // Switch to horizontal mode => clamps 5 cols to 3, auto button resets to 2 cols
+      await wrapper.get('[data-testid="mobile-layout-horizontal"]').trigger("click");
+      expect(wrapper.get<HTMLElement>(".vgl-layout").element.style.gridTemplateColumns).toBe("repeat(3, minmax(0, 1fr))");
+      await wrapper.get('[data-testid="mobile-cols-0"]').trigger("click");
+      expect(wrapper.get<HTMLElement>(".vgl-layout").element.style.gridTemplateColumns).toBe("repeat(2, minmax(0, 1fr))");
+      // Horizontal mode size slider label is 卡片大小 and scales holistically beyond 80px
+      expect(wrapper.get('[data-testid="group-slider-mobileCardSize"]').attributes("aria-label")).toBe("卡片大小");
+      await wrapper.get('[data-testid="group-slider-mobileCardSize"]').setValue("108");
+      expect(wrapper.get<HTMLElement>(".vgl-layout").element.style.gridAutoRows).toBe("108px");
+      const cardStyle = wrapper.get<HTMLElement>(".card-item").element.style;
+      expect(cardStyle.getPropertyValue("--m-pad-x")).toBe("15px");
+      expect(cardStyle.getPropertyValue("--m-title-size")).toBe("19px");
+
+      // Horizontal icon size slider responds smoothly beyond old 36px freeze
+      await wrapper.get('[data-testid="group-slider-mobileIconSize"]').setValue("72");
+      expect(wrapper.get<HTMLElement>(".card-item").element.style.getPropertyValue("--icon-size")).toBe("72px");
+
+      // Strict desktop isolation: desktop grid must ignore mobileColumns/mobileCardSize/mobileIconSize
+      const desktopWrapper = mount(CanvasSection, {
+        props: { ...baseProps, deviceKey: "desktop", colNum: 4, isHandheld: false, rowHeight: 140 },
+        global: { stubs },
+      });
+      expect(desktopWrapper.get<HTMLElement>(".vgl-layout").attributes("data-mobile-columns")).toBeUndefined();
+      expect(desktopWrapper.get<HTMLElement>(".card-item").attributes("data-mobile-card")).toBeUndefined();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { value: originalWidth, configurable: true });
+      localStorage.removeItem("flat-nas-token");
+    }
+  });
+
+  it("shows multi-open widget alias badges only in edit mode and supports inline editing", async () => {
+    const store = useMainStore();
+    store.setToken("test-token");
+    store.widgets = [
+      { id: "w-1", type: "iframe", enable: true, isPublic: true, x: 0, y: 0, w: 2, h: 2 },
+      { id: "w-2", type: "iframe", alias: "监控", enable: true, isPublic: true, x: 2, y: 0, w: 2, h: 2 },
+    ];
+    const baseProps = {
+      sectionId: FREE_CANVAS_GROUP_ID,
+      title: "自由画布",
+      isFreeCanvas: true,
+      widgets: store.widgets,
+      cards: [],
+      colNum: 4,
+      rowHeight: 140,
+      gridMargin: [24, 24] as [number, number],
+      gridScale: 2,
+      deviceKey: "desktop" as const,
+      isEditMode: false,
+      isHandheld: false,
+      effectiveIsLan: false,
+      activeResizeKey: null,
+      getContainerStatus: () => undefined,
+      isItemUpdating: () => false,
+      processIcon: (s: string) => s,
+      formatBytes: (b: number) => `${b}B`,
+      ipInfo: { wanIp: "", lanIp: "", location: "", clientIp: "", clientIpSource: "", baiduLatency: "--" },
+      formattedLocation: "",
+      hasWanIp: false,
+      hasLanIp: false,
+      displayIp: "",
+      copiedToast: "",
+      copyToClipboard: vi.fn(),
+      fetchIp: vi.fn(),
+    };
+    const stubs = { CanvasWidgetRenderer: true, IconShape: true };
+
+    const viewWrapper = mount(CanvasSection, { props: baseProps, global: { stubs } });
+    expect(viewWrapper.findAll("[data-widget-alias-badge]")).toHaveLength(0);
+
+    const editWrapper = mount(CanvasSection, { props: { ...baseProps, isEditMode: true }, global: { stubs } });
+    const badges = editWrapper.findAll("[data-widget-alias-badge]");
+    expect(badges.map((b) => b.text())).toEqual(["#1", "监控"]);
+
+    await badges[0]!.trigger("click");
+    const input = editWrapper.get("[data-widget-alias-editor] input");
+    await input.setValue("路由器");
+    await input.trigger("keydown.enter");
+    expect(store.widgets[0]?.alias).toBe("路由器");
+    localStorage.removeItem("flat-nas-token");
+  });
 });

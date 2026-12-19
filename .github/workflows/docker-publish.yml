@@ -16,7 +16,7 @@ env:
   # github.repository as <account>/<repo>
   IMAGE_NAME: qdnas/flatnas
   # 正式版 Git 标签须与此版本匹配才更新 latest。
-  VERSION: 2.0.2
+  VERSION: 2.0.3
 
 jobs:
   build:

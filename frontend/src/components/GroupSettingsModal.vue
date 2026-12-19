@@ -26,6 +26,32 @@ const group = computed(() => {
   return store.groups.find((g) => g.id === props.groupId);
 });
 const layout = computed(() => group.value?.cardLayout || store.appConfig.cardLayout || "vertical");
+const mobileColumnOptions = computed(() =>
+  layout.value === "horizontal"
+    ? [
+        { label: "自动", value: 0 },
+        { label: "1 栏", value: 1 },
+        { label: "2 栏", value: 2 },
+        { label: "3 栏", value: 3 },
+      ]
+    : [
+        { label: "自动", value: 0 },
+        { label: "2 栏", value: 2 },
+        { label: "3 栏", value: 3 },
+        { label: "4 栏", value: 4 },
+        { label: "5 栏", value: 5 },
+      ],
+);
+const currentMobileColumns = computed(() => {
+  const raw = group.value?.mobileColumns;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  const min = layout.value === "horizontal" ? 1 : 2;
+  const max = layout.value === "horizontal" ? 3 : 5;
+  return Math.min(max, Math.max(min, Math.round(raw)));
+});
+const setMobileColumns = (cols: number) => {
+  updateGroup({ mobileColumns: cols > 0 ? cols : undefined });
+};
 const cardLength = computed(() => horizontalCardLength(
   group.value?.cardLength, group.value?.cardSize ?? store.appConfig.cardSize ?? 120,
 ));
@@ -72,6 +98,10 @@ const handleReset = () => {
       backgroundBlur: undefined,
       backgroundMask: undefined,
       autoHideTitle: undefined,
+      mobileColumns: undefined,
+      mobileGridGap: undefined,
+      mobileCardSize: undefined,
+      mobileIconSize: undefined,
     });
   }
 };
@@ -231,6 +261,32 @@ const bgAlpha = computed({
                   "
                 >
                   <span aria-hidden="true" class="text-base">💳</span> 水平卡片
+                </button>
+              </div>
+            </div>
+            <!-- Mobile Columns Override -->
+            <div>
+              <label class="text-xs font-bold text-gray-500 mb-2 block">
+                移动端分栏
+                <span class="font-normal text-gray-400 ml-1">
+                  {{ layout === 'horizontal' ? '（仅影响手机端，自动默认 2 栏）' : '（仅影响手机端，主流手机自动 4 栏）' }}
+                </span>
+              </label>
+              <div class="flex gap-1.5 bg-gray-100 p-1 rounded-lg">
+                <button
+                  v-for="opt in mobileColumnOptions"
+                  :key="opt.value"
+                  type="button"
+                  @click="setMobileColumns(opt.value)"
+                  :aria-pressed="currentMobileColumns === opt.value"
+                  class="flex-1 min-h-9 text-xs rounded-md transition-all"
+                  :class="
+                    currentMobileColumns === opt.value
+                      ? 'bg-white shadow-sm text-blue-600 font-bold'
+                      : 'text-gray-500 hover:text-gray-700'
+                  "
+                >
+                  {{ opt.label }}
                 </button>
               </div>
             </div>

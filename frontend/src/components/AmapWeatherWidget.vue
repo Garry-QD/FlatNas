@@ -119,6 +119,7 @@ const errorMsg = ref("");
 
 const isConfiguring = ref(false);
 const configForm = ref({
+  alias: "",
   city: "",
   apiKey: "",
 });
@@ -191,6 +192,7 @@ const weatherBgClass = computed(() => {
 });
 
 const init = async () => {
+  configForm.value.alias = props.widget.alias || "";
   configForm.value.city = props.widget.data?.city || "";
   configForm.value.apiKey = props.widget.data?.apiKey || "";
   const effectiveKey = configForm.value.apiKey || store.appConfig.amapKey;
@@ -295,6 +297,11 @@ const saveConfig = async () => {
     alert("请先登录再配置天气组件");
     return;
   }
+  const nextAlias = configForm.value.alias.trim() || undefined;
+  const targetWidget = store.widgets.find((item) => item.id === props.widget.id);
+  if (targetWidget) {
+    targetWidget.alias = nextAlias;
+  }
   // eslint-disable-next-line vue/no-mutating-props
   if (!props.widget.data) props.widget.data = {};
   // eslint-disable-next-line vue/no-mutating-props
@@ -304,6 +311,7 @@ const saveConfig = async () => {
   store.markDirty();
   isConfiguring.value = false;
   await store.saveSingleWidget(props.widget.id, {
+    alias: nextAlias ?? "",
     data: props.widget.data,
     enable: props.widget.enable,
   });
@@ -410,6 +418,16 @@ watch(
       class="absolute inset-0 z-20 bg-white/90 p-4 flex flex-col gap-2 overflow-y-auto"
     >
       <h3 class="font-bold text-gray-700">配置高德天气</h3>
+      <div>
+        <label class="text-xs text-gray-500">实例标记（可选）</label>
+        <input
+          v-model="configForm.alias"
+          type="text"
+          maxlength="32"
+          placeholder="例如：公司 / 家里"
+          class="w-full border rounded px-2 py-1 text-sm bg-white text-gray-900"
+        />
+      </div>
       <div>
         <label class="text-xs text-gray-500">选择城市</label>
         <div class="flex flex-col gap-2">

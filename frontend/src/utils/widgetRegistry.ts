@@ -166,6 +166,69 @@ export function isUnknownWidgetType(type: string): boolean {
   return !KNOWN_TYPE_SET.has(type);
 }
 
+/**
+ * Returns 1-based instance order (#1, #2, ...) among widgets sharing the same type.
+ */
+export function getMultiOpenInstanceIndex(
+  widget: Pick<WidgetConfig, "id" | "type">,
+  allWidgets: WidgetConfig[],
+): number {
+  const peers = allWidgets.filter((item) => item.type === widget.type);
+  const idx = peers.findIndex((item) => item.id === widget.id);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
+/**
+ * Short human-friendly badge label for a multi-open widget instance.
+ * Uses user-defined alias if present, otherwise falls back to "#1", "#2", ...
+ */
+export function getWidgetShortBadge(
+  widget: WidgetConfig,
+  allWidgets: WidgetConfig[],
+): string {
+  const alias = typeof widget.alias === "string" ? widget.alias.trim() : "";
+  if (alias) return alias;
+  return `#${getMultiOpenInstanceIndex(widget, allWidgets)}`;
+}
+
+/**
+ * Extracts a concise summary from widget data to help identify unnamed instances.
+ */
+export function getWidgetFallbackSummary(widget: WidgetConfig): string {
+  const data = (widget.data || {}) as Record<string, unknown>;
+  if (widget.type === "iframe") {
+    const rawUrl = String(data.lanUrl || data.url || data.wanUrl || "").trim();
+    if (rawUrl) {
+      try {
+        return new URL(rawUrl).hostname;
+      } catch {
+        return rawUrl.slice(0, 24);
+      }
+    }
+  }
+  if (widget.type === "amap-weather") {
+    const city = String(data.city || "").trim();
+    if (city) return city;
+  }
+  const title = typeof data.title === "string" ? data.title.trim() : "";
+  if (title) return title.slice(0, 20);
+  return "";
+}
+
+/**
+ * Full distinguishing label used in management lists.
+ */
+export function getWidgetInstanceLabel(
+  widget: WidgetConfig,
+  allWidgets: WidgetConfig[],
+): string {
+  const idx = getMultiOpenInstanceIndex(widget, allWidgets);
+  const alias = typeof widget.alias === "string" ? widget.alias.trim() : "";
+  if (alias) return `${alias} (#${idx})`;
+  const summary = getWidgetFallbackSummary(widget);
+  return summary ? `#${idx} · ${summary}` : `#${idx}`;
+}
+
 export function createWidgetDefaultData(
   type: string,
   overrides?: Record<string, unknown>,

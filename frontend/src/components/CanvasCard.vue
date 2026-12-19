@@ -23,6 +23,9 @@ const props = defineProps<{
   isFreeCanvas?: boolean;
   group?: NavGroup;
   isEditMode: boolean;
+  mobileScale?: number;
+  mobileCardMode?: "vertical" | "horizontal";
+  iconSizeOverride?: number;
   containerStatus?: ContainerStatusInfo;
   isUpdating?: boolean;
   processIcon: (icon: string) => string;
@@ -60,10 +63,25 @@ const iconShape = computed(() => props.isFreeCanvas
 
 const effectiveIconSize = computed(() => {
   if (props.isFreeCanvas) return 100; // SVG viewBox units. Actual size follows the grid cell.
+  if (typeof props.iconSizeOverride === "number") {
+    return props.iconSizeOverride;
+  }
   const base = props.group?.iconSize ?? store.appConfig.iconSize ?? 48;
   if (isHorizontal.value) return base;
   const modeScale = showCardBackground.value === false ? 0.85 : 1;
   return Math.round(base * modeScale);
+});
+const mobileHorizScaleStyle = computed(() => {
+  if (props.mobileCardMode !== "horizontal" || props.mobileScale == null) return {};
+  const s = props.mobileScale;
+  const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+  return {
+    "--m-pad-x": `${Math.round(clamp(10 * s, 6, 20))}px`,
+    "--m-pad-y": `${Math.round(clamp(7 * s, 4, 16))}px`,
+    "--m-gap": `${Math.round(clamp(8 * s, 4, 16))}px`,
+    "--m-title-size": `${Math.round(clamp(13 * s, 11, 19))}px`,
+    "--m-sub-size": `${Math.round(clamp(10 * s, 9, 14))}px`,
+  };
 });
 const showIcon = computed(() => iconShape.value !== "hidden" && effectiveIconSize.value > 0);
 
@@ -132,6 +150,7 @@ const cardBackgroundStyle = computed(() => {
     :data-title-position="titleAnchor"
     :data-layout="compact && !isFreeCanvas ? 'compact' : cardLayout"
     :data-horizontal="isHorizontal || undefined"
+    :data-mobile-card="mobileCardMode || undefined"
     :data-editing="isEditMode || undefined"
     :class="[
       isUpdating ? 'opacity-50 pointer-events-none !cursor-not-allowed animate-pulse ring-2 ring-yellow-400' : '',
@@ -147,6 +166,7 @@ const cardBackgroundStyle = computed(() => {
       '--icon-gap': showIcon ? '10px' : '0px',
       backgroundColor: cardBackgroundStyle,
       borderColor: showCardBackground === false ? 'transparent' : 'var(--card-border-color)',
+      ...mobileHorizScaleStyle,
     }"
   >
     <!-- Background Layer -->
@@ -470,5 +490,46 @@ const cardBackgroundStyle = computed(() => {
 [data-editing][data-title-position="bottom-right"] > .card-caption { padding-right: 36px; }
 @container (max-height: 66px) {
   .card-caption { font-size: 13px; }
+}
+/* Mobile pure-card layout: dynamic clamping only (never hardcode a small pixel ceiling on icons). */
+.card-item[data-mobile-card="vertical"] {
+  padding: 6px 4px;
+  gap: 2px;
+}
+.card-item[data-mobile-card="vertical"] > .card-icon {
+  margin-bottom: 4px;
+  --fitted-icon: min(var(--icon-size), max(0px, 100cqh - 28px), max(0px, 100cqw - 8px));
+}
+.card-item[data-mobile-card="vertical"] > .card-caption {
+  font-size: 12px;
+  line-height: 1.25;
+  padding-inline: 2px;
+  flex-shrink: 0;
+}
+.card-item[data-mobile-card="horizontal"]:not([data-title-position]) {
+  padding: var(--m-pad-y, 7px) var(--m-pad-x, 10px);
+  gap: var(--m-gap, 8px);
+}
+.card-item[data-mobile-card="horizontal"] > .card-icon {
+  --fitted-icon: min(var(--icon-size), max(0px, 100cqh - 10px), 48cqw);
+}
+.card-item[data-mobile-card="horizontal"] .card-caption [data-card-title] {
+  font-size: var(--m-title-size, 13px);
+}
+.card-item[data-mobile-card="horizontal"] .card-caption > div:not(:first-child) {
+  font-size: var(--m-sub-size, 10px);
+}
+/* Keep fallback safe clamping for narrow cards outside mobile pure-card mode (without freezing icons at 36px). */
+@container (max-width: 200px) {
+  .card-item[data-horizontal]:not([data-title-position]):not([data-mobile-card]) > .card-icon {
+    --fitted-icon: min(var(--icon-size), max(0px, 100cqh - 10px), 48cqw);
+  }
+}
+.card-item {
+  box-sizing: border-box;
+  max-width: 100%;
+}
+.card-item[data-horizontal] {
+  overflow: hidden;
 }
 </style>

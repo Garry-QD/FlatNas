@@ -107,7 +107,7 @@ func SaveSingleWidget(c *gin.Context) {
 
 		// Clients often include enable even on content-only saves.
 		changed := false
-		for _, key := range []string{"data", "enable", "x", "y", "w", "h"} {
+		for _, key := range []string{"data", "alias", "enable", "x", "y", "w", "h"} {
 			next, supplied := payload[key]
 			if !supplied {
 				continue
@@ -119,6 +119,12 @@ func SaveSingleWidget(c *gin.Context) {
 			}
 			changed = true
 			navChanged = navChanged || key != "data"
+			if key == "alias" {
+				if s, ok := next.(string); ok && strings.TrimSpace(s) == "" {
+					delete(widgetMap, key)
+					continue
+				}
+			}
 			widgetMap[key] = next
 		}
 		newWidgetVersion = normalizeVersion(widgetMap["widgetVersion"])

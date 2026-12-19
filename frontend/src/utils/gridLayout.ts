@@ -45,13 +45,70 @@ export function horizontalCardLength(length: number | undefined, size: number) {
   return Math.max(MIN_CARD_LENGTH, Math.min(MAX_CARD_LENGTH, pixels));
 }
 
+/**
+ * Resolve mobile card grid column count for a pure card group.
+ * - Vertical mode: auto (3 cols <360px, 4 cols 360~430px, 5 cols >430px) or manual 2~5.
+ * - Horizontal mode: auto (2 cols on mainstream phones) or manual 1~3.
+ */
+export function resolveMobileCardColumns(
+  layoutMode: "vertical" | "horizontal" | string | undefined,
+  viewportWidth: number,
+  configuredColumns?: number,
+): number {
+  const isHorizontal = layoutMode === "horizontal";
+  const minCols = isHorizontal ? 1 : 2;
+  const maxCols = isHorizontal ? 3 : 5;
+  if (
+    typeof configuredColumns === "number" &&
+    Number.isFinite(configuredColumns) &&
+    configuredColumns > 0
+  ) {
+    return Math.min(maxCols, Math.max(minCols, Math.round(configuredColumns)));
+  }
+  if (isHorizontal) {
+    return 2;
+  }
+  if (viewportWidth > 0 && viewportWidth < 360) return 3;
+  if (viewportWidth > 430) return 5;
+  return 4;
+}
+
+/**
+ * Compact default gap (px) matching the resolved mobile column count.
+ */
+export function getAutoMobileCardGap(
+  layoutMode: "vertical" | "horizontal" | string | undefined,
+  cols: number,
+): number {
+  if (layoutMode === "horizontal") {
+    return cols >= 3 ? 8 : 10;
+  }
+  if (cols >= 5) return 8;
+  if (cols === 4) return 10;
+  return 12;
+}
+
+/**
+ * Default mobile card height/size (px) when user hasn't set mobileCardSize.
+ */
+export function getAutoMobileCardSize(
+  layoutMode: "vertical" | "horizontal" | string | undefined,
+  cols: number,
+): number {
+  if (layoutMode === "horizontal") {
+    return cols === 1 ? 84 : cols === 3 ? 64 : 72;
+  }
+  return cols >= 5 ? 82 : cols === 4 ? 88 : cols === 3 ? 96 : 108;
+}
+
 export function getDefaultCardGridSize(
   group: NavGroup | undefined,
   appConfig: Partial<AppConfig> | undefined,
   colNum: number,
+  deviceKey?: "desktop" | "tablet" | "mobile",
 ): { w: number; h: number } {
   const layoutMode = group?.cardLayout || appConfig?.cardLayout || "vertical";
-  if (layoutMode === "horizontal") {
+  if (layoutMode === "horizontal" && deviceKey !== "mobile") {
     return { w: Math.min(colNum, 1), h: 1 };
   }
   return { w: Math.min(colNum, 0.5), h: 1 };
@@ -261,6 +318,38 @@ export function generateSectionLayout(
   }
 
   return layout;
+}
+
+/**
+ * Pure view-layer compaction for guest/read-only mode.
+ * Sorts visible items in original reading order (y, then x), clears coordinates
+ * on shallow clones only, and tightly packs them to eliminate holes left by
+ * hidden/private items without mutating source objects or persisting anything.
+ */
+export function compactReadingOrderLayout(
+  items: Array<
+    Omit<CanvasGridItem, "x" | "y" | "w" | "h"> & {
+      x?: number;
+      y?: number;
+      w?: number;
+      h?: number;
+    }
+  >,
+  colNum: number,
+  gridScale = DEFAULT_SCALE,
+): CanvasGridItem[] {
+  const ordered = [...items]
+    .sort((a, b) => {
+      const ay = a.y ?? Number.MAX_SAFE_INTEGER;
+      const by = b.y ?? Number.MAX_SAFE_INTEGER;
+      if (ay !== by) return ay - by;
+      const ax = a.x ?? Number.MAX_SAFE_INTEGER;
+      const bx = b.x ?? Number.MAX_SAFE_INTEGER;
+      return ax - bx;
+    })
+    .map((item) => ({ ...item, x: undefined, y: undefined }));
+
+  return generateSectionLayout(ordered, colNum, gridScale);
 }
 
 /**

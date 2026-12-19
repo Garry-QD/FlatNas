@@ -88,6 +88,11 @@ export interface NavGroup {
   minWidth?: number;
   height?: number;
   iconSize?: number;
+  // Mobile-only overrides (never affect desktop layout)
+  mobileColumns?: number;
+  mobileGridGap?: number;
+  mobileCardSize?: number;
+  mobileIconSize?: number;
 }
 
 export interface CustomScript {
@@ -219,6 +224,7 @@ export interface AppConfig {
   mouseHoverEffect?: "scale" | "lift" | "glow" | "none" | string;
   autoUltrawide?: boolean;
   hideHeaderOnMobile?: boolean;
+  stickyHeader?: boolean;
   locale?: string;
 }
 
@@ -232,6 +238,7 @@ export interface WidgetConfig {
   id: string;
   widgetVersion?: number;
   type: string;
+  alias?: string;
   enable: boolean;
   groupId?: string;
   colSpan?: number;

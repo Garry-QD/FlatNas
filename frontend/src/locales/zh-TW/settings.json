@@ -112,6 +112,7 @@
     "standardLayout": "標準佈局",
     "invertedLayout": "反轉佈局",
     "hideHeaderOnMobile": "手機隱藏頂部",
+    "stickyHeader": "鎖定頂部功能列",
     "titleSizeLabel": "標題大小",
     "titleColorLabel": "標題顏色",
     "webLayout": "WEB端佈局",

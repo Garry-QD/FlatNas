@@ -12,7 +12,7 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: ${{ github.event_name == 'workflow_dispatch' && 'true' || '' }}
   DOCKER_IMAGE: qdnas/flatnas
-  APP_VERSION: 2.0.2
+  APP_VERSION: 2.0.3
 
 permissions:
   contents: write

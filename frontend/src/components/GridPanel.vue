@@ -12,7 +12,7 @@ import {
   type AsyncComponentLoader,
 } from "vue";
 import { VueDraggable } from "vue-draggable-plus";
-import { useStorage, useWindowSize } from "@vueuse/core";
+import { useStorage, useWindowScroll, useWindowSize } from "@vueuse/core";
 import { useMainStore } from "../stores/main";
 import { useWallpaperRotation } from "../composables/useWallpaperRotation";
 import { useAmbientWeather } from "@/composables/useAmbientWeather";
@@ -38,6 +38,7 @@ import CanvasSection from "./CanvasSection.vue";
 import { useCanvasDrag } from "@/composables/useCanvasDrag";
 import { useCanvasHistory } from "@/composables/useCanvasHistory";
 import AddCanvasItemModal from "./AddCanvasItemModal.vue";
+import DashboardSearchBar from "./DashboardSearchBar.vue";
 const CHUNK_RELOAD_KEY = "flatnas:chunk-reload-at";
 const loadAsync = <T extends Component>(loader: AsyncComponentLoader<T>) =>
   defineAsyncComponent({
@@ -79,7 +80,45 @@ const store = useMainStore();
 const { apiUpdateError } = useWallpaperRotation();
 const { deviceKey, isMobile } = useDevice(toRef(store.appConfig, "deviceMode"));
 const { width, height } = useWindowSize();
-const isHeaderRowLayout = computed(() => width.value >= 1280);
+const { y: windowScrollY } = useWindowScroll();
+const isHeaderRowLayout = computed(() => width.value >= 1024);
+const isStickyHeaderEnabled = computed(() => store.appConfig.stickyHeader !== false);
+const isHeaderScrolled = computed(() => isStickyHeaderEnabled.value && windowScrollY.value > 20);
+const isLightSolidSurface = computed(
+  () =>
+    !store.appConfig.empireMode &&
+    !store.appConfig.background &&
+    !store.appConfig.solidBackgroundColor,
+);
+const highlightedWidgetId = ref<string | null>(null);
+let highlightWidgetTimer: number | null = null;
+const handleLocateWidget = async (widgetId: string) => {
+  const widget = store.widgets.find((w) => w.id === widgetId);
+  if (!widget || !widget.enable) return;
+  // Auto-expand collapsed group containing this widget
+  if (widget.groupId) {
+    const grp = store.groups.find((g) => g.id === widget.groupId);
+    if (grp?.collapsed) {
+      store.updateGroup(grp.id, { collapsed: false });
+    }
+    if (isWebPaginationMode.value) {
+      activePaginationGroupId.value = widget.groupId;
+    }
+  }
+  showAddCanvasModal.value = false;
+  await nextTick();
+  await new Promise((resolve) => window.setTimeout(resolve, 80));
+  const el = document.querySelector<HTMLElement>(`[data-grid-key="widget:${widgetId}"]`);
+  if (el) {
+    el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+  }
+  highlightedWidgetId.value = widgetId;
+  if (highlightWidgetTimer) window.clearTimeout(highlightWidgetTimer);
+  highlightWidgetTimer = window.setTimeout(() => {
+    highlightedWidgetId.value = null;
+    highlightWidgetTimer = null;
+  }, 2400);
+};
 const gridWidgetTypes = GRID_WIDGET_TYPE_SET;
 
 const currentHour = ref(new Date().getHours());
@@ -2160,7 +2199,7 @@ onUnmounted(() => {
 <template>
   <div class="flatnas-handshake-signal" style="display: none !important"></div>
   <div
-    class="min-h-dvh relative overflow-hidden flex flex-col pt-[env(safe-area-inset-top)]"
+    class="min-h-dvh relative overflow-x-clip flex flex-col pt-[env(safe-area-inset-top)]"
     :class="{ 'empire-theme': store.appConfig.empireMode }"
   >
     <!-- Wallpaper Auto-Update Error Toast -->
@@ -2294,8 +2333,19 @@ onUnmounted(() => {
     >
       <div class="mx-auto transition-all duration-300" :style="{ maxWidth: mainContentMaxWidth }">
         <div
-          class="flex flex-col xl:flex-row xl:justify-between items-center gap-6 relative flatnas-header-container"
-          :class="isWebPaginationMode ? 'mb-4' : 'mb-4'"
+          class="flatnas-header-sticky-shell transition-colors duration-200"
+          :class="[
+            isStickyHeaderEnabled && isHeaderRowLayout ? 'flatnas-header-sticky-shell--pc' : '',
+            isStickyHeaderEnabled && isHeaderRowLayout && isHeaderScrolled
+              ? isLightSolidSurface
+                ? 'flatnas-header-sticky-shell--scrolled-light'
+                : 'flatnas-header-sticky-shell--scrolled-dark'
+              : '',
+            isHeaderRowLayout ? 'mb-4' : 'mb-3',
+          ]"
+        >
+        <div
+          class="flex flex-col lg:flex-row lg:justify-between items-center gap-6 lg:gap-3 xl:gap-6 relative flatnas-header-container"
         >
           <div
           class="dashboard-title flex flex-col sm:flex-row items-center gap-2 sm:gap-4 flex-shrink-0 relative z-[60] transition-all duration-500"
@@ -2313,11 +2363,11 @@ onUnmounted(() => {
             </h1>
             <div
               class="dashboard-actions items-center bg-white/90 backdrop-blur border border-gray-200 shadow-sm rounded-full p-1 gap-1 h-8"
-              :class="store.appConfig.hideHeaderOnMobile ? 'hidden xl:flex' : 'flex'"
+              :class="store.appConfig.hideHeaderOnMobile ? 'hidden lg:flex' : 'flex'"
             >
               <button
                 data-testid="settings" aria-label="设置" @click="openSettings"
-                class="xl:hidden w-6 h-6 rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 flex items-center justify-center transition-all"
+                class="lg:hidden w-6 h-6 rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 flex items-center justify-center transition-all"
               >
                 <svg
                   xmlns="http://www.w3.org/2000/svg"
@@ -2335,7 +2385,7 @@ onUnmounted(() => {
               <button
                 v-if="store.isLogged"
                 data-testid="toggle-edit-mode" @click="toggleEditMode"
-                class="xl:hidden px-3 h-6 rounded-full text-[10px] font-bold transition-all"
+                class="lg:hidden px-3 h-6 rounded-full text-[10px] font-bold transition-all"
                 :class="
                   isEditMode
                     ? 'bg-red-500 text-white'
@@ -2347,7 +2397,7 @@ onUnmounted(() => {
               <button
                 v-if="store.isLogged && isEditMode && !isHandheld"
                 @click="openAddCanvasModal(FREE_CANVAS_GROUP_ID)"
-                class="xl:hidden px-2.5 h-6 rounded-full text-[10px] font-bold bg-blue-500 text-white hover:bg-blue-600 transition-all"
+                class="lg:hidden px-2.5 h-6 rounded-full text-[10px] font-bold bg-blue-500 text-white hover:bg-blue-600 transition-all"
               >
                 + 添加
               </button>
@@ -2408,65 +2458,34 @@ onUnmounted(() => {
           </div>
 
           <div
-            v-if="checkVisible(store.widgets.find((w) => w.id === 'w5'))"
-            class="w-full xl:absolute xl:left-1/2 xl:-translate-x-1/2 z-50 transition-all duration-300"
-            :class="isWideLayout ? 'xl:w-[32rem]' : 'xl:w-64'"
+            v-if="isHeaderRowLayout && checkVisible(store.widgets.find((w) => w.id === 'w5'))"
+            class="w-full lg:absolute lg:left-1/2 lg:-translate-x-1/2 z-50 transition-all duration-300"
+            :class="isWideLayout ? 'lg:w-[24rem] xl:w-[32rem]' : 'lg:w-56 xl:w-64'"
           >
-            <form
-              class="mx-auto shadow-lg hover:shadow-xl transition-shadow rounded-full bg-white/90 backdrop-blur-md border border-white/40 flex items-center p-1 flatnas-search-form"
-              :style="{
-                width: '100%',
-                height: '41px',
-                backgroundColor: `rgba(255, 255, 255, ${searchBgAlpha})`,
-                '--flatnas-search-text-color': searchTextColor,
-                '--flatnas-search-placeholder-color': searchPlaceholderColor,
-              }"
-              @submit.prevent="doSearch"
-              action="."
-            >
-              <input
-                id="main-search-input"
-                name="q"
-                v-model="searchText"
-                @keyup.enter="doSearch"
-                @mousedown.stop
-                type="search"
-                role="searchbox"
-                aria-label="搜索框"
-                autocomplete="off"
-                :autofocus="!isHandheld"
-                class="h-full pl-6 pr-4 rounded-full bg-transparent border-0 outline-none flatnas-search-input"
-                :style="{ width: 'calc(100% - 33.75%)' }"
-                :placeholder="
-                  (engines.find((e) => e.key === effectiveEngine)?.label || '搜索') + ' 搜索...'
-                "
-              />
-              <div class="flex items-center justify-end" :style="{ width: '33.75%' }">
-                <select
-                  v-model="effectiveEngine"
-                  aria-label="搜索引擎"
-                  class="h-[34px] px-3 py-0 bg-transparent rounded-full border border-gray-200 focus:border-blue-400 outline-none flatnas-search-select"
-                  :style="{ width: 'calc(100%)', fontSize: '15px' }"
-                  @click.stop
-                >
-                  <option v-for="e in engines" :key="e.key" :value="e.key">{{ e.label }}</option>
-                </select>
-              </div>
-            </form>
+            <DashboardSearchBar
+              v-model="searchText"
+              v-model:engine="effectiveEngine"
+              :engines="engines"
+              :bg-alpha="searchBgAlpha"
+              :text-color="searchTextColor"
+              :placeholder-color="searchPlaceholderColor"
+              :autofocus="!isHandheld"
+              @submit="doSearch"
+            />
           </div>
 
           <div
-            class="flex gap-1 xl:gap-3 flex-shrink-0 z-10 items-center transition-all duration-500 flatnas-handshake-signal absolute left-0 top-0 w-full xl:w-auto xl:static opacity-80 hover:opacity-100 xl:opacity-100 pointer-events-none xl:pointer-events-auto"
+            class="flex gap-1 lg:gap-2 xl:gap-3 flex-shrink-0 z-10 items-center transition-all duration-500 flatnas-handshake-signal absolute left-0 top-0 w-full lg:w-auto lg:static opacity-80 hover:opacity-100 lg:opacity-100 pointer-events-none lg:pointer-events-auto"
             :style="{ order: isHeaderRowLayout && store.appConfig.titleAlign === 'right' ? 0 : 2 }"
           >
             <MiniPlayer
               v-if="checkVisible(store.widgets.find((w) => w.type === 'player'))"
               key="mini-player-static"
-              class="mr-auto xl:mr-0 pointer-events-auto"
+              class="mr-auto lg:mr-0 pointer-events-auto"
             />
             <button
               data-testid="settings" @click="openSettings"
-              class="hidden xl:flex pointer-events-auto rounded-full text-white items-center justify-center backdrop-blur transition-all w-8 h-8 xl:w-10 xl:h-10 bg-transparent xl:bg-white/20 xl:hover:bg-white/40 border-0 xl:border xl:border-white/20 shadow-none xl:shadow-sm"
+              class="hidden lg:flex pointer-events-auto rounded-full text-white items-center justify-center backdrop-blur transition-all w-8 h-8 lg:w-10 lg:h-10 bg-transparent lg:bg-white/20 lg:hover:bg-white/40 border-0 lg:border lg:border-white/20 shadow-none lg:shadow-sm"
             >
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -2484,11 +2503,11 @@ onUnmounted(() => {
             <button
               v-if="store.isLogged"
               data-testid="toggle-edit-mode" @click="toggleEditMode"
-              class="hidden xl:block pointer-events-auto rounded-lg text-sm font-medium transition-all"
+              class="hidden lg:block pointer-events-auto rounded-lg text-sm font-medium transition-all"
               :class="
                 isEditMode
                   ? 'bg-red-500 text-white px-4 py-2 shadow-sm'
-                  : 'bg-transparent text-white/70 hover:text-white xl:bg-white xl:text-gray-700 xl:hover:bg-gray-50 px-2 py-1 xl:px-4 xl:py-2 xl:shadow-sm shadow-none'
+                  : 'bg-transparent text-white/70 hover:text-white lg:bg-white lg:text-gray-700 lg:hover:bg-gray-50 px-2 py-1 lg:px-3.5 xl:px-4 lg:py-2 lg:shadow-sm shadow-none'
               "
             >
               {{ isEditMode ? "完成" : "编辑" }}
@@ -2496,11 +2515,37 @@ onUnmounted(() => {
             <button
               v-if="store.isLogged && isEditMode"
               @click="openAddCanvasModal(FREE_CANVAS_GROUP_ID)"
-              class="hidden xl:flex pointer-events-auto rounded-lg text-sm font-medium transition-all bg-blue-500 text-white px-4 py-2 shadow-sm hover:bg-blue-600 items-center gap-1"
+              class="hidden lg:flex pointer-events-auto rounded-lg text-sm font-medium transition-all bg-blue-500 text-white px-3.5 xl:px-4 py-2 shadow-sm hover:bg-blue-600 items-center gap-1"
             >
               <span>➕</span> 添加组件/卡片
             </button>
           </div>
+        </div>
+        </div>
+
+        <!-- Mobile / narrow viewport: only the search bar sticks on scroll -->
+        <div
+          v-if="!isHeaderRowLayout && checkVisible(store.widgets.find((w) => w.id === 'w5'))"
+          class="mobile-search-sticky-shell mb-4 transition-colors duration-200"
+          :class="[
+            isStickyHeaderEnabled ? 'mobile-search-sticky-shell--enabled' : '',
+            isStickyHeaderEnabled && isHeaderScrolled
+              ? isLightSolidSurface
+                ? 'mobile-search-sticky-shell--scrolled-light'
+                : 'mobile-search-sticky-shell--scrolled-dark'
+              : '',
+          ]"
+        >
+          <DashboardSearchBar
+            v-model="searchText"
+            v-model:engine="effectiveEngine"
+            :engines="engines"
+            :bg-alpha="searchBgAlpha"
+            :text-color="searchTextColor"
+            :placeholder-color="searchPlaceholderColor"
+            :autofocus="false"
+            @submit="doSearch"
+          />
         </div>
 
         <VueDraggable
@@ -2555,6 +2600,7 @@ onUnmounted(() => {
             :search-text="searchText"
             :min-height-px="freeCanvasMinHeightPx"
             :active-resize-key="activeResizeKey"
+            :highlighted-widget-id="highlightedWidgetId"
             :is-drop-target="targetId === FREE_CANVAS_GROUP_ID"
             :dragged-item-key="draggingKey"
             :get-container-status="getContainerStatus"
@@ -2643,6 +2689,7 @@ onUnmounted(() => {
               :effective-is-lan="effectiveIsLan"
               :search-text="searchText"
               :active-resize-key="activeResizeKey"
+              :highlighted-widget-id="highlightedWidgetId"
               :is-drop-target="targetId === entry.group.id"
               :dragged-item-key="draggingKey"
               :get-container-status="getContainerStatus"
@@ -2820,6 +2867,7 @@ onUnmounted(() => {
       @add-card="handleAddCardFromModal"
       @add-widget="handleAddWidgetFromModal"
       @move-widget-here="handleMoveWidgetHere"
+      @locate-widget="handleLocateWidget"
       @add-section="() => store.addGroup()"
     />
 
@@ -3042,6 +3090,61 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.flatnas-header-sticky-shell--pc {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  padding-block: 10px;
+  padding-inline: 16px;
+  margin-inline: -16px;
+  border-radius: 0 0 16px 16px;
+  border-bottom: 1px solid transparent;
+  transition: background-color 200ms ease, box-shadow 200ms ease, border-color 200ms ease, backdrop-filter 200ms ease;
+}
+.flatnas-header-sticky-shell--scrolled-dark {
+  background-color: rgba(15, 23, 42, 0.55);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+.flatnas-header-sticky-shell--scrolled-light {
+  background-color: rgba(243, 244, 246, 0.85);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border-bottom-color: rgba(15, 23, 42, 0.1);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
+}
+.mobile-search-sticky-shell {
+  position: relative;
+  width: 100%;
+  padding-block: 6px;
+  border-bottom: 1px solid transparent;
+}
+.mobile-search-sticky-shell--enabled {
+  position: sticky;
+  top: env(safe-area-inset-top, 0px);
+  z-index: 40;
+  margin-inline: -6px;
+  padding-inline: 6px;
+  width: calc(100% + 12px);
+  border-radius: 0 0 18px 18px;
+  transition: background-color 200ms ease, box-shadow 200ms ease, border-color 200ms ease, backdrop-filter 200ms ease;
+}
+.mobile-search-sticky-shell--scrolled-dark {
+  background-color: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom-color: rgba(255, 255, 255, 0.12);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.2);
+}
+.mobile-search-sticky-shell--scrolled-light {
+  background-color: rgba(243, 244, 246, 0.82);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-bottom-color: rgba(15, 23, 42, 0.08);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+}
 .touch-dashboard {
   min-width: 0;
   padding-top: max(12px, env(safe-area-inset-top));
@@ -3084,7 +3187,7 @@ onUnmounted(() => {
 @media (max-width: 900px) {
   .touch-dashboard .dashboard-title { flex-direction: column; gap: 8px; }
 }
-@media (min-width: 1280px) {
+@media (min-width: 1024px) {
   .touch-dashboard { padding-top: calc(46px + env(safe-area-inset-top)); }
   .touch-dashboard .flatnas-header-container { padding-inline: 16px; }
 }

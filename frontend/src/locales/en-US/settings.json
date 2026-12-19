@@ -112,6 +112,7 @@
     "standardLayout": "Standard",
     "invertedLayout": "Inverted",
     "hideHeaderOnMobile": "Hide Header on Mobile",
+    "stickyHeader": "Pin Top Header Bar",
     "titleSizeLabel": "Title Size",
     "titleColorLabel": "Title Color",
     "webLayout": "Web Layout",

@@ -3,6 +3,11 @@ import {
   FREE_CANVAS_GROUP_ID,
   calcGridDropCoords,
   compactVerticalLayout,
+  compactReadingOrderLayout,
+  getDefaultCardGridSize,
+  resolveMobileCardColumns,
+  getAutoMobileCardGap,
+  getAutoMobileCardSize,
   resolveLayoutCollisions,
   generateSectionLayout,
 } from "./gridLayout";
@@ -66,6 +71,56 @@ describe("unified canvas gridLayout", () => {
     const coordsScale4 = calcGridDropCoords(120, 124, { left: 100, top: 100, width: 1000 }, 4, 140, [24, 24], 1, 4);
     expect(coordsScale1.y).toBe(0);
     expect(coordsScale4.y).toBe(0);
+  });
+
+  it("compacts guest layout purely in reading order without mutating source items", () => {
+    const source = [
+      { i: "card:c3", kind: "card" as const, entityId: "c3", sectionId: "g1", x: 3, y: 2, w: 0.5, h: 1 },
+      { i: "card:c1", kind: "card" as const, entityId: "c1", sectionId: "g1", x: 0.5, y: 0, w: 0.5, h: 1 },
+      { i: "card:c2", kind: "card" as const, entityId: "c2", sectionId: "g1", x: 2, y: 0, w: 1, h: 1 },
+    ];
+    const snapshot = JSON.stringify(source);
+
+    const compacted = compactReadingOrderLayout(source, 4);
+    expect(compacted.find((x) => x.i === "card:c1")).toMatchObject({ x: 0, y: 0, w: 0.5, h: 1 });
+    expect(compacted.find((x) => x.i === "card:c2")).toMatchObject({ x: 0.5, y: 0, w: 1, h: 1 });
+    expect(compacted.find((x) => x.i === "card:c3")).toMatchObject({ x: 1.5, y: 0, w: 0.5, h: 1 });
+    // Source objects and coordinates must remain completely untouched
+    expect(JSON.stringify(source)).toBe(snapshot);
+  });
+
+  it("defaults horizontal cards to half-width (2 columns) on mobile and full-width on desktop", () => {
+    const group: NavGroup = { id: "g1", title: "Horizontal", cardLayout: "horizontal", items: [] };
+    expect(getDefaultCardGridSize(group, undefined, 1, "mobile")).toEqual({ w: 0.5, h: 1 });
+    expect(getDefaultCardGridSize(group, undefined, 4, "desktop")).toEqual({ w: 1, h: 1 });
+  });
+
+  it("resolves mobile card columns automatically by viewport width and clamps manual overrides", () => {
+    // Vertical auto strategy
+    expect(resolveMobileCardColumns("vertical", 320)).toBe(3);
+    expect(resolveMobileCardColumns("vertical", 360)).toBe(4);
+    expect(resolveMobileCardColumns("vertical", 390)).toBe(4);
+    expect(resolveMobileCardColumns("vertical", 430)).toBe(4);
+    expect(resolveMobileCardColumns("vertical", 460)).toBe(5);
+    // Vertical manual overrides (2~5)
+    expect(resolveMobileCardColumns("vertical", 390, 2)).toBe(2);
+    expect(resolveMobileCardColumns("vertical", 390, 3)).toBe(3);
+    expect(resolveMobileCardColumns("vertical", 390, 5)).toBe(5);
+    expect(resolveMobileCardColumns("vertical", 390, 1)).toBe(2);
+    expect(resolveMobileCardColumns("vertical", 390, 9)).toBe(5);
+    // Horizontal auto & manual (1~3)
+    expect(resolveMobileCardColumns("horizontal", 360)).toBe(2);
+    expect(resolveMobileCardColumns("horizontal", 430)).toBe(2);
+    expect(resolveMobileCardColumns("horizontal", 390, 1)).toBe(1);
+    expect(resolveMobileCardColumns("horizontal", 390, 2)).toBe(2);
+    expect(resolveMobileCardColumns("horizontal", 390, 3)).toBe(3);
+    expect(resolveMobileCardColumns("horizontal", 390, 5)).toBe(3);
+    // Auto gap & size helpers
+    expect(getAutoMobileCardGap("vertical", 4)).toBe(10);
+    expect(getAutoMobileCardGap("vertical", 5)).toBe(8);
+    expect(getAutoMobileCardGap("horizontal", 2)).toBe(10);
+    expect(getAutoMobileCardSize("vertical", 4)).toBe(88);
+    expect(getAutoMobileCardSize("horizontal", 2)).toBe(72);
   });
 });
 

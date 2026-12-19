@@ -112,6 +112,7 @@
     "standardLayout": "Standard",
     "invertedLayout": "Invertiert",
     "hideHeaderOnMobile": "Header auf Mobilgeräten ausblenden",
+    "stickyHeader": "Obere Leiste fixieren",
     "titleSizeLabel": "Titelgröße",
     "titleColorLabel": "Titelfarbe",
     "webLayout": "Web-Layout",

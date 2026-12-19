@@ -51,6 +51,7 @@ initData();
 
 const showConfig = ref(false);
 const formData = ref({
+  alias: "",
   startTime: "",
   title: "",
   style: "card",
@@ -61,6 +62,7 @@ const openConfig = () => {
   const data = props.widget.data || {};
   const resolvedStart = resolveCountUpStartTime(data) || formatLocalDateTimeInput();
   formData.value = {
+    alias: props.widget.alias || "",
     style: "card",
     displayFormat: "d-hms",
     title: "正计时",
@@ -71,10 +73,13 @@ const openConfig = () => {
 };
 
 const saveConfig = async () => {
+  const { alias, ...dataFields } = formData.value;
+  const nextAlias = alias.trim() || undefined;
   const w = store.widgets.find((item) => item.id === props.widget.id);
   if (w) {
-    const timeChanged = w.data?.startTime !== formData.value.startTime;
-    w.data = { ...w.data, ...formData.value };
+    const timeChanged = w.data?.startTime !== dataFields.startTime;
+    w.alias = nextAlias;
+    w.data = { ...w.data, ...dataFields };
     if (timeChanged) {
       w.data.totalPauseDuration = 0;
       w.data.pauseStartTime = null;
@@ -86,7 +91,8 @@ const saveConfig = async () => {
   showConfig.value = false;
   try {
     await store.saveSingleWidget(props.widget.id, {
-      data: { ...w?.data, ...formData.value },
+      alias: nextAlias ?? "",
+      data: { ...w?.data, ...dataFields },
       enable: props.widget.enable,
     });
   } catch {
@@ -354,6 +360,17 @@ const isSmall = computed(
             </button>
           </div>
           <div class="p-5 flex flex-col gap-4">
+            <div>
+              <label class="text-xs font-bold text-gray-500 uppercase tracking-wider block mb-1.5"
+                >实例标记（可选）</label
+              >
+              <input
+                v-model="formData.alias"
+                maxlength="32"
+                class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all"
+                placeholder="便于在编辑模式与管理列表中区分"
+              />
+            </div>
             <div>
               <label class="text-xs font-bold text-gray-500 uppercase tracking-wider block mb-1.5"
                 >标题</label

@@ -112,6 +112,7 @@
     "standardLayout": "Estándar",
     "invertedLayout": "Invertido",
     "hideHeaderOnMobile": "Ocultar encabezado en móvil",
+    "stickyHeader": "Fijar barra superior",
     "titleSizeLabel": "Tamaño del título",
     "titleColorLabel": "Color del título",
     "webLayout": "Diseño web",

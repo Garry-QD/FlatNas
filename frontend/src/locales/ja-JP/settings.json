@@ -112,6 +112,7 @@
     "standardLayout": "標準レイアウト",
     "invertedLayout": "反転レイアウト",
     "hideHeaderOnMobile": "モバイルでヘッダー非表示",
+    "stickyHeader": "上部バーを固定",
     "titleSizeLabel": "タイトルサイズ",
     "titleColorLabel": "タイトル色",
     "webLayout": "WEBレイアウト",

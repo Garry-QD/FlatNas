@@ -8,6 +8,9 @@ import {
   isSingleOpenWidgetType,
   isUnknownWidgetType,
   createCanvasWidgetConfig,
+  getMultiOpenInstanceIndex,
+  getWidgetShortBadge,
+  getWidgetInstanceLabel,
 } from "../widgetRegistry";
 import { normalizeIncomingWidgets } from "../widgetUtils";
 import { FREE_CANVAS_GROUP_ID } from "../gridLayout";
@@ -120,5 +123,20 @@ describe("widgetRegistry SSOT", () => {
     expect(normalized.some((w) => w.type === "calculator")).toBe(false);
     const clock = normalized.find((w) => w.id === "w1");
     expect(clock).toMatchObject({ w: 2, h: 1, colSpan: 2, rowSpan: 1 });
+  });
+
+  it("generates fallback instance indexes/labels and respects custom multi-open aliases", () => {
+    const widgets: any[] = [
+      { id: "w-a", type: "iframe", enable: true, isPublic: true, data: { url: "https://nas.example.com:8080" } },
+      { id: "w-b", type: "iframe", alias: "路由器后台", enable: true, isPublic: true, data: { url: "http://192.168.1.1" } },
+      { id: "w-c", type: "countdown", enable: true, isPublic: true, data: { title: "春节" } },
+    ];
+    expect(getMultiOpenInstanceIndex(widgets[0], widgets)).toBe(1);
+    expect(getMultiOpenInstanceIndex(widgets[1], widgets)).toBe(2);
+    expect(getWidgetShortBadge(widgets[0], widgets)).toBe("#1");
+    expect(getWidgetShortBadge(widgets[1], widgets)).toBe("路由器后台");
+    expect(getWidgetInstanceLabel(widgets[0], widgets)).toBe("#1 · nas.example.com");
+    expect(getWidgetInstanceLabel(widgets[1], widgets)).toBe("路由器后台 (#2)");
+    expect(getWidgetInstanceLabel(widgets[2], widgets)).toBe("#1 · 春节");
   });
 });
